@@ -1,0 +1,585 @@
+//! Typed parameter contracts and structured JSON output schemas for `harness.*` commands
+//! (`cmd/harness.rs`).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::types::{FeatureCommon, feature_common};
+
+/// Connector metadata accepted on `harness.port.create` / `harness.port.edit`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConnectorMetaParam {
+    /// Human-readable connector description.
+    #[serde(default)]
+    pub connector_type: Option<String>,
+    /// Gender / subtype (`"female"`, `"male"`, `"M8 Ring"`).
+    #[serde(default)]
+    pub subtype: Option<String>,
+    /// Manufacturer name.
+    #[serde(default)]
+    pub manufacturer: Option<String>,
+    /// Manufacturer part number.
+    #[serde(default)]
+    pub mpn: Option<String>,
+    /// Crimp terminal MPN.
+    #[serde(default)]
+    pub terminal_mpn: Option<String>,
+    /// Pin / cavity count.
+    #[serde(default)]
+    pub pincount: Option<u32>,
+    /// Pin labels in 1-based order.
+    #[serde(default)]
+    pub pinlabels: Option<Vec<String>>,
+    /// Housing color code.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Contact plating (`"tin"`, `"gold"`, `"silver"`, `"nickel"`).
+    #[serde(default)]
+    pub plating: Option<String>,
+    /// Engineering notes.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Parameters for `harness.port.create`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessPortCreateParams {
+    /// Logical connector refdes matching WireViz `connectors.<key>`, e.g. `"J_BAY_BMI_BASE"`.
+    pub refdes: String,
+    /// Persistent geometric anchor (`{point: [x,y,z]}`, `{face: [x,y,z], body?}`, `{origin: true}`, or `[x,y,z]`).
+    pub anchor: Value,
+    /// Optional explicit body name owning the port.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Optional occurrence id or path if the port rides on a moving occurrence.
+    #[serde(default)]
+    pub occurrence: Option<Value>,
+    /// Optional explicit occurrence id path.
+    #[serde(default)]
+    pub occurrence_path: Option<Vec<u64>>,
+    /// Wire exit direction (`"X"`, `"-Z"`, or `[dx, dy, dz]`).
+    #[serde(default)]
+    pub exit_dir: Option<Value>,
+    /// Flip resolved face/axis exit direction.
+    #[serde(default)]
+    pub flip_exit: Option<bool>,
+    /// Straight strain-relief stub length expression (default `"12 mm"`).
+    #[serde(default)]
+    pub stub_length: Option<Value>,
+    /// Internal strip + housing engagement allowance expression (default `"10 mm"`).
+    #[serde(default)]
+    pub internal_length: Option<Value>,
+    /// Optional plug-in / mating clearance expression.
+    #[serde(default)]
+    pub mating_clearance: Option<Value>,
+    /// Connector catalog and electrical metadata.
+    #[serde(default)]
+    pub meta: Option<ConnectorMetaParam>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// Parameters for `harness.port.edit`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessPortEditParams {
+    /// Port refdes to edit.
+    #[serde(default)]
+    pub refdes: Option<String>,
+    /// Port feature id to edit.
+    #[serde(default)]
+    pub feature: Option<u64>,
+    /// Updated anchor.
+    #[serde(default)]
+    pub anchor: Option<Value>,
+    /// Updated owner body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Updated occurrence id or path.
+    #[serde(default)]
+    pub occurrence: Option<Value>,
+    /// Updated occurrence id path.
+    #[serde(default)]
+    pub occurrence_path: Option<Vec<u64>>,
+    /// Updated exit direction.
+    #[serde(default)]
+    pub exit_dir: Option<Value>,
+    /// Updated flip_exit flag.
+    #[serde(default)]
+    pub flip_exit: Option<bool>,
+    /// Updated stub length expression.
+    #[serde(default)]
+    pub stub_length: Option<Value>,
+    /// Updated internal length expression.
+    #[serde(default)]
+    pub internal_length: Option<Value>,
+    /// Updated mating clearance expression.
+    #[serde(default)]
+    pub mating_clearance: Option<Value>,
+    /// Updated connector metadata.
+    #[serde(default)]
+    pub meta: Option<ConnectorMetaParam>,
+}
+
+/// Parameters for `harness.port.delete`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessPortDeleteParams {
+    /// Port refdes to delete.
+    #[serde(default)]
+    pub refdes: Option<String>,
+    /// Port feature id to delete.
+    #[serde(default)]
+    pub feature: Option<u64>,
+}
+
+/// Parameters for `harness.port.list`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessPortListParams {
+    /// Optional component id filter.
+    #[serde(default)]
+    pub component: Option<u64>,
+}
+
+/// Result of `harness.port.create` / `harness.port.edit`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessPortResult {
+    pub feature_id: u64,
+    pub refdes: String,
+    pub occurrence_path: Vec<u64>,
+    pub world_origin: [f64; 3],
+    pub world_exit_dir: [f64; 3],
+    pub stub_length_mm: f64,
+    pub internal_length_mm: f64,
+    pub bound_wires: usize,
+}
+
+/// Result of `harness.port.list`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessPortListResult {
+    pub ports: Vec<HarnessPortResult>,
+}
+
+/// Parameters for `harness.clip.create`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessClipCreateParams {
+    /// Unique clip tag, e.g. `"CLIP_SPINE_LOWER"`.
+    pub tag: String,
+    /// Persistent geometric anchor.
+    pub anchor: Value,
+    /// Optional owner body name.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Optional occurrence id.
+    #[serde(default)]
+    pub occurrence: Option<Value>,
+    /// Optional occurrence path.
+    #[serde(default)]
+    pub occurrence_path: Option<Vec<u64>>,
+    /// Pass-through axis direction.
+    #[serde(default)]
+    pub axis: Option<Value>,
+    /// Straight pass-through length expression (default `"0 mm"`).
+    #[serde(default)]
+    pub pass_length: Option<Value>,
+    /// Maximum bundle OD allowed inside this clip (default `"20 mm"`).
+    #[serde(default)]
+    pub max_bundle_od: Option<Value>,
+    /// Offset along surface normal (default `"0 mm"`).
+    #[serde(default)]
+    pub normal_offset: Option<Value>,
+    /// True if clip clamps the bundle for mechanical strain relief.
+    #[serde(default)]
+    pub is_strain_relief: Option<bool>,
+    /// Optional zone label.
+    #[serde(default)]
+    pub zone: Option<String>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// Parameters for `harness.clip.edit`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessClipEditParams {
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub feature: Option<u64>,
+    #[serde(default)]
+    pub anchor: Option<Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub occurrence: Option<Value>,
+    #[serde(default)]
+    pub occurrence_path: Option<Vec<u64>>,
+    #[serde(default)]
+    pub axis: Option<Value>,
+    #[serde(default)]
+    pub pass_length: Option<Value>,
+    #[serde(default)]
+    pub max_bundle_od: Option<Value>,
+    #[serde(default)]
+    pub normal_offset: Option<Value>,
+    #[serde(default)]
+    pub is_strain_relief: Option<bool>,
+    #[serde(default)]
+    pub zone: Option<String>,
+}
+
+/// Parameters for `harness.clip.delete`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessClipDeleteParams {
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub feature: Option<u64>,
+}
+
+/// Result of `harness.clip.create` / `harness.clip.edit`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessClipResult {
+    pub feature_id: u64,
+    pub tag: String,
+    pub occurrence_path: Vec<u64>,
+    pub world_origin: [f64; 3],
+    pub world_axis: Option<[f64; 3]>,
+    pub max_bundle_od_mm: f64,
+    pub is_strain_relief: bool,
+}
+
+/// Parameters for `harness.route.create`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessRouteCreateParams {
+    /// Harness name, e.g. `"H_SPINE_UMBILICAL"`.
+    pub name: String,
+    /// Graph nodes (`[{id, kind: "port"|"clip"|"branch"|"waypoint", ...}]`).
+    pub nodes: Vec<Value>,
+    /// Bundle segments (`[{id, from, to, clips?, waypoints?, covering?, slack_percent?, is_dynamic?, min_bend_factor?, ...}]`).
+    pub segments: Vec<Value>,
+    /// Optional subset of WireViz cable IDs to route on this harness.
+    #[serde(default)]
+    pub netlist_filter: Option<Vec<String>>,
+    /// Optional large-bundle packing factor override.
+    #[serde(default)]
+    pub packing_factor: Option<Value>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// Parameters for `harness.route.edit`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessRouteEditParams {
+    /// Harness route name or feature ID.
+    pub harness: Value,
+    /// Move a branch or waypoint node (`{id, position}`).
+    #[serde(default)]
+    pub move_node: Option<Value>,
+    /// Update segment covering (`{segment, covering}`).
+    #[serde(default)]
+    pub set_covering: Option<Value>,
+    /// Update segment slack percentage (`{segment, slack_percent}`).
+    #[serde(default)]
+    pub set_slack: Option<Value>,
+    /// Toggle dynamic flag on a segment (`{segment, is_dynamic}`).
+    #[serde(default)]
+    pub set_dynamic: Option<Value>,
+    /// Replace interior clips on a segment (`{segment, clips: [tag, ...]}`).
+    #[serde(default)]
+    pub set_clips: Option<Value>,
+    /// Replace interior waypoints on a segment (`{segment, waypoints: [[x,y,z], ...]}`).
+    #[serde(default)]
+    pub set_waypoints: Option<Value>,
+    /// Update min bend factor on a segment (`{segment, min_bend_factor}`).
+    #[serde(default)]
+    pub set_min_bend_factor: Option<Value>,
+    /// Replace full node list.
+    #[serde(default)]
+    pub nodes: Option<Vec<Value>>,
+    /// Replace full segment list.
+    #[serde(default)]
+    pub segments: Option<Vec<Value>>,
+    /// Update netlist filter.
+    #[serde(default)]
+    pub netlist_filter: Option<Vec<String>>,
+}
+
+/// Parameters for `harness.route.delete`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessRouteDeleteParams {
+    /// Harness route name or feature ID.
+    pub harness: Value,
+}
+
+/// Summary of one evaluated harness segment.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SegmentSummary {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub arc_length_mm: f64,
+    pub bundle_od_mm: f64,
+    pub wire_count: usize,
+    pub min_bend_radius_mm: Option<f64>,
+    pub required_bend_radius_mm: f64,
+    pub is_dynamic: bool,
+}
+
+/// Result of `harness.route.create` / `harness.route.edit`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessRouteResult {
+    pub feature_id: u64,
+    pub name: String,
+    pub bodies: Vec<String>,
+    pub total_bundle_length_mm: f64,
+    pub routed_wires: usize,
+    pub segments: Vec<SegmentSummary>,
+}
+
+/// Result of `harness.*.delete`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessDeleteResult {
+    pub deleted_feature_id: u64,
+    pub name: String,
+}
+
+/// Parameters for `harness.wireviz.import`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessWirevizImportParams {
+    /// Path to a WireViz `.yml` / `.yaml` file.
+    pub path: String,
+    /// `"update"` (default, merge by key) or `"replace"` (overwrite existing netlist).
+    #[serde(default)]
+    pub merge_mode: Option<String>,
+}
+
+/// Result of `harness.wireviz.import`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessWirevizImportResult {
+    pub connectors_imported: usize,
+    pub cables_imported: usize,
+    pub wires_imported: usize,
+    pub mates_imported: usize,
+    pub matched_ports: usize,
+    pub unmatched_refdes: Vec<String>,
+}
+
+/// Parameters for `harness.wireviz.sync`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessWirevizSyncParams {
+    /// Path to the WireViz `.yml` / `.yaml` file.
+    pub path: String,
+    /// Optional harness name or feature ID (default: all evaluated harnesses).
+    #[serde(default)]
+    pub harness: Option<Value>,
+    /// Write patched cut lengths back to `path` preserving all comments/formatting.
+    #[serde(default)]
+    pub write_lengths: Option<bool>,
+    /// Preview diffs only without writing (overrides `write_lengths` when true).
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    /// Round cut lengths up to this increment in mm (default `5.0`).
+    #[serde(default)]
+    pub round_up_mm: Option<f64>,
+    /// Optional slack percentage override applied when computing cut lengths.
+    #[serde(default)]
+    pub slack_percent: Option<f64>,
+}
+
+/// One cable length diff reported by `harness.wireviz.sync`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WirevizDiffEntry {
+    pub cable: String,
+    pub old_length_m: Option<f64>,
+    pub measured_3d_m: f64,
+    pub cut_length_m: f64,
+    pub delta_mm: f64,
+}
+
+/// Result of `harness.wireviz.sync`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessWirevizSyncResult {
+    pub path: String,
+    pub diffs: Vec<WirevizDiffEntry>,
+    pub written: bool,
+}
+
+/// One joint sweep range for dynamic harness DRC.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct JointSweepSpec {
+    /// Joint id or name.
+    pub joint: Value,
+    /// Start coordinate value (degrees or mm).
+    pub from: f64,
+    /// End coordinate value (degrees or mm).
+    pub to: f64,
+    /// Step size (> 0).
+    pub step: f64,
+}
+
+/// Parameters for `harness.check`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessCheckParams {
+    /// Optional harness name or feature ID (default: check all harnesses).
+    #[serde(default)]
+    pub harness: Option<Value>,
+    /// Minimum required clearance to chassis bodies in mm (default `2.0`).
+    #[serde(default)]
+    pub clearance_mm: Option<f64>,
+    /// Optional joint sweeps to re-evaluate the harness across moving poses.
+    #[serde(default)]
+    pub sweep_joints: Option<Vec<JointSweepSpec>>,
+    /// Check certified minimum bend radius (default `true`).
+    #[serde(default)]
+    pub check_bend_radius: Option<bool>,
+    /// Check clip aperture fill (default `true`).
+    #[serde(default)]
+    pub check_clip_fill: Option<bool>,
+    /// Check strain-relief clamps bracketing dynamic segments (default `true`).
+    #[serde(default)]
+    pub check_strain_relief: Option<bool>,
+    /// Check Tin↔Gold plating parity across mated connectors (default `true`).
+    #[serde(default)]
+    pub check_plating_parity: Option<bool>,
+    /// Check physical co-location of mated connectors (default `true`).
+    #[serde(default)]
+    pub check_mates: Option<bool>,
+    /// Check exact B-Rep clearance against non-harness chassis bodies (default `true`).
+    #[serde(default)]
+    pub check_clearance: Option<bool>,
+}
+
+/// Result of `harness.check`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessCheckResult {
+    pub ok: bool,
+    pub poses_checked: usize,
+    pub bend_violations: Vec<Value>,
+    pub clip_fill_violations: Vec<Value>,
+    pub dynamic_strain_violations: Vec<Value>,
+    pub plating_mismatches: Vec<Value>,
+    pub mate_violations: Vec<Value>,
+    pub over_stretch_violations: Vec<Value>,
+    pub clearance_hits: Vec<Value>,
+}
+
+/// Parameters for `harness.bom`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessBomParams {
+    /// Optional harness name or feature ID (default: first/all harnesses).
+    #[serde(default)]
+    pub harness: Option<Value>,
+    /// Optional output path (`.csv` writes factory From-To wire list CSV; `.json` writes full BOM JSON).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Include crimp terminal columns/summary (default `true`).
+    #[serde(default)]
+    pub include_terminals: Option<bool>,
+    /// Round cut lengths up to this increment in mm (default `5.0`).
+    #[serde(default)]
+    pub round_up_mm: Option<f64>,
+}
+
+/// Result of `harness.bom`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessBomResult {
+    pub harness_name: String,
+    pub wires: Vec<Value>,
+    pub wire_spools: Vec<Value>,
+    pub connectors: Vec<Value>,
+    pub coverings: Vec<Value>,
+    pub total_copper_mass_g: f64,
+    pub total_harness_mass_g: f64,
+    pub path: Option<String>,
+}
+
+/// Parameters for `harness.nailboard.export`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessNailboardExportParams {
+    /// Harness name or feature ID.
+    pub harness: Value,
+    /// Output file path ending in `.svg`, `.dxf`, `.pdf`, or `.png`.
+    pub path: String,
+    /// Scale factor (default `1.0` for 1:1 factory nailboard).
+    #[serde(default)]
+    pub scale: Option<f64>,
+    /// Sheet preset (`"auto"`, `"A3"`, `"A2"`, `"A1"`, `"A0"`; default `"auto"`).
+    #[serde(default)]
+    pub sheet_size: Option<String>,
+    /// Include connector BOM / pinout table (default `true`).
+    #[serde(default)]
+    pub include_pinout_tables: Option<bool>,
+    /// Include From-To wire cut-list table (default `true`).
+    #[serde(default)]
+    pub include_wire_table: Option<bool>,
+    /// Include IPC/WHMA-A-620 Class 2 manufacturing notes box (default `true`).
+    #[serde(default)]
+    pub include_shop_notes: Option<bool>,
+    /// Fold long trunks onto the target sheet with rounded bends (default `false`).
+    #[serde(default)]
+    pub fold_to_sheet: Option<bool>,
+    /// Raster DPI for `.png` export (25..=600, default `150`).
+    #[serde(default)]
+    pub dpi: Option<u32>,
+}
+
+/// Result of `harness.nailboard.export`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessNailboardExportResult {
+    pub path: String,
+    pub format: String,
+    pub sheet_mm: [f64; 2],
+    pub scale: f64,
+    pub branch_count: usize,
+    pub folded: bool,
+    pub collisions_resolved: u32,
+    pub bytes: usize,
+}
+
+/// Parameters for `harness.guide.export` (step-by-step naive builder's guide).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessGuideExportParams {
+    /// Harness name or feature ID.
+    pub harness: Value,
+    /// Output file path ending in `.md` or `.html`.
+    pub path: String,
+    /// Optional companion 1:1 nailboard filename to reference in Step 1.
+    #[serde(default)]
+    pub nailboard_file: Option<String>,
+    /// Optional moving-joint descriptions for Step 7 full-stroke verification.
+    #[serde(default)]
+    pub moving_joints: Option<Vec<String>>,
+    /// Optional extra robot-specific installation notes.
+    #[serde(default)]
+    pub extra_notes: Option<Vec<String>>,
+    /// Round cut lengths up to this increment in mm (default `5.0`).
+    #[serde(default)]
+    pub round_up_mm: Option<f64>,
+}
+
+/// Result of `harness.guide.export`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessGuideExportResult {
+    pub path: String,
+    pub format: String,
+    pub wire_count: usize,
+    pub connector_count: usize,
+    pub bytes: usize,
+}

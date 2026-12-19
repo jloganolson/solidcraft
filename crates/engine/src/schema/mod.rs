@@ -109,6 +109,7 @@ pub mod frame_plate;
 pub mod free_occurrences;
 pub mod generator;
 pub mod gusset;
+pub mod harness;
 pub mod hole_callout;
 pub mod hole_stacks;
 pub mod holes;

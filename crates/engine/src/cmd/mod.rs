@@ -72,6 +72,7 @@ mod face;
 mod fastener_rationalize;
 mod features;
 mod features_more;
+mod harness;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
@@ -757,6 +758,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
+    v.extend(harness::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());

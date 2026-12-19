@@ -1,0 +1,1598 @@
+//! Parametric 3D wiring & cable harness commands (`harness.*`):
+//! - `harness.port.{create, edit, delete, list}` (connector C-Points)
+//! - `harness.clip.{create, edit, delete}` (routing R-Points / strain-relief clamps)
+//! - `harness.route.{create, edit, delete}` (branching 3D spline trees & B-Rep sweeps)
+//! - `harness.wireviz.{import, sync}` (bi-directional comment-preserving WireViz YAML bridge)
+//! - `harness.check` (certified bend radius, clip fill, strain relief, plating parity, mate
+//!   alignment, static B-Rep clearance, and kinematic joint-sweep DRC across moving poses)
+//! - `harness.bom` (structured BOM + factory From-To wire cut-list CSV/JSON)
+//! - `harness.nailboard.export` (1:1 collision-free 2D nailboard to SVG, DXF, PDF, PNG)
+//! - `harness.guide.export` (step-by-step naive builder's Markdown/HTML build & install guide)
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde_json::{Value, json};
+use solidcraft_doc::construct::GeoRef;
+use solidcraft_doc::harness::{
+    ConnectorMeta, ContactPlating, CoveringKind, CoveringSpec, EvaluatedHarnessRoute, HarnessClipSpec, HarnessPortSpec, HarnessRouteSpec,
+    RouteNodeKind, RouteNodeSpec, RoutePoint, RouteSegmentSpec,
+};
+use solidcraft_doc::{Dir, Expr, FeatureKind, Position};
+use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_guide_html, generate_build_guide_markdown};
+use solidcraft_feature_harness::drc::{ClearanceHit, DrcOptions, DrcReport, check_dynamic_overstretch, run_drc};
+use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
+use solidcraft_feature_harness::nailboard_scene::{NailboardSceneOptions, SheetPreset, build_nailboard_scene};
+use solidcraft_feature_harness::netlist::{BomSegmentInput, HarnessBom, build_harness_bom, format_from_to_csv};
+use solidcraft_geom::paper::NoPictures;
+use solidcraft_io::paper::{PdfOptions, PngColour, PngOptions, paper_dxf, paper_pdf, paper_png, paper_svg};
+use solidcraft_io::wireviz::{MAX_WIREVIZ_BYTES, parse_wireviz_yaml, sync_wireviz_lengths};
+use solidcraft_kernel::api::record::{Vec2, Vec3};
+use solidcraft_sketch::TextStyle;
+
+use super::CommandSpec;
+use crate::params::bad;
+use crate::schema::harness::{
+    ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult, HarnessClipCreateParams, HarnessClipDeleteParams,
+    HarnessClipEditParams, HarnessClipResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult, HarnessNailboardExportParams,
+    HarnessNailboardExportResult, HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams,
+    HarnessPortListResult, HarnessPortResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult,
+    HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams, HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
+};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{EngineError, Result, Session};
+
+const PORT_CREATE_CONTRACT: TypedContract<HarnessPortCreateParams> = TypedContract::new();
+const PORT_EDIT_CONTRACT: TypedContract<HarnessPortEditParams> = TypedContract::new();
+const PORT_DELETE_CONTRACT: TypedContract<HarnessPortDeleteParams> = TypedContract::new();
+const PORT_LIST_CONTRACT: TypedContract<HarnessPortListParams> = TypedContract::new();
+const CLIP_CREATE_CONTRACT: TypedContract<HarnessClipCreateParams> = TypedContract::new();
+const CLIP_EDIT_CONTRACT: TypedContract<HarnessClipEditParams> = TypedContract::new();
+const CLIP_DELETE_CONTRACT: TypedContract<HarnessClipDeleteParams> = TypedContract::new();
+const ROUTE_CREATE_CONTRACT: TypedContract<HarnessRouteCreateParams> = TypedContract::new();
+const ROUTE_EDIT_CONTRACT: TypedContract<HarnessRouteEditParams> = TypedContract::new();
+const ROUTE_DELETE_CONTRACT: TypedContract<HarnessRouteDeleteParams> = TypedContract::new();
+const WIREVIZ_IMPORT_CONTRACT: TypedContract<HarnessWirevizImportParams> = TypedContract::new();
+const WIREVIZ_SYNC_CONTRACT: TypedContract<HarnessWirevizSyncParams> = TypedContract::new();
+const CHECK_CONTRACT: TypedContract<HarnessCheckParams> = TypedContract::new();
+const BOM_CONTRACT: TypedContract<HarnessBomParams> = TypedContract::new();
+const NAILBOARD_CONTRACT: TypedContract<HarnessNailboardExportParams> = TypedContract::new();
+const GUIDE_CONTRACT: TypedContract<HarnessGuideExportParams> = TypedContract::new();
+
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_SWEEP_STEPS: usize = 500;
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("harness.port.create", "Create Harness Port", crate::checked!("harness.port.create", port_create))
+        .icon("joint")
+        .contract(&PORT_CREATE_CONTRACT)
+        .output(output_schema_for::<HarnessPortResult>)
+        .params("refdes: string; anchor: {point:[x,y,z]}|{face:[x,y,z],body?}|[x,y,z]; exit_dir?: X|Y|Z|[dx,dy,dz]; flip_exit?: bool; stub_length?: expr; internal_length?: expr; occurrence?: id|name; occurrence_path?: [id]; meta?: {connector_type, subtype, manufacturer, mpn, terminal_mpn, pincount, pinlabels, color, plating, notes} → {feature_id, refdes, occurrence_path, world_origin, world_exit_dir, stub_length_mm, internal_length_mm, bound_wires}"),
+    CommandSpec::new("harness.port.edit", "Edit Harness Port", crate::checked!("harness.port.edit", port_edit))
+        .icon("edit")
+        .contract(&PORT_EDIT_CONTRACT)
+        .output(output_schema_for::<HarnessPortResult>)
+        .params("refdes?: string; feature?: id; anchor?; exit_dir?; flip_exit?; stub_length?; internal_length?; meta? → updated port"),
+    CommandSpec::new("harness.port.delete", "Delete Harness Port", crate::checked!("harness.port.delete", port_delete))
+        .icon("delete")
+        .contract(&PORT_DELETE_CONTRACT)
+        .output(output_schema_for::<HarnessDeleteResult>)
+        .params("refdes?: string; feature?: id → {deleted_feature_id, name}"),
+    CommandSpec::new("harness.port.list", "List Harness Ports", crate::checked!("harness.port.list", port_list))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&PORT_LIST_CONTRACT)
+        .output(output_schema_for::<HarnessPortListResult>)
+        .params("component?: id → {ports: [...]}"),
+    CommandSpec::new("harness.clip.create", "Create Harness Clip", crate::checked!("harness.clip.create", clip_create))
+        .icon("point")
+        .contract(&CLIP_CREATE_CONTRACT)
+        .output(output_schema_for::<HarnessClipResult>)
+        .params("tag: string; anchor: {point:[x,y,z]}|{face:[x,y,z],body?}|[x,y,z]; axis?: X|Y|Z|[dx,dy,dz]; pass_length?: expr; max_bundle_od?: expr; normal_offset?: expr; is_strain_relief?: bool; zone?: string; occurrence?: id|name; occurrence_path?: [id] → {feature_id, tag, occurrence_path, world_origin, world_axis, max_bundle_od_mm, is_strain_relief}"),
+    CommandSpec::new("harness.clip.edit", "Edit Harness Clip", crate::checked!("harness.clip.edit", clip_edit))
+        .icon("edit")
+        .contract(&CLIP_EDIT_CONTRACT)
+        .output(output_schema_for::<HarnessClipResult>)
+        .params("tag?: string; feature?: id; anchor?; axis?; pass_length?; max_bundle_od?; normal_offset?; is_strain_relief?; zone? → updated clip"),
+    CommandSpec::new("harness.clip.delete", "Delete Harness Clip", crate::checked!("harness.clip.delete", clip_delete))
+        .icon("delete")
+        .contract(&CLIP_DELETE_CONTRACT)
+        .output(output_schema_for::<HarnessDeleteResult>)
+        .params("tag?: string; feature?: id → {deleted_feature_id, name}"),
+    CommandSpec::new("harness.route.create", "Create Harness Route", crate::checked!("harness.route.create", route_create))
+        .icon("pipe")
+        .contract(&ROUTE_CREATE_CONTRACT)
+        .output(output_schema_for::<HarnessRouteResult>)
+        .params("name: string; nodes: [{id, kind: port|clip|branch|waypoint, refdes?, tag?, position?, tangent?, occurrence_path?}]; segments: [{id, from, to, clips?, waypoints?, covering?, slack_percent?, extra_length?, is_dynamic?, min_bend_factor?, min_bend_radius_floor?, fallback_od?}]; netlist_filter?: [cable_id]; packing_factor?: expr → {feature_id, name, bodies, total_bundle_length_mm, routed_wires, segments}"),
+    CommandSpec::new("harness.route.edit", "Edit Harness Route", crate::checked!("harness.route.edit", route_edit))
+        .icon("spline")
+        .contract(&ROUTE_EDIT_CONTRACT)
+        .output(output_schema_for::<HarnessRouteResult>)
+        .params("harness: name|feature_id; move_node?: {id, position}; set_covering?: {segment, covering}; set_slack?: {segment, slack_percent}; set_dynamic?: {segment, is_dynamic}; set_clips?: {segment, clips}; set_waypoints?: {segment, waypoints}; set_min_bend_factor?: {segment, min_bend_factor} → updated route"),
+    CommandSpec::new("harness.route.delete", "Delete Harness Route", crate::checked!("harness.route.delete", route_delete))
+        .icon("delete")
+        .contract(&ROUTE_DELETE_CONTRACT)
+        .output(output_schema_for::<HarnessDeleteResult>)
+        .params("harness: name|feature_id → {deleted_feature_id, name}"),
+    CommandSpec::new("harness.wireviz.import", "Import WireViz Netlist", crate::checked!("harness.wireviz.import", wireviz_import))
+        .icon("import")
+        .contract(&WIREVIZ_IMPORT_CONTRACT)
+        .output(output_schema_for::<HarnessWirevizImportResult>)
+        .params("path: .yml|.yaml file; merge_mode?: update|replace → {connectors_imported, cables_imported, wires_imported, mates_imported, matched_ports, unmatched_refdes}"),
+    CommandSpec::new("harness.wireviz.sync", "Sync Cut Lengths to WireViz", crate::checked!("harness.wireviz.sync", wireviz_sync))
+        .icon("export")
+        .noundo()
+        .read_only()
+        .contract(&WIREVIZ_SYNC_CONTRACT)
+        .output(output_schema_for::<HarnessWirevizSyncResult>)
+        .params("path: .yml|.yaml file; harness?: name|id; write_lengths?: bool; dry_run?: bool; round_up_mm?: number; slack_percent?: number → {path, diffs, written}"),
+    CommandSpec::new("harness.check", "Check Harness DRC", crate::checked!("harness.check", harness_check))
+        .icon("interference")
+        .noundo()
+        .read_only()
+        .contract(&CHECK_CONTRACT)
+        .output(output_schema_for::<HarnessCheckResult>)
+        .params("harness?: name|id; clearance_mm?: number; sweep_joints?: [{joint, from, to, step}]; check_bend_radius?: bool; check_clip_fill?: bool; check_strain_relief?: bool; check_plating_parity?: bool; check_mates?: bool; check_clearance?: bool → {ok, poses_checked, bend_violations, clip_fill_violations, dynamic_strain_violations, plating_mismatches, mate_violations, over_stretch_violations, clearance_hits}"),
+    CommandSpec::new("harness.bom", "Harness BOM & From-To List", crate::checked!("harness.bom", harness_bom))
+        .icon("bom")
+        .noundo()
+        .read_only()
+        .contract(&BOM_CONTRACT)
+        .output(output_schema_for::<HarnessBomResult>)
+        .params("harness?: name|id; path?: .csv|.json; include_terminals?: bool; round_up_mm?: number → {harness_name, wires, wire_spools, connectors, coverings, total_copper_mass_g, total_harness_mass_g, path}"),
+    CommandSpec::new("harness.nailboard.export", "Export 1:1 Nailboard", crate::checked!("harness.nailboard.export", nailboard_export))
+        .icon("export")
+        .noundo()
+        .read_only()
+        .contract(&NAILBOARD_CONTRACT)
+        .output(output_schema_for::<HarnessNailboardExportResult>)
+        .params("harness: name|id; path: .svg|.dxf|.pdf|.png; scale?: number (default 1.0); sheet_size?: auto|A3|A2|A1|A0; include_pinout_tables?: bool; include_wire_table?: bool; include_shop_notes?: bool; fold_to_sheet?: bool; dpi?: number → {path, format, sheet_mm, scale, branch_count, folded, collisions_resolved, bytes}"),
+    CommandSpec::new("harness.guide.export", "Export Step-by-Step Build Guide", crate::checked!("harness.guide.export", guide_export))
+        .icon("drawing_note")
+        .noundo()
+        .read_only()
+        .contract(&GUIDE_CONTRACT)
+        .output(output_schema_for::<HarnessGuideExportResult>)
+        .params("harness: name|id; path: .md|.html; nailboard_file?: string; moving_joints?: [string]; extra_notes?: [string]; round_up_mm?: number → {path, format, wire_count, connector_count, bytes}"),
+];
+
+// ============================================================================
+// Parsing Helpers (Zero panics, hostile-input safe)
+// ============================================================================
+
+fn vec3_val(v: &Value) -> Option<Vec3> {
+    let arr = v.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let z = arr[2].as_f64()?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some(Vec3::new(x, y, z))
+}
+
+fn parse_expr_val(cmd: &str, field: &str, v: &Value) -> Result<Expr> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() && s.len() <= 256 => Ok(Expr::new(s.trim())),
+        Value::Number(n) => {
+            let f = n.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad(cmd, format!("`{field}` must be finite")))?;
+            Ok(Expr::new(format!("{f}")))
+        }
+        _ => Err(bad(cmd, format!("`{field}` must be a number or expression string"))),
+    }
+}
+
+fn parse_dir_val(cmd: &str, field: &str, v: &Value) -> Result<Dir> {
+    let dir = super::features::axis_dir_form(v).map_err(|_| bad(cmd, format!("`{field}` must be X, Y, Z, -X, -Y, -Z, or a non-zero [x, y, z]")))?;
+    Ok(Dir(dir))
+}
+
+fn parse_anchor(cmd: &str, v: &Value, body_override: Option<String>) -> Result<(GeoRef, Option<String>)> {
+    // Allow shorthand `[x, y, z]` as a point anchor.
+    if let Some(p) = vec3_val(v) {
+        return Ok((GeoRef::Point { p }, body_override));
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(bad(cmd, "`anchor` must be [x,y,z] or an object with `point`, `face`, `edge`, `construct_point`, or `origin`"));
+    };
+    let explicit_body = obj.get("body").and_then(Value::as_str).map(str::to_string).or(body_override);
+    if let Some(pv) = obj.get("point") {
+        let p = vec3_val(pv).ok_or_else(|| bad(cmd, "`anchor.point` must be [x, y, z]"))?;
+        return Ok((GeoRef::Point { p }, explicit_body));
+    }
+    if let Some(fv) = obj.get("face") {
+        let at = vec3_val(fv).ok_or_else(|| bad(cmd, "`anchor.face` must be [x, y, z]"))?;
+        let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
+        return Ok((GeoRef::Face { at, name }, explicit_body));
+    }
+    if let Some(ev) = obj.get("edge") {
+        let at = vec3_val(ev).ok_or_else(|| bad(cmd, "`anchor.edge` must be [x, y, z]"))?;
+        let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
+        return Ok((GeoRef::Edge { at, name }, explicit_body));
+    }
+    if let Some(cp) = obj.get("construct_point").and_then(Value::as_str) {
+        return Ok((GeoRef::ConstructPoint { name: cp.into() }, explicit_body));
+    }
+    if obj.get("origin").and_then(Value::as_bool) == Some(true) {
+        return Ok((GeoRef::Origin, explicit_body));
+    }
+    // Also accept native serialized `GeoRef` (`{"type": ...}`).
+    if let Ok(g) = serde_json::from_value::<GeoRef>(v.clone()) {
+        return Ok((g, explicit_body));
+    }
+    Err(bad(cmd, "`anchor` must specify `point`, `face`, `edge`, `construct_point`, `origin`, or a valid GeoRef"))
+}
+
+fn parse_occurrence_path(s: &Session, cmd: &str, occ: &Option<Value>, occ_path: &Option<Vec<u64>>) -> Result<Vec<u64>> {
+    if let Some(path) = occ_path {
+        return Ok(path.clone());
+    }
+    let Some(v) = occ else { return Ok(Vec::new()) };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    if let Some(id) = v.as_u64() {
+        return Ok(vec![id]);
+    }
+    if let Some(name) = v.as_str() {
+        if let Some(o) = s.doc.occurrences.iter().find(|o| o.name == name) {
+            return Ok(vec![o.id]);
+        }
+        if let Some(c) = s.doc.components.iter().find(|c| c.name == name)
+            && let Some(o) = s.doc.occurrences.iter().find(|o| o.component == c.id)
+        {
+            return Ok(vec![o.id]);
+        }
+        return Err(bad(cmd, format!("unknown occurrence or component `{name}`")));
+    }
+    Err(bad(cmd, "`occurrence` must be an occurrence id or name"))
+}
+
+fn apply_meta_param(dst: &mut ConnectorMeta, src: &ConnectorMetaParam) {
+    if let Some(ref v) = src.connector_type {
+        dst.connector_type = v.clone();
+    }
+    if let Some(ref v) = src.subtype {
+        dst.subtype = Some(v.clone());
+    }
+    if let Some(ref v) = src.manufacturer {
+        dst.manufacturer = v.clone();
+    }
+    if let Some(ref v) = src.mpn {
+        dst.mpn = v.clone();
+    }
+    if let Some(ref v) = src.terminal_mpn {
+        dst.terminal_mpn = Some(v.clone());
+    }
+    if let Some(n) = src.pincount {
+        dst.pincount = n;
+    }
+    if let Some(ref pl) = src.pinlabels {
+        dst.pinlabels = pl.clone();
+    }
+    if let Some(ref col) = src.color {
+        dst.color = Some(col.clone());
+    }
+    if let Some(ref p) = src.plating {
+        dst.plating = ContactPlating::parse(p);
+    }
+    if let Some(ref n) = src.notes {
+        dst.notes = n.clone();
+    }
+}
+
+fn parse_route_point(cmd: &str, v: &Value) -> Result<RoutePoint> {
+    if let Some(p) = vec3_val(v) {
+        return Ok(RoutePoint::Position { pos: Position(p) });
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(pv) = obj.get("point")
+            && let Some(p) = vec3_val(pv)
+        {
+            return Ok(RoutePoint::Position { pos: Position(p) });
+        }
+        if let Some(av) = obj.get("anchor") {
+            let (anchor, _) = parse_anchor(cmd, av, None)?;
+            let offset = obj.get("offset").and_then(vec3_val).map(Position);
+            return Ok(RoutePoint::Geo { anchor, offset });
+        }
+    }
+    Err(bad(cmd, "route point must be [x, y, z] or {anchor, offset?}"))
+}
+
+fn parse_covering(cmd: &str, v: &Value) -> Result<Option<CoveringSpec>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(bad(cmd, "`covering` must be an object with `kind`"));
+    };
+    let kind_str = obj.get("kind").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`covering.kind` is required"))?;
+    let kind = match kind_str.to_ascii_lowercase().as_str() {
+        "pet_braid" | "braid" | "pet" => CoveringKind::PetBraid,
+        "corrugated_loom" | "loom" | "conduit" => CoveringKind::CorrugatedLoom,
+        "heatshrink" | "heat_shrink" => CoveringKind::Heatshrink,
+        "tape" | "kapton" => CoveringKind::Tape,
+        "pvc_sleeve" | "pvc" => CoveringKind::PvcSleeve,
+        "custom" => CoveringKind::Custom,
+        _ => return Err(bad(cmd, format!("unknown covering kind `{kind_str}`"))),
+    };
+    let wall_mm = obj.get("wall_mm").and_then(Value::as_f64).filter(|w| w.is_finite() && *w >= 0.0);
+    let color = obj.get("color").and_then(Value::as_str).map(str::to_string);
+    let mpn = obj.get("mpn").and_then(Value::as_str).map(str::to_string);
+    Ok(Some(CoveringSpec { kind, wall_mm, color, mpn }))
+}
+
+fn parse_route_nodes(cmd: &str, raw_nodes: &[Value]) -> Result<Vec<RouteNodeSpec>> {
+    if raw_nodes.is_empty() || raw_nodes.len() > 256 {
+        return Err(bad(cmd, "`nodes` must contain between 1 and 256 entries"));
+    }
+    let mut out = Vec::with_capacity(raw_nodes.len());
+    let mut seen_ids = BTreeSet::new();
+    for v in raw_nodes {
+        let Some(obj) = v.as_object() else {
+            return Err(bad(cmd, "each node must be an object"));
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad(cmd, "each node needs a non-empty `id`"))?;
+        if !seen_ids.insert(id.to_string()) {
+            return Err(bad(cmd, format!("duplicate node id `{id}`")));
+        }
+        let kind_str =
+            obj.get("kind").and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("node `{id}` missing `kind` (port|clip|branch|waypoint)")))?;
+        let occ_path: Vec<u64> =
+            obj.get("occurrence_path").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let kind = match kind_str.to_ascii_lowercase().as_str() {
+            "port" => {
+                let refdes = obj.get("refdes").and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("port node `{id}` requires `refdes`")))?;
+                RouteNodeKind::Port { refdes: refdes.to_string(), feature: None, occurrence_path: occ_path }
+            }
+            "clip" => {
+                let tag = obj.get("tag").and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("clip node `{id}` requires `tag`")))?;
+                RouteNodeKind::Clip { tag: tag.to_string(), feature: None, occurrence_path: occ_path }
+            }
+            "branch" => {
+                let pv = obj.get("position").ok_or_else(|| bad(cmd, format!("branch node `{id}` requires `position`")))?;
+                let position = parse_route_point(cmd, pv)?;
+                let tangent = match obj.get("tangent") {
+                    None | Some(Value::Null) => None,
+                    Some(tv) => Some(parse_dir_val(cmd, "tangent", tv)?),
+                };
+                RouteNodeKind::Branch { position, tangent }
+            }
+            "waypoint" => {
+                let pv = obj.get("position").ok_or_else(|| bad(cmd, format!("waypoint node `{id}` requires `position`")))?;
+                let position = parse_route_point(cmd, pv)?;
+                RouteNodeKind::Waypoint { position }
+            }
+            _ => return Err(bad(cmd, format!("unknown node kind `{kind_str}` (expected port|clip|branch|waypoint)"))),
+        };
+        out.push(RouteNodeSpec { id: id.to_string(), kind });
+    }
+    Ok(out)
+}
+
+fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmentSpec>> {
+    if raw_segs.is_empty() || raw_segs.len() > 256 {
+        return Err(bad(cmd, "`segments` must contain between 1 and 256 entries"));
+    }
+    let mut out = Vec::with_capacity(raw_segs.len());
+    let mut seen_ids = BTreeSet::new();
+    for v in raw_segs {
+        let Some(obj) = v.as_object() else {
+            return Err(bad(cmd, "each segment must be an object"));
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| bad(cmd, "each segment needs a non-empty `id`"))?;
+        if !seen_ids.insert(id.to_string()) {
+            return Err(bad(cmd, format!("duplicate segment id `{id}`")));
+        }
+        let from = obj.get("from").and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("segment `{id}` requires `from`")))?;
+        let to = obj.get("to").and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("segment `{id}` requires `to`")))?;
+        let clips: Vec<String> =
+            obj.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let mut waypoints = Vec::new();
+        if let Some(wps) = obj.get("waypoints").and_then(Value::as_array) {
+            for wp in wps {
+                waypoints.push(parse_route_point(cmd, wp)?);
+            }
+        }
+        let covering = match obj.get("covering") {
+            None | Some(Value::Null) => None,
+            Some(cv) => parse_covering(cmd, cv)?,
+        };
+        let slack_percent = match obj.get("slack_percent") {
+            None | Some(Value::Null) => Expr::new("5"),
+            Some(sv) => parse_expr_val(cmd, "slack_percent", sv)?,
+        };
+        let extra_length = match obj.get("extra_length") {
+            None | Some(Value::Null) => Expr::new("0 mm"),
+            Some(ev) => parse_expr_val(cmd, "extra_length", ev)?,
+        };
+        let is_dynamic = obj.get("is_dynamic").and_then(Value::as_bool).unwrap_or(false);
+        let min_bend_factor = match obj.get("min_bend_factor") {
+            None | Some(Value::Null) => Expr::new(if is_dynamic { "8" } else { "6" }),
+            Some(mv) => parse_expr_val(cmd, "min_bend_factor", mv)?,
+        };
+        let min_bend_radius_floor = match obj.get("min_bend_radius_floor") {
+            None | Some(Value::Null) => None,
+            Some(fv) => Some(parse_expr_val(cmd, "min_bend_radius_floor", fv)?),
+        };
+        let fallback_od = match obj.get("fallback_od") {
+            None | Some(Value::Null) => None,
+            Some(ov) => Some(parse_expr_val(cmd, "fallback_od", ov)?),
+        };
+        out.push(RouteSegmentSpec {
+            id: id.to_string(),
+            from: from.to_string(),
+            to: to.to_string(),
+            clips,
+            waypoints,
+            covering,
+            slack_percent,
+            extra_length,
+            min_bend_factor,
+            min_bend_radius_floor,
+            fallback_od,
+            is_dynamic,
+        });
+    }
+    Ok(out)
+}
+
+fn capture_anchor_face_name(s: &Session, anchor: GeoRef, body: Option<&str>) -> GeoRef {
+    match anchor {
+        GeoRef::Face { at, name: None } => {
+            let st = s.model.state();
+            let captured = body
+                .and_then(|b| st.body(b))
+                .and_then(|mb| solidcraft_doc::naming::face_name_at_body(mb, at))
+                .or_else(|| solidcraft_doc::naming::face_names_at(&st, &[at]).into_iter().next().filter(|n| !n.is_empty()));
+            GeoRef::Face { at, name: captured }
+        }
+        other => other,
+    }
+}
+
+fn feature_error_detail(s: &Session, fid: u64) -> Option<String> {
+    s.model.results.iter().find(|r| r.id == fid).and_then(|r| r.error.as_ref().map(ToString::to_string))
+}
+
+fn find_route(s: &Session, cmd: &str, harness: Option<&Value>) -> Result<Vec<EvaluatedHarnessRoute>> {
+    let st = s.model.state();
+    match harness {
+        None | Some(Value::Null) => {
+            let routes: Vec<EvaluatedHarnessRoute> = st.harness_routes.values().cloned().collect();
+            if routes.is_empty() {
+                if let Some(f) = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::HarnessRoute { .. }))
+                    && let Some(err) = feature_error_detail(s, f.id)
+                {
+                    return Err(bad(cmd, format!("harness route `{}` failed to evaluate: {err}", f.name)));
+                }
+                return Err(bad(cmd, "no evaluated harness routes in the design"));
+            }
+            Ok(routes)
+        }
+        Some(v) => {
+            if let Some(id) = v.as_u64() {
+                if let Some(r) = st.harness_routes.get(&id) {
+                    return Ok(vec![r.clone()]);
+                }
+                if let Some(err) = feature_error_detail(s, id) {
+                    return Err(bad(cmd, format!("harness route {id} failed to evaluate: {err}")));
+                }
+                return Err(bad(cmd, format!("no harness route with feature id {id}")));
+            }
+            if let Some(name) = v.as_str() {
+                if let Some(r) = st.harness_routes.values().find(|r| r.name == name) {
+                    return Ok(vec![r.clone()]);
+                }
+                if let Some(f) =
+                    s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::HarnessRoute { spec } if spec.name == name || f.name == name))
+                    && let Some(err) = feature_error_detail(s, f.id)
+                {
+                    return Err(bad(cmd, format!("harness route `{name}` failed to evaluate: {err}")));
+                }
+                return Err(bad(cmd, format!("no harness route named `{name}`")));
+            }
+            Err(bad(cmd, "`harness` must be a harness name or feature id"))
+        }
+    }
+}
+
+fn find_route_feature_id(s: &Session, cmd: &str, harness: &Value) -> Result<u64> {
+    if let Some(id) = harness.as_u64() {
+        if s.doc.features.iter().any(|f| f.id == id && matches!(f.kind, FeatureKind::HarnessRoute { .. })) {
+            return Ok(id);
+        }
+        return Err(bad(cmd, format!("no harness route feature with id {id}")));
+    }
+    if let Some(name) = harness.as_str() {
+        if let Some(f) = s.doc.features.iter().find(|f| match &f.kind {
+            FeatureKind::HarnessRoute { spec } => spec.name == name || f.name == name,
+            _ => false,
+        }) {
+            return Ok(f.id);
+        }
+        return Err(bad(cmd, format!("no harness route named `{name}`")));
+    }
+    Err(bad(cmd, "`harness` must be a harness name or feature id"))
+}
+
+fn build_bom_for_route(s: &Session, route: &EvaluatedHarnessRoute, round_up_mm: f64, slack_override_pct: Option<f64>) -> HarnessBom {
+    let st = s.model.state();
+    let mut port_internal = BTreeMap::new();
+    for p in st.harness_ports.values() {
+        port_internal.insert(p.refdes.clone(), p.internal_length_mm);
+    }
+    let seg_inputs: Vec<BomSegmentInput> = route
+        .segments
+        .iter()
+        .map(|seg| BomSegmentInput {
+            segment_id: seg.id.clone(),
+            arc_length_mm: seg.arc_length_mm,
+            slack_fraction: slack_override_pct.map_or(seg.slack_fraction, |pct| (pct / 100.0).max(0.0)),
+            extra_length_mm: seg.extra_length_mm,
+            core_od_mm: seg.sizing.core_od_mm,
+            bundle_od_mm: seg.sizing.bundle_od_mm,
+            covering: seg.covering.clone(),
+        })
+        .collect();
+    build_harness_bom(&route.name, &s.doc.harness_netlist, &route.routed_wires, &seg_inputs, &port_internal, round_up_mm)
+}
+
+fn route_result_json(cmd: &str, route: &EvaluatedHarnessRoute) -> Result<Value> {
+    let total_len: f64 = route.segments.iter().map(|seg| seg.arc_length_mm).sum();
+    let segments: Vec<SegmentSummary> = route
+        .segments
+        .iter()
+        .map(|seg| SegmentSummary {
+            id: seg.id.clone(),
+            from: seg.from_node.clone(),
+            to: seg.to_node.clone(),
+            arc_length_mm: seg.arc_length_mm,
+            bundle_od_mm: seg.sizing.bundle_od_mm,
+            wire_count: seg.sizing.wire_count,
+            min_bend_radius_mm: seg.bend_cert.min_radius_mm.is_finite().then_some(seg.bend_cert.min_radius_mm),
+            required_bend_radius_mm: seg.required_bend_radius_mm,
+            is_dynamic: seg.is_dynamic,
+        })
+        .collect();
+    let res = HarnessRouteResult {
+        feature_id: route.feature_id,
+        name: route.name.clone(),
+        bodies: route.bodies.clone(),
+        total_bundle_length_mm: total_len,
+        routed_wires: route.routed_wires.len(),
+        segments,
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Port Commands
+// ============================================================================
+
+fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.port.create";
+    let req: HarnessPortCreateParams = crate::schema::read(cmd, p)?;
+    let refdes = req.refdes.trim().to_string();
+    if refdes.is_empty() {
+        return Err(bad(cmd, "`refdes` must not be empty"));
+    }
+    let (raw_anchor, body) = parse_anchor(cmd, &req.anchor, req.body)?;
+    let anchor = capture_anchor_face_name(s, raw_anchor, body.as_deref());
+    let occurrence_path = parse_occurrence_path(s, cmd, &req.occurrence, &req.occurrence_path)?;
+    let exit_dir = match &req.exit_dir {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_dir_val(cmd, "exit_dir", v)?),
+    };
+    let stub_length = match &req.stub_length {
+        None | Some(Value::Null) => Expr::new("12 mm"),
+        Some(v) => parse_expr_val(cmd, "stub_length", v)?,
+    };
+    let internal_length = match &req.internal_length {
+        None | Some(Value::Null) => Expr::new("10 mm"),
+        Some(v) => parse_expr_val(cmd, "internal_length", v)?,
+    };
+    let mating_clearance = match &req.mating_clearance {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_expr_val(cmd, "mating_clearance", v)?),
+    };
+    let mut meta = ConnectorMeta::default();
+    if let Some(ref mp) = req.meta {
+        apply_meta_param(&mut meta, mp);
+    }
+
+    let spec = HarnessPortSpec {
+        refdes: refdes.clone(),
+        anchor,
+        body,
+        occurrence_path,
+        exit_dir,
+        flip_exit: req.flip_exit.unwrap_or(false),
+        stub_length,
+        internal_length,
+        mating_clearance,
+        meta: meta.clone(),
+    };
+
+    // Sync explicit connector metadata into the document's netlist so DRC/BOM immediately sees it.
+    if req.meta.is_some() {
+        let entry = s
+            .doc_mut()
+            .harness_netlist
+            .connectors
+            .entry(refdes.clone())
+            .or_insert_with(|| solidcraft_doc::harness::LogicalConnector { refdes: refdes.clone(), meta: ConnectorMeta::default() });
+        if let Some(ref mp) = req.meta {
+            apply_meta_param(&mut entry.meta, mp);
+        }
+    }
+
+    let added = super::features::add_feature_local(s, p, FeatureKind::HarnessPort { spec: Box::new(spec) })?;
+    let fid = added.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "missing feature id".into()))?;
+    let st = s.model.state();
+    let eval = st.harness_ports.get(&fid).ok_or_else(|| bad(cmd, format!("harness port `{refdes}` did not evaluate")))?;
+    let res = HarnessPortResult {
+        feature_id: eval.feature_id,
+        refdes: eval.refdes.clone(),
+        occurrence_path: eval.occurrence_path.clone(),
+        world_origin: [eval.world_origin.x, eval.world_origin.y, eval.world_origin.z],
+        world_exit_dir: [eval.world_exit_dir.x, eval.world_exit_dir.y, eval.world_exit_dir.z],
+        stub_length_mm: eval.stub_length_mm,
+        internal_length_mm: eval.internal_length_mm,
+        bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.port.edit";
+    let req: HarnessPortEditParams = crate::schema::read(cmd, p)?;
+    let fid = if let Some(id) = req.feature {
+        id
+    } else if let Some(ref refdes) = req.refdes {
+        s.doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                FeatureKind::HarnessPort { spec } if spec.refdes == *refdes => Some(f.id),
+                _ => None,
+            })
+            .ok_or_else(|| bad(cmd, format!("unknown harness port `{refdes}`")))?
+    } else {
+        return Err(bad(cmd, "specify `refdes` or `feature`"));
+    };
+
+    let new_occ = if req.occurrence.is_some() || req.occurrence_path.is_some() {
+        Some(parse_occurrence_path(s, cmd, &req.occurrence, &req.occurrence_path)?)
+    } else {
+        None
+    };
+
+    let new_anchor = match &req.anchor {
+        Some(av) => {
+            let (raw, b) = parse_anchor(cmd, av, req.body.clone())?;
+            let eff_body = b.as_deref().or(req.body.as_deref());
+            Some((capture_anchor_face_name(s, raw, eff_body), b))
+        }
+        None => None,
+    };
+
+    let updated_refdes = {
+        let feat = s.doc_mut().feature_mut(fid).ok_or_else(|| bad(cmd, format!("unknown feature {fid}")))?;
+        let FeatureKind::HarnessPort { spec } = &mut feat.kind else {
+            return Err(bad(cmd, format!("feature {fid} is not a harness port")));
+        };
+        if let Some((anchor, body)) = new_anchor {
+            spec.anchor = anchor;
+            if body.is_some() {
+                spec.body = body;
+            }
+        } else if let Some(b) = req.body {
+            spec.body = Some(b);
+        }
+        if let Some(occ) = new_occ {
+            spec.occurrence_path = occ;
+        }
+        if let Some(ref ev) = req.exit_dir {
+            spec.exit_dir = if ev.is_null() { None } else { Some(parse_dir_val(cmd, "exit_dir", ev)?) };
+        }
+        if let Some(flip) = req.flip_exit {
+            spec.flip_exit = flip;
+        }
+        if let Some(ref sv) = req.stub_length {
+            spec.stub_length = parse_expr_val(cmd, "stub_length", sv)?;
+        }
+        if let Some(ref iv) = req.internal_length {
+            spec.internal_length = parse_expr_val(cmd, "internal_length", iv)?;
+        }
+        if let Some(ref mv) = req.mating_clearance {
+            spec.mating_clearance = if mv.is_null() { None } else { Some(parse_expr_val(cmd, "mating_clearance", mv)?) };
+        }
+        if let Some(ref mp) = req.meta {
+            apply_meta_param(&mut spec.meta, mp);
+        }
+        spec.refdes.clone()
+    };
+    if let Some(ref mp) = req.meta {
+        let entry = s
+            .doc_mut()
+            .harness_netlist
+            .connectors
+            .entry(updated_refdes.clone())
+            .or_insert_with(|| solidcraft_doc::harness::LogicalConnector { refdes: updated_refdes.clone(), meta: ConnectorMeta::default() });
+        apply_meta_param(&mut entry.meta, mp);
+    }
+
+    s.refresh();
+    let st = s.model.state();
+    let eval = st.harness_ports.get(&fid).ok_or_else(|| bad(cmd, "harness port did not evaluate after edit"))?;
+    let res = HarnessPortResult {
+        feature_id: eval.feature_id,
+        refdes: eval.refdes.clone(),
+        occurrence_path: eval.occurrence_path.clone(),
+        world_origin: [eval.world_origin.x, eval.world_origin.y, eval.world_origin.z],
+        world_exit_dir: [eval.world_exit_dir.x, eval.world_exit_dir.y, eval.world_exit_dir.z],
+        stub_length_mm: eval.stub_length_mm,
+        internal_length_mm: eval.internal_length_mm,
+        bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn port_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.port.delete";
+    let req: HarnessPortDeleteParams = crate::schema::read(cmd, p)?;
+    let (fid, name) = if let Some(id) = req.feature {
+        let f = s
+            .doc
+            .features
+            .iter()
+            .find(|f| f.id == id && matches!(f.kind, FeatureKind::HarnessPort { .. }))
+            .ok_or_else(|| bad(cmd, format!("unknown harness port feature {id}")))?;
+        (f.id, f.name.clone())
+    } else if let Some(ref refdes) = req.refdes {
+        let f = s
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(&f.kind, FeatureKind::HarnessPort { spec } if spec.refdes == *refdes))
+            .ok_or_else(|| bad(cmd, format!("unknown harness port `{refdes}`")))?;
+        (f.id, refdes.clone())
+    } else {
+        return Err(bad(cmd, "specify `refdes` or `feature`"));
+    };
+    s.doc_mut().features.retain(|f| f.id != fid);
+    s.refresh();
+    serde_json::to_value(HarnessDeleteResult { deleted_feature_id: fid, name }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn port_list(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.port.list";
+    let req: HarnessPortListParams = crate::schema::read(cmd, p)?;
+    let st = s.model.state();
+    let ports: Vec<HarnessPortResult> = st
+        .harness_ports
+        .values()
+        .filter(|pt| req.component.is_none_or(|c| pt.component == c))
+        .map(|eval| HarnessPortResult {
+            feature_id: eval.feature_id,
+            refdes: eval.refdes.clone(),
+            occurrence_path: eval.occurrence_path.clone(),
+            world_origin: [eval.world_origin.x, eval.world_origin.y, eval.world_origin.z],
+            world_exit_dir: [eval.world_exit_dir.x, eval.world_exit_dir.y, eval.world_exit_dir.z],
+            stub_length_mm: eval.stub_length_mm,
+            internal_length_mm: eval.internal_length_mm,
+            bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
+        })
+        .collect();
+    serde_json::to_value(HarnessPortListResult { ports }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Clip Commands
+// ============================================================================
+
+fn clip_create(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.clip.create";
+    let req: HarnessClipCreateParams = crate::schema::read(cmd, p)?;
+    let tag = req.tag.trim().to_string();
+    if tag.is_empty() {
+        return Err(bad(cmd, "`tag` must not be empty"));
+    }
+    let (raw_anchor, body) = parse_anchor(cmd, &req.anchor, req.body)?;
+    let anchor = capture_anchor_face_name(s, raw_anchor, body.as_deref());
+    let occurrence_path = parse_occurrence_path(s, cmd, &req.occurrence, &req.occurrence_path)?;
+    let axis = match &req.axis {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_dir_val(cmd, "axis", v)?),
+    };
+    let pass_length = match &req.pass_length {
+        None | Some(Value::Null) => Expr::new("0 mm"),
+        Some(v) => parse_expr_val(cmd, "pass_length", v)?,
+    };
+    let max_bundle_od = match &req.max_bundle_od {
+        None | Some(Value::Null) => Expr::new("20 mm"),
+        Some(v) => parse_expr_val(cmd, "max_bundle_od", v)?,
+    };
+    let normal_offset = match &req.normal_offset {
+        None | Some(Value::Null) => Expr::new("0 mm"),
+        Some(v) => parse_expr_val(cmd, "normal_offset", v)?,
+    };
+
+    let spec = HarnessClipSpec {
+        tag: tag.clone(),
+        anchor,
+        body,
+        occurrence_path,
+        axis,
+        pass_length,
+        max_bundle_od,
+        normal_offset,
+        is_strain_relief: req.is_strain_relief.unwrap_or(false),
+        zone: req.zone,
+    };
+
+    let added = super::features::add_feature_local(s, p, FeatureKind::HarnessClip { spec: Box::new(spec) })?;
+    let fid = added.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "missing feature id".into()))?;
+    let st = s.model.state();
+    let eval = st.harness_clips.get(&fid).ok_or_else(|| bad(cmd, format!("harness clip `{tag}` did not evaluate")))?;
+    let res = HarnessClipResult {
+        feature_id: eval.feature_id,
+        tag: eval.tag.clone(),
+        occurrence_path: eval.occurrence_path.clone(),
+        world_origin: [eval.world_origin.x, eval.world_origin.y, eval.world_origin.z],
+        world_axis: eval.world_axis.map(|a| [a.x, a.y, a.z]),
+        max_bundle_od_mm: eval.max_bundle_od_mm,
+        is_strain_relief: eval.is_strain_relief,
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn clip_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.clip.edit";
+    let req: HarnessClipEditParams = crate::schema::read(cmd, p)?;
+    let fid = if let Some(id) = req.feature {
+        id
+    } else if let Some(ref tag) = req.tag {
+        s.doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                FeatureKind::HarnessClip { spec } if spec.tag == *tag => Some(f.id),
+                _ => None,
+            })
+            .ok_or_else(|| bad(cmd, format!("unknown harness clip `{tag}`")))?
+    } else {
+        return Err(bad(cmd, "specify `tag` or `feature`"));
+    };
+
+    let new_occ = if req.occurrence.is_some() || req.occurrence_path.is_some() {
+        Some(parse_occurrence_path(s, cmd, &req.occurrence, &req.occurrence_path)?)
+    } else {
+        None
+    };
+
+    let new_anchor = match &req.anchor {
+        Some(av) => {
+            let (raw, b) = parse_anchor(cmd, av, req.body.clone())?;
+            let eff_body = b.as_deref().or(req.body.as_deref());
+            Some((capture_anchor_face_name(s, raw, eff_body), b))
+        }
+        None => None,
+    };
+
+    {
+        let feat = s.doc_mut().feature_mut(fid).ok_or_else(|| bad(cmd, format!("unknown feature {fid}")))?;
+        let FeatureKind::HarnessClip { spec } = &mut feat.kind else {
+            return Err(bad(cmd, format!("feature {fid} is not a harness clip")));
+        };
+        if let Some((anchor, body)) = new_anchor {
+            spec.anchor = anchor;
+            if body.is_some() {
+                spec.body = body;
+            }
+        } else if let Some(b) = req.body {
+            spec.body = Some(b);
+        }
+        if let Some(occ) = new_occ {
+            spec.occurrence_path = occ;
+        }
+        if let Some(ref av) = req.axis {
+            spec.axis = if av.is_null() { None } else { Some(parse_dir_val(cmd, "axis", av)?) };
+        }
+        if let Some(ref pv) = req.pass_length {
+            spec.pass_length = parse_expr_val(cmd, "pass_length", pv)?;
+        }
+        if let Some(ref mv) = req.max_bundle_od {
+            spec.max_bundle_od = parse_expr_val(cmd, "max_bundle_od", mv)?;
+        }
+        if let Some(ref nv) = req.normal_offset {
+            spec.normal_offset = parse_expr_val(cmd, "normal_offset", nv)?;
+        }
+        if let Some(sr) = req.is_strain_relief {
+            spec.is_strain_relief = sr;
+        }
+        if let Some(z) = req.zone {
+            spec.zone = Some(z);
+        }
+    }
+
+    s.refresh();
+    let st = s.model.state();
+    let eval = st.harness_clips.get(&fid).ok_or_else(|| bad(cmd, "harness clip did not evaluate after edit"))?;
+    let res = HarnessClipResult {
+        feature_id: eval.feature_id,
+        tag: eval.tag.clone(),
+        occurrence_path: eval.occurrence_path.clone(),
+        world_origin: [eval.world_origin.x, eval.world_origin.y, eval.world_origin.z],
+        world_axis: eval.world_axis.map(|a| [a.x, a.y, a.z]),
+        max_bundle_od_mm: eval.max_bundle_od_mm,
+        is_strain_relief: eval.is_strain_relief,
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn clip_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.clip.delete";
+    let req: HarnessClipDeleteParams = crate::schema::read(cmd, p)?;
+    let (fid, name) = if let Some(id) = req.feature {
+        let f = s
+            .doc
+            .features
+            .iter()
+            .find(|f| f.id == id && matches!(f.kind, FeatureKind::HarnessClip { .. }))
+            .ok_or_else(|| bad(cmd, format!("unknown harness clip feature {id}")))?;
+        (f.id, f.name.clone())
+    } else if let Some(ref tag) = req.tag {
+        let f = s
+            .doc
+            .features
+            .iter()
+            .find(|f| matches!(&f.kind, FeatureKind::HarnessClip { spec } if spec.tag == *tag))
+            .ok_or_else(|| bad(cmd, format!("unknown harness clip `{tag}`")))?;
+        (f.id, tag.clone())
+    } else {
+        return Err(bad(cmd, "specify `tag` or `feature`"));
+    };
+    s.doc_mut().features.retain(|f| f.id != fid);
+    s.refresh();
+    serde_json::to_value(HarnessDeleteResult { deleted_feature_id: fid, name }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Route Commands
+// ============================================================================
+
+fn route_create(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.route.create";
+    let req: HarnessRouteCreateParams = crate::schema::read(cmd, p)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(bad(cmd, "`name` must not be empty"));
+    }
+    let nodes = parse_route_nodes(cmd, &req.nodes)?;
+    let segments = parse_route_segments(cmd, &req.segments)?;
+    let packing_factor = match &req.packing_factor {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_expr_val(cmd, "packing_factor", v)?),
+    };
+    let spec = HarnessRouteSpec { name: name.clone(), nodes, segments, netlist_filter: req.netlist_filter, packing_factor };
+
+    let added = super::features::add_feature_local(s, p, FeatureKind::HarnessRoute { spec: Box::new(spec) })?;
+    let fid = added.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "missing feature id".into()))?;
+    let st = s.model.state();
+    let eval = st.harness_routes.get(&fid).ok_or_else(|| bad(cmd, format!("harness route `{name}` did not evaluate")))?;
+    route_result_json(cmd, eval)
+}
+
+fn route_edit(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.route.edit";
+    let req: HarnessRouteEditParams = crate::schema::read(cmd, p)?;
+    let fid = find_route_feature_id(s, cmd, &req.harness)?;
+
+    let parsed_nodes = match &req.nodes {
+        Some(raw) => Some(parse_route_nodes(cmd, raw)?),
+        None => None,
+    };
+    let parsed_segs = match &req.segments {
+        Some(raw) => Some(parse_route_segments(cmd, raw)?),
+        None => None,
+    };
+
+    {
+        let feat = s.doc_mut().feature_mut(fid).ok_or_else(|| bad(cmd, format!("unknown feature {fid}")))?;
+        let FeatureKind::HarnessRoute { spec } = &mut feat.kind else {
+            return Err(bad(cmd, format!("feature {fid} is not a harness route")));
+        };
+        if let Some(nodes) = parsed_nodes {
+            spec.nodes = nodes;
+        }
+        if let Some(segs) = parsed_segs {
+            spec.segments = segs;
+        }
+        if let Some(nf) = req.netlist_filter {
+            spec.netlist_filter = Some(nf);
+        }
+        if let Some(ref mv) = req.move_node {
+            let id = mv.get("id").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`move_node.id` is required"))?;
+            let pv = mv.get("position").ok_or_else(|| bad(cmd, "`move_node.position` is required"))?;
+            let rp = parse_route_point(cmd, pv)?;
+            let node = spec.nodes.iter_mut().find(|n| n.id == id).ok_or_else(|| bad(cmd, format!("unknown node `{id}`")))?;
+            match &mut node.kind {
+                RouteNodeKind::Branch { position, .. } | RouteNodeKind::Waypoint { position } => *position = rp,
+                _ => return Err(bad(cmd, format!("node `{id}` is a port/clip; edit its port/clip feature instead"))),
+            }
+        }
+        if let Some(ref cv) = req.set_covering {
+            let sid = cv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_covering.segment` is required"))?;
+            let cov = match cv.get("covering") {
+                None | Some(Value::Null) => None,
+                Some(v) => parse_covering(cmd, v)?,
+            };
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.covering = cov;
+        }
+        if let Some(ref sv) = req.set_slack {
+            let sid = sv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_slack.segment` is required"))?;
+            let val = sv.get("slack_percent").ok_or_else(|| bad(cmd, "`set_slack.slack_percent` is required"))?;
+            let expr = parse_expr_val(cmd, "slack_percent", val)?;
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.slack_percent = expr;
+        }
+        if let Some(ref dv) = req.set_dynamic {
+            let sid = dv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_dynamic.segment` is required"))?;
+            let flag = dv.get("is_dynamic").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "`set_dynamic.is_dynamic` must be bool"))?;
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.is_dynamic = flag;
+        }
+        if let Some(ref clv) = req.set_clips {
+            let sid = clv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_clips.segment` is required"))?;
+            let clips: Vec<String> = clv
+                .get("clips")
+                .and_then(Value::as_array)
+                .ok_or_else(|| bad(cmd, "`set_clips.clips` must be an array of clip tags"))?
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.clips = clips;
+        }
+        if let Some(ref wpv) = req.set_waypoints {
+            let sid = wpv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_waypoints.segment` is required"))?;
+            let arr = wpv.get("waypoints").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`set_waypoints.waypoints` must be an array"))?;
+            let mut wps = Vec::with_capacity(arr.len());
+            for wp in arr {
+                wps.push(parse_route_point(cmd, wp)?);
+            }
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.waypoints = wps;
+        }
+        if let Some(ref mbv) = req.set_min_bend_factor {
+            let sid = mbv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_min_bend_factor.segment` is required"))?;
+            let val = mbv.get("min_bend_factor").ok_or_else(|| bad(cmd, "`set_min_bend_factor.min_bend_factor` is required"))?;
+            let expr = parse_expr_val(cmd, "min_bend_factor", val)?;
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.min_bend_factor = expr;
+        }
+    }
+
+    // If the edited route references any clips or ports created later in the timeline, move the
+    // route feature after the last referenced port/clip so timeline evaluation always sees them.
+    {
+        let (needed_ports, needed_clips): (BTreeSet<String>, BTreeSet<String>) = s
+            .doc
+            .features
+            .iter()
+            .find(|f| f.id == fid)
+            .and_then(|f| match &f.kind {
+                FeatureKind::HarnessRoute { spec } => {
+                    let mut ps = BTreeSet::new();
+                    let mut cs = BTreeSet::new();
+                    for n in &spec.nodes {
+                        match &n.kind {
+                            RouteNodeKind::Port { refdes, .. } => {
+                                ps.insert(refdes.clone());
+                            }
+                            RouteNodeKind::Clip { tag, .. } => {
+                                cs.insert(tag.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    for seg in &spec.segments {
+                        for tag in &seg.clips {
+                            cs.insert(tag.clone());
+                        }
+                    }
+                    Some((ps, cs))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let cur_idx = s.doc.features.iter().position(|f| f.id == fid);
+        let max_dep_idx = s
+            .doc
+            .features
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, f)| match &f.kind {
+                FeatureKind::HarnessPort { spec } if needed_ports.contains(&spec.refdes) => Some(idx),
+                FeatureKind::HarnessClip { spec } if needed_clips.contains(&spec.tag) => Some(idx),
+                _ => None,
+            })
+            .max();
+        if let (Some(ci), Some(mi)) = (cur_idx, max_dep_idx)
+            && ci < mi
+        {
+            let doc = s.doc_mut();
+            let feat = doc.features.remove(ci);
+            doc.features.insert(mi, feat);
+        }
+    }
+
+    s.refresh();
+    let st = s.model.state();
+    let eval = st.harness_routes.get(&fid).ok_or_else(|| {
+        let detail = feature_error_detail(s, fid).unwrap_or_else(|| "unknown error".into());
+        bad(cmd, format!("harness route did not evaluate after edit: {detail}"))
+    })?;
+    route_result_json(cmd, eval)
+}
+
+fn route_delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.route.delete";
+    let req: HarnessRouteDeleteParams = crate::schema::read(cmd, p)?;
+    let fid = find_route_feature_id(s, cmd, &req.harness)?;
+    let name = s.doc.features.iter().find(|f| f.id == fid).map(|f| f.name.clone()).unwrap_or_default();
+    s.doc_mut().features.retain(|f| f.id != fid);
+    s.refresh();
+    serde_json::to_value(HarnessDeleteResult { deleted_feature_id: fid, name }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// WireViz Import & Comment-Preserving Sync
+// ============================================================================
+
+fn wireviz_import(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.wireviz.import";
+    let req: HarnessWirevizImportParams = crate::schema::read(cmd, p)?;
+    if req.path.trim().is_empty() || req.path.len() > MAX_PATH_BYTES {
+        return Err(bad(cmd, "`path` must be a valid WireViz YAML path"));
+    }
+    solidcraft_io::vfs::check(&req.path).map_err(|e| EngineError::Other(e.to_string()))?;
+    let text = solidcraft_io::vfs::read_to_string(&req.path, MAX_WIREVIZ_BYTES).map_err(|e| bad(cmd, format!("reading `{}`: {e}", req.path)))?;
+    let netlist = parse_wireviz_yaml(&text).map_err(|e| bad(cmd, format!("parsing WireViz YAML: {e}")))?;
+
+    let replace = match req.merge_mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("update") => false,
+        Some("replace") => true,
+        Some(other) => return Err(bad(cmd, format!("unknown `merge_mode` `{other}` (expected update or replace)"))),
+    };
+
+    let connectors_imported = netlist.connectors.len();
+    let cables_imported = netlist.cables.len();
+    let wires_imported = netlist.connections.len();
+    let mates_imported = netlist.mates.len();
+
+    s.doc_mut().harness_netlist.merge(netlist, replace);
+    s.refresh();
+
+    let st = s.model.state();
+    let placed_refdes: BTreeSet<&str> = st.harness_ports.values().map(|pt| pt.refdes.as_str()).collect();
+    let mut matched_ports = 0_usize;
+    let mut unmatched_refdes = Vec::new();
+    for refdes in s.doc.harness_netlist.connectors.keys() {
+        if placed_refdes.contains(refdes.as_str()) {
+            matched_ports += 1;
+        } else {
+            unmatched_refdes.push(refdes.clone());
+        }
+    }
+
+    let res = HarnessWirevizImportResult { connectors_imported, cables_imported, wires_imported, mates_imported, matched_ports, unmatched_refdes };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn wireviz_sync(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.wireviz.sync";
+    let req: HarnessWirevizSyncParams = crate::schema::read(cmd, p)?;
+    if req.path.trim().is_empty() || req.path.len() > MAX_PATH_BYTES {
+        return Err(bad(cmd, "`path` must be a valid WireViz YAML path"));
+    }
+    solidcraft_io::vfs::check(&req.path).map_err(|e| EngineError::Other(e.to_string()))?;
+    let yaml_text = solidcraft_io::vfs::read_to_string(&req.path, MAX_WIREVIZ_BYTES).map_err(|e| bad(cmd, format!("reading `{}`: {e}", req.path)))?;
+
+    let round_inc = req.round_up_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(5.0);
+    let routes = find_route(s, cmd, req.harness.as_ref())?;
+    let mut cut_map: BTreeMap<String, f64> = BTreeMap::new();
+    let mut meas_map: BTreeMap<String, f64> = BTreeMap::new();
+    for route in &routes {
+        let bom = build_bom_for_route(s, route, round_inc, req.slack_percent);
+        for (cid, len_m) in bom.cable_cut_lengths_m {
+            cut_map.entry(cid).and_modify(|v| *v = v.max(len_m)).or_insert(len_m);
+        }
+        for (cid, len_m) in bom.cable_measured_3d_m {
+            meas_map.entry(cid).and_modify(|v| *v = v.max(len_m)).or_insert(len_m);
+        }
+    }
+
+    let (patched, diffs) = sync_wireviz_lengths(&yaml_text, &cut_map, &meas_map);
+    let should_write = req.write_lengths.unwrap_or(false) && !req.dry_run.unwrap_or(false);
+    if should_write {
+        solidcraft_io::write_atomic(Path::new(&req.path), patched.as_bytes(), false).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
+
+    let out_diffs: Vec<WirevizDiffEntry> = diffs
+        .into_iter()
+        .map(|d| WirevizDiffEntry {
+            cable: d.cable,
+            old_length_m: d.old_length_m,
+            measured_3d_m: d.measured_3d_m,
+            cut_length_m: d.cut_length_m,
+            delta_mm: d.delta_mm,
+        })
+        .collect();
+    serde_json::to_value(HarnessWirevizSyncResult { path: req.path, diffs: out_diffs, written: should_write })
+        .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// DRC & Kinematic Joint-Sweep Check (`harness.check`)
+// ============================================================================
+
+fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearance_mm: f64, pose_label: Option<&str>) -> Result<Vec<ClearanceHit>> {
+    let ws = s.world_state()?;
+    let harness_bodies: BTreeSet<&str> = route.bodies.iter().map(String::as_str).collect();
+    let ignored_anchors: BTreeSet<&str> = route.anchor_bodies.iter().map(String::as_str).collect();
+    let other_bodies: Vec<String> = ws
+        .bodies
+        .iter()
+        .map(|b| b.name.as_str())
+        .filter(|n| !harness_bodies.contains(*n) && !ignored_anchors.contains(*n))
+        .map(str::to_string)
+        .collect();
+    if other_bodies.is_empty() || route.bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pairs = Vec::new();
+    for hb in &route.bodies {
+        for ob in &other_bodies {
+            pairs.push(json!([hb, ob]));
+        }
+    }
+    let reply = super::clearance::clearance(s, &json!({ "pairs": pairs, "clearance": clearance_mm.max(0.0) }))?;
+    let mut hits = Vec::new();
+    let get_str = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
+        let a = get_str(o, "a");
+        let b = get_str(o, "b");
+        let (hb, ob) = if harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+        hits.push(ClearanceHit {
+            harness_body: hb,
+            other_body: ob,
+            pose: pose_label.map(str::to_string),
+            distance_mm: 0.0,
+            required_clearance_mm: clearance_mm,
+            overlap: true,
+        });
+    }
+    for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(d) = n.get("distance_mm").and_then(Value::as_f64)
+            && d < clearance_mm
+        {
+            let a = get_str(n, "a");
+            let b = get_str(n, "b");
+            let (hb, ob) = if harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+            hits.push(ClearanceHit {
+                harness_body: hb,
+                other_body: ob,
+                pose: pose_label.map(str::to_string),
+                distance_mm: d,
+                required_clearance_mm: clearance_mm,
+                overlap: false,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.check";
+    let req: HarnessCheckParams = crate::schema::read(cmd, p)?;
+    let clearance_mm = req.clearance_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(2.0);
+    let check_clearance = req.check_clearance.unwrap_or(true);
+    let opts = DrcOptions {
+        check_bend_radius: req.check_bend_radius.unwrap_or(true),
+        check_clip_fill: req.check_clip_fill.unwrap_or(true),
+        check_strain_relief: req.check_strain_relief.unwrap_or(true),
+        check_plating_parity: req.check_plating_parity.unwrap_or(true),
+        check_mates: req.check_mates.unwrap_or(true),
+        ..Default::default()
+    };
+
+    let nominal_routes: Vec<EvaluatedHarnessRoute> = find_route(s, cmd, req.harness.as_ref())?;
+    let mut aggregate = DrcReport { ok: true, ..Default::default() };
+    let mut poses_checked = 1_usize;
+
+    // 1. Static nominal pose check.
+    for route in &nominal_routes {
+        let mut rep = run_drc(&route.segments, &route.nodes, &s.doc.harness_netlist, opts, None);
+        if check_clearance {
+            rep.clearance_hits.extend(check_route_clearance(s, route, clearance_mm, None)?);
+            rep.recompute_ok();
+        }
+        aggregate.extend(rep);
+    }
+
+    // 2. Kinematic joint-sweep checks on `Session::scratch()` across every requested joint stroke.
+    if let Some(sweeps) = &req.sweep_joints {
+        for sw in sweeps {
+            if !sw.from.is_finite() || !sw.to.is_finite() || !sw.step.is_finite() || sw.step <= 0.0 {
+                return Err(bad(cmd, "`sweep_joints` entries require finite `from`, `to`, and `step > 0`"));
+            }
+            let dir = if sw.to >= sw.from { 1.0 } else { -1.0 };
+            let span = (sw.to - sw.from).abs();
+            let steps = ((span / sw.step).ceil() as usize).min(MAX_SWEEP_STEPS);
+            let joint_label = sw.joint.as_str().map(str::to_string).unwrap_or_else(|| sw.joint.to_string());
+
+            for k in 0..=steps {
+                let x = if k == steps { sw.to } else { sw.from + dir * (k as f64) * sw.step };
+                let pose_label = format!("{joint_label}={x:.2}");
+                let mut scratch = s.scratch();
+                scratch.doc_mut().assembly.contact_enabled = false;
+                let r = scratch.execute("joint.drive", &json!({"joint": sw.joint, "value": x, "quiet": true}))?;
+                if r.get("held").and_then(Value::as_array).is_some_and(|h| !h.is_empty()) {
+                    return Err(bad(cmd, format!("joint `{joint_label}` could not be driven to {x}")));
+                }
+                // Re-evaluate document so ports, clips, and routed splines deform to the driven occurrence pose!
+                scratch.refresh();
+                poses_checked += 1;
+
+                let posed_routes: Vec<EvaluatedHarnessRoute> = find_route(&scratch, cmd, req.harness.as_ref())?;
+                for (nom, posed) in nominal_routes.iter().zip(posed_routes.iter()) {
+                    let mut pose_opts = opts;
+                    // Static checks (strain relief, plating) already checked on nominal; avoid duplicate clutter.
+                    pose_opts.check_strain_relief = false;
+                    pose_opts.check_plating_parity = false;
+                    let mut rep = run_drc(&posed.segments, &posed.nodes, &scratch.doc.harness_netlist, pose_opts, Some(&pose_label));
+                    rep.over_stretch_violations.extend(check_dynamic_overstretch(&nom.segments, &posed.segments, &pose_label));
+                    if check_clearance {
+                        rep.clearance_hits.extend(check_route_clearance(&mut scratch, posed, clearance_mm, Some(&pose_label))?);
+                    }
+                    rep.recompute_ok();
+                    aggregate.extend(rep);
+                }
+            }
+        }
+    }
+
+    let to_vals = |items: Vec<Value>| items;
+    let res = HarnessCheckResult {
+        ok: aggregate.ok,
+        poses_checked,
+        bend_violations: to_vals(aggregate.bend_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        clip_fill_violations: to_vals(aggregate.clip_fill_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        dynamic_strain_violations: to_vals(aggregate.dynamic_strain_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        plating_mismatches: to_vals(aggregate.plating_mismatches.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        mate_violations: to_vals(aggregate.mate_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        over_stretch_violations: to_vals(aggregate.over_stretch_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        clearance_hits: to_vals(aggregate.clearance_hits.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// BOM & Factory From-To CSV Export (`harness.bom`)
+// ============================================================================
+
+fn harness_bom(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.bom";
+    let req: HarnessBomParams = crate::schema::read(cmd, p)?;
+    let round_inc = req.round_up_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(5.0);
+    let routes = find_route(s, cmd, req.harness.as_ref())?;
+    let route = &routes[0];
+    let bom = build_bom_for_route(s, route, round_inc, None);
+
+    let out_path = if let Some(ref path) = req.path {
+        if path.trim().is_empty() || path.len() > MAX_PATH_BYTES {
+            return Err(bad(cmd, "`path` must be a valid .csv or .json file path"));
+        }
+        solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+        let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let bytes = match ext.as_str() {
+            "csv" => format_from_to_csv(&bom).into_bytes(),
+            "json" => serde_json::to_vec_pretty(&bom).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))?,
+            _ => return Err(bad(cmd, "`path` must end in .csv or .json")),
+        };
+        solidcraft_io::write_atomic(Path::new(path), &bytes, false).map_err(|e| EngineError::Other(e.to_string()))?;
+        Some(path.clone())
+    } else {
+        None
+    };
+
+    let res = HarnessBomResult {
+        harness_name: bom.harness_name,
+        wires: bom.wires.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
+        wire_spools: bom.wire_spools.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
+        connectors: bom.connectors.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
+        coverings: bom.coverings.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
+        total_copper_mass_g: bom.total_copper_mass_g,
+        total_harness_mass_g: bom.total_harness_mass_g,
+        path: out_path,
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// 1:1 2D Nailboard Export (`harness.nailboard.export`)
+// ============================================================================
+
+fn nailboard_export(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.nailboard.export";
+    let req: HarnessNailboardExportParams = crate::schema::read(cmd, p)?;
+    if req.path.trim().is_empty() || req.path.len() > MAX_PATH_BYTES {
+        return Err(bad(cmd, "`path` must be a valid .svg, .dxf, .pdf, or .png file path"));
+    }
+    let ext = Path::new(&req.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "svg" | "dxf" | "pdf" | "png") {
+        return Err(bad(cmd, "`path` must end in .svg, .dxf, .pdf, or .png"));
+    }
+    solidcraft_io::vfs::check(&req.path).map_err(|e| EngineError::Other(e.to_string()))?;
+
+    let scale = req.scale.filter(|x| x.is_finite() && *x > 0.05 && *x <= 10.0).unwrap_or(1.0);
+    let sheet_preset = match req.sheet_size.as_deref() {
+        None => SheetPreset::Auto,
+        Some(raw) => SheetPreset::parse(raw).ok_or_else(|| bad(cmd, format!("unknown `sheet_size` `{raw}` (auto|A3|A2|A1|A0)")))?,
+    };
+    let fold_to_sheet = req.fold_to_sheet.unwrap_or(false);
+    let dpi = f64::from(req.dpi.unwrap_or(150).clamp(25, 600));
+
+    let routes = find_route(s, cmd, Some(&req.harness))?;
+    let route = &routes[0];
+    let bom = build_bom_for_route(s, route, 5.0, None);
+
+    let mut mpns = BTreeMap::new();
+    for (k, c) in &s.doc.harness_netlist.connectors {
+        if !c.meta.mpn.is_empty() {
+            mpns.insert(k.clone(), c.meta.mpn.clone());
+        }
+    }
+    for pt in s.model.state().harness_ports.values() {
+        if !pt.meta.mpn.is_empty() {
+            mpns.entry(pt.refdes.clone()).or_insert_with(|| pt.meta.mpn.clone());
+        }
+    }
+
+    let flat_opts =
+        NailboardOptions { max_width_mm: sheet_preset.dimensions_mm().map(|(w, _)| (w - 60.0) / scale), fold_to_sheet, ..Default::default() };
+    let flat = flatten_harness(&route.name, &route.segments, &route.nodes, &mpns, flat_opts).map_err(|e| bad(cmd, e.to_string()))?;
+
+    let scene_opts = NailboardSceneOptions {
+        scale,
+        sheet_size: sheet_preset,
+        include_wire_table: req.include_wire_table.unwrap_or(true),
+        include_pinout_tables: req.include_pinout_tables.unwrap_or(true),
+        include_shop_notes: req.include_shop_notes.unwrap_or(true),
+    };
+
+    let text_style = TextStyle::default();
+    let mut shaper = |text: &str, at: Vec2, height: f64, angle: f64| {
+        solidcraft_sketch::paper_text(text, None, "en", at, height, angle, &text_style).ok().flatten()
+    };
+
+    let scene = build_nailboard_scene(&flat, &bom, &s.doc.harness_netlist.metadata, scene_opts, &mut shaper).map_err(|e| bad(cmd, e.to_string()))?;
+    let sheet_mm = [scene.size_mm.x, scene.size_mm.y];
+    let prepared = scene.prepare().map_err(|e| bad(cmd, e.to_string()))?;
+
+    let bytes: Vec<u8> = match ext.as_str() {
+        "svg" => paper_svg(&prepared, &NoPictures, dpi).map_err(|e| bad(cmd, e.to_string()))?.0,
+        "dxf" => paper_dxf(&prepared, &|_| 0.45).map_err(|e| bad(cmd, e.to_string()))?.0.into_bytes(),
+        "pdf" => {
+            let pdf_opts = PdfOptions {
+                title: Some(format!("Nailboard - {}", route.name)),
+                output_time: None,
+                layers: true,
+                actual_size: true,
+                text: Default::default(),
+            };
+            paper_pdf(&prepared, &pdf_opts).map_err(|e| bad(cmd, e.to_string()))?.0
+        }
+        "png" => {
+            let mut buf = Vec::new();
+            let png_opts = PngOptions { dpi, colour: PngColour::Rgb };
+            paper_png(&prepared, png_opts, &NoPictures, &mut buf).map_err(|e| bad(cmd, e.to_string()))?;
+            buf
+        }
+        _ => return Err(bad(cmd, "unsupported nailboard format")),
+    };
+
+    let byte_len = bytes.len();
+    solidcraft_io::write_atomic(Path::new(&req.path), &bytes, false).map_err(|e| EngineError::Other(e.to_string()))?;
+
+    let res = HarnessNailboardExportResult {
+        path: req.path,
+        format: ext,
+        sheet_mm,
+        scale,
+        branch_count: flat.segments.len(),
+        folded: flat.folded,
+        collisions_resolved: flat.collisions_resolved,
+        bytes: byte_len,
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Naive Builder's Step-by-Step Build & Robot Install Guide (`harness.guide.export`)
+// ============================================================================
+
+fn guide_export(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.guide.export";
+    let req: HarnessGuideExportParams = crate::schema::read(cmd, p)?;
+    if req.path.trim().is_empty() || req.path.len() > MAX_PATH_BYTES {
+        return Err(bad(cmd, "`path` must be a valid .md or .html file path"));
+    }
+    let ext = Path::new(&req.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "md" | "html") {
+        return Err(bad(cmd, "`path` must end in .md or .html"));
+    }
+    solidcraft_io::vfs::check(&req.path).map_err(|e| EngineError::Other(e.to_string()))?;
+
+    let round_inc = req.round_up_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(5.0);
+    let routes = find_route(s, cmd, Some(&req.harness))?;
+    let route = &routes[0];
+    let bom = build_bom_for_route(s, route, round_inc, None);
+
+    let flat = flatten_harness(&route.name, &route.segments, &route.nodes, &BTreeMap::new(), NailboardOptions::default()).ok();
+    let ctx = BuildGuideContext {
+        nailboard_file: req.nailboard_file,
+        moving_joints: req.moving_joints.unwrap_or_default(),
+        extra_notes: req.extra_notes.unwrap_or_default(),
+    };
+
+    let content = match ext.as_str() {
+        "md" => generate_build_guide_markdown(
+            &route.name,
+            &s.doc.harness_netlist.metadata,
+            &s.doc.harness_netlist,
+            &bom,
+            &route.segments,
+            flat.as_ref(),
+            &ctx,
+        ),
+        "html" => generate_build_guide_html(
+            &route.name,
+            &s.doc.harness_netlist.metadata,
+            &s.doc.harness_netlist,
+            &bom,
+            &route.segments,
+            flat.as_ref(),
+            &ctx,
+        ),
+        _ => return Err(bad(cmd, "unsupported guide format")),
+    };
+
+    let byte_len = content.len();
+    solidcraft_io::write_atomic(Path::new(&req.path), content.as_bytes(), false).map_err(|e| EngineError::Other(e.to_string()))?;
+
+    let res =
+        HarnessGuideExportResult { path: req.path, format: ext, wire_count: bom.wires.len(), connector_count: bom.connectors.len(), bytes: byte_len };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+#[cfg(test)]
+#[path = "harness_tests.rs"]
+mod tests;

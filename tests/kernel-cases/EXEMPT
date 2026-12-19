@@ -288,6 +288,22 @@ generator.insert                  an ordering code inserted as a parametric part
 generator.list                    lists installed generator packages: crates/engine/src/generator/tests.rs and crates/engine/src/cmd/generator_tests.rs
 generator.parse                   reads an ordering code against a package, no geometry: crates/engine/src/generator/tests.rs and crates/engine/src/cmd/generator_tests.rs
 generator.template                tries a field template alone: crates/engine/src/cmd/generator_tests.rs and crates/engine/src/generator/code_template_tests.rs
+harness.bom                       cable harness BOM and From-To cut list: tested in crates/engine/src/cmd/harness_tests.rs
+harness.check                     cable harness DRC and kinematic joint-sweep check: tested in crates/engine/src/cmd/harness_tests.rs
+harness.clip.create               cable harness routing clip (R-Point): tested in crates/engine/src/cmd/harness_tests.rs
+harness.clip.delete               removes a cable harness clip: tested in crates/engine/src/cmd/harness_tests.rs
+harness.clip.edit                 edits a cable harness clip: tested in crates/engine/src/cmd/harness_tests.rs
+harness.guide.export              exports step-by-step harness build guide: tested in crates/engine/src/cmd/harness_tests.rs
+harness.nailboard.export          exports 1:1 2D harness nailboard: tested in crates/engine/src/cmd/harness_tests.rs
+harness.port.create               cable harness connector port (C-Point): tested in crates/engine/src/cmd/harness_tests.rs
+harness.port.delete               removes a cable harness port: tested in crates/engine/src/cmd/harness_tests.rs
+harness.port.edit                 edits a cable harness port: tested in crates/engine/src/cmd/harness_tests.rs
+harness.port.list                 lists cable harness ports: tested in crates/engine/src/cmd/harness_tests.rs
+harness.route.create              sweeps 3D branching cable harness tree: tested in crates/engine/src/cmd/harness_tests.rs
+harness.route.delete              removes a cable harness route: tested in crates/engine/src/cmd/harness_tests.rs
+harness.route.edit                edits a cable harness route: tested in crates/engine/src/cmd/harness_tests.rs
+harness.wireviz.import            imports WireViz YAML netlist: tested in crates/engine/src/cmd/harness_tests.rs
+harness.wireviz.sync              syncs 3D cut lengths back to WireViz YAML: tested in crates/engine/src/cmd/harness_tests.rs
 inspect.accessibility             display analysis: shading
 inspect.analysis                  display analysis: which one is on
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs

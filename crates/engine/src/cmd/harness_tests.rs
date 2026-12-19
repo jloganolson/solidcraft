@@ -1,0 +1,462 @@
+//! End-to-end engine tests for `harness.*`: parametric rebuilds, DRC fault detection,
+//! kinematic joint-sweep checks, comment-preserving WireViz sync, 1:1 nailboard export
+//! (SVG/DXF/PDF/PNG), From-To CSV BOM, naive builder's guide (MD/HTML), and hostile-input safety.
+
+use serde_json::json;
+
+use crate::Session;
+
+fn run(s: &mut Session, cmd: &str, params: serde_json::Value) -> serde_json::Value {
+    s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd} failed: {e}"))
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-harness-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const TEST_WIREVIZ: &str = r#"# Top comment preserved on sync
+metadata:
+  title: V2 Z-Knee Umbilical Test Harness
+  pn: XG-V2-HARN-TEST
+  revision: G
+
+connectors:
+  J_BASE_PDB:
+    type: Base Power PDB
+    pincount: 4
+    mpn: XG-BASE-PDB-V2
+    terminal_mpn: 43030-0001
+    plating: tin
+    pinlabels: [VBAT_12V, GND_PWR, CANH, CANL]
+  J_BAY_BMI_BASE:
+    type: Molex Mini-Fit BMI 8P
+    subtype: female
+    pincount: 4
+    mpn: 15-06-0080
+    manufacturer: Molex
+    plating: tin
+    pinlabels: [12V_MOD, GND_PWR, 5V_MOD, DXL_DATA]
+  J_BAY_BMI_MOD:
+    type: Molex Mini-Fit BMI 8P
+    subtype: male
+    pincount: 4
+    mpn: 15-06-0085
+    manufacturer: Molex
+    plating: tin
+    pinlabels: [12V_MOD, GND_PWR, 5V_MOD, DXL_DATA]
+  J_SPINE:
+    type: Spine DC-DC PCB
+    pincount: 4
+    mpn: XG-SPINE-V2-DCDC
+    terminal_mpn: 43030-0001
+    plating: tin
+    pinlabels: [VBAT_TRUNK+, GND_PWR, CANH, CANL]
+
+cables:
+  # Keep this dynamic comment intact!
+  W_UMB_PWR:
+    gauge: 12 AWG
+    length: 0.25 m # hand estimate
+    wirecount: 2
+    colors: [RD, BK]
+    type: Ultra-Flex 680-Strand Silicone (DYNAMIC)
+  W_UMB_SIG:
+    gauge: 22 AWG
+    length: 0.30 m
+    wirecount: 2
+    colors: [GN, WH]
+    shield: true
+    type: Shielded Flex Twisted-Pair (DYNAMIC)
+  W_BASE_BAY:
+    gauge: 16 AWG
+    length: 0.10 m
+    wirecount: 2
+    colors: [RD, BK]
+    type: Silicone Power Pair
+
+connections:
+  - [J_BASE_PDB: [1, 2], W_UMB_PWR: [1, 2], J_SPINE: [1, 2]]
+  - [J_BASE_PDB: [3, 4], W_UMB_SIG: [1, 2], J_SPINE: [3, 4]]
+  - [J_BASE_PDB: [1, 2], W_BASE_BAY: [1, 2], J_BAY_BMI_BASE: [1, 2]]
+  - [J_BAY_BMI_BASE: [1-4], ===, J_BAY_BMI_MOD: [1-4]]
+"#;
+
+#[test]
+fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
+    let dir = temp_dir("e2e");
+    let yml_path = dir.join("test_harness.yml");
+    std::fs::write(&yml_path, TEST_WIREVIZ).unwrap();
+
+    let mut s = Session::default();
+    // Parametric top bracket height parameter: shifting this +30 mm must grow the harness by +30 mm!
+    run(&mut s, "parameters.add", json!({"name": "spine_z", "expression": "220 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 80, "height": 20, "operation": "new", "body_name": "BasePlate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, "spine_z"], "length": 80, "width": 80, "height": 20, "operation": "new", "body_name": "SpinePlate"}),
+    );
+
+    // 1. Import WireViz netlist.
+    let imp = run(&mut s, "harness.wireviz.import", json!({"path": yml_path.to_string_lossy()}));
+    assert_eq!(imp["connectors_imported"], 4);
+    assert_eq!(imp["cables_imported"], 3);
+    assert_eq!(imp["mates_imported"], 1);
+
+    // 2. Create ports (top port anchored to top face of parametric SpinePlate!) & strain-relief clips.
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "J_BASE_PDB",
+            "anchor": {"face": [40.0, 40.0, 20.0], "body": "BasePlate"},
+            "exit_dir": [0, 0, 1],
+            "stub_length": "12 mm",
+            "internal_length": "10 mm"
+        }),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "J_BAY_BMI_BASE",
+            "anchor": {"point": [120.0, 40.0, 90.0]},
+            "exit_dir": [-1, 0, 0],
+            "stub_length": "12 mm",
+            "internal_length": "10 mm"
+        }),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "J_SPINE",
+            "anchor": {"face": [40.0, 40.0, 220.0], "body": "SpinePlate"},
+            "exit_dir": [0, 0, -1],
+            "stub_length": "12 mm",
+            "internal_length": "10 mm"
+        }),
+    );
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({
+            "tag": "CLIP_LOW",
+            "anchor": {"point": [40.0, 40.0, 110.0]},
+            "axis": [0, 0, 1],
+            "max_bundle_od": "20 mm",
+            "is_strain_relief": true
+        }),
+    );
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({
+            "tag": "CLIP_HIGH",
+            "anchor": {"point": [40.0, 40.0, 180.0]},
+            "axis": [0, 0, 1],
+            "max_bundle_od": "20 mm",
+            "is_strain_relief": true
+        }),
+    );
+
+    // 3. Create branching 3D harness route.
+    let route = run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_UMB",
+            "nodes": [
+                {"id": "n_base", "kind": "port", "refdes": "J_BASE_PDB"},
+                {"id": "n_bmi", "kind": "port", "refdes": "J_BAY_BMI_BASE"},
+                {"id": "n_spine", "kind": "port", "refdes": "J_SPINE"},
+                {"id": "n_split", "kind": "branch", "position": [40.0, 40.0, 70.0]}
+            ],
+            "segments": [
+                {"id": "seg_base", "from": "n_base", "to": "n_split", "covering": {"kind": "pet_braid", "wall_mm": 0.6}},
+                {"id": "seg_bay", "from": "n_split", "to": "n_bmi", "covering": {"kind": "pet_braid", "wall_mm": 0.5}},
+                {
+                    "id": "seg_trunk",
+                    "from": "n_split",
+                    "to": "n_spine",
+                    "clips": ["CLIP_LOW", "CLIP_HIGH"],
+                    "is_dynamic": true,
+                    "min_bend_factor": 6,
+                    "slack_percent": 8,
+                    "covering": {"kind": "pet_braid", "wall_mm": 0.8}
+                }
+            ]
+        }),
+    );
+    assert_eq!(route["routed_wires"], 6);
+    assert!(route["bodies"].as_array().unwrap().len() >= 3);
+    let len_before = route["total_bundle_length_mm"].as_f64().unwrap();
+
+    // 4. Clean DRC pass!
+    let check = run(&mut s, "harness.check", json!({"harness": "H_UMB", "clearance_mm": 1.0}));
+    assert_eq!(check["ok"], true, "expected clean DRC: {check}");
+
+    // 5. Parametric rebuild: shift `spine_z` from 220 mm to 250 mm (+30 mm) and verify exact +30 mm delta!
+    run(&mut s, "parameters.change", json!({"name": "spine_z", "expression": "250 mm"}));
+    let bom_after = run(&mut s, "harness.bom", json!({"harness": "H_UMB"}));
+    let pwr_wire = bom_after["wires"].as_array().unwrap().iter().find(|w| w["cable_id"] == "W_UMB_PWR").unwrap();
+    let measured_after = pwr_wire["measured_3d_mm"].as_f64().unwrap();
+    // Base (Z=20) straight up to SpinePlate bottom face (Z=250) = exact 230.0 mm!
+    assert!((measured_after - 230.0).abs() < 0.5, "expected ~230 mm after +30 mm shift, got {measured_after} (before total={len_before})");
+
+    // 6. WireViz comment-preserving sync!
+    let sync = run(
+        &mut s,
+        "harness.wireviz.sync",
+        json!({"path": yml_path.to_string_lossy(), "harness": "H_UMB", "write_lengths": true, "round_up_mm": 5.0}),
+    );
+    assert_eq!(sync["written"], true);
+    assert!(!sync["diffs"].as_array().unwrap().is_empty());
+    let patched_yml = std::fs::read_to_string(&yml_path).unwrap();
+    assert!(patched_yml.contains("# Top comment preserved on sync"));
+    assert!(patched_yml.contains("# Keep this dynamic comment intact!"));
+    assert!(patched_yml.contains("# hand estimate"));
+
+    // 7. Export From-To CSV + JSON BOM.
+    let csv_path = dir.join("H_UMB_from_to.csv");
+    run(&mut s, "harness.bom", json!({"harness": "H_UMB", "path": csv_path.to_string_lossy()}));
+    let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_text.starts_with("wire_id,cable_id,from_refdes"));
+    assert!(csv_text.contains("W_UMB_PWR:1"));
+
+    // 8. Export 1:1 Nailboard in ALL 4 formats (SVG, DXF, PDF, PNG)!
+    for (ext, magic) in [("svg", b"<svg" as &[u8]), ("dxf", b"SECTION"), ("pdf", b"%PDF-"), ("png", b"\x89PNG")] {
+        let nb_path = dir.join(format!("H_UMB_nailboard.{ext}"));
+        let res = run(
+            &mut s,
+            "harness.nailboard.export",
+            json!({
+                "harness": "H_UMB",
+                "path": nb_path.to_string_lossy(),
+                "scale": 1.0,
+                "sheet_size": "auto",
+                "include_wire_table": true,
+                "include_pinout_tables": true,
+                "include_shop_notes": true
+            }),
+        );
+        assert!(res["bytes"].as_u64().unwrap() > 100);
+        let bytes = std::fs::read(&nb_path).unwrap();
+        assert!(bytes.windows(magic.len()).any(|w| w == magic), "{ext} missing expected signature");
+    }
+
+    // 9. Export Naive Builder's Step-by-Step Guide in MD + HTML!
+    let md_path = dir.join("H_UMB_guide.md");
+    let html_path = dir.join("H_UMB_guide.html");
+    run(&mut s, "harness.guide.export", json!({"harness": "H_UMB", "path": md_path.to_string_lossy(), "nailboard_file": "H_UMB_nailboard.pdf"}));
+    run(&mut s, "harness.guide.export", json!({"harness": "H_UMB", "path": html_path.to_string_lossy(), "nailboard_file": "H_UMB_nailboard.pdf"}));
+    let md_text = std::fs::read_to_string(&md_path).unwrap();
+    assert!(md_text.contains("Before You Start"));
+    assert!(md_text.contains("BEFORE Crimping End #2"));
+    assert!(md_text.contains("Bench Multimeter Check"));
+    assert!(md_text.contains("Install & Clamp onto the Robot"));
+    let html_text = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html_text.contains("<!DOCTYPE html>"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harness_drc_catches_faults_then_passes_when_fixed() {
+    let dir = temp_dir("drc");
+    let bad_yml = dir.join("bad.yml");
+    std::fs::write(
+        &bad_yml,
+        r#"connectors:
+  J1:
+    type: Molex 2P
+    pincount: 2
+    plating: tin
+    pinlabels: [P1, P2]
+  J2:
+    type: Molex 2P
+    pincount: 2
+    plating: gold
+    pinlabels: [P1, P2]
+cables:
+  W1:
+    gauge: 12 AWG
+    length: 0.2 m
+    wirecount: 2
+    colors: [RD, BK]
+connections:
+  - [J1: [1, 2], W1: [1, 2], J2: [1, 2]]
+  - [J1: [1, 2], ===, J2: [1, 2]]
+"#,
+    )
+    .unwrap();
+
+    let mut s = Session::default();
+    run(&mut s, "harness.wireviz.import", json!({"path": bad_yml.to_string_lossy()}));
+    // Hairpin U-turn: both ports exit +Z side-by-side 20 mm apart -> tight bend + dynamic without clips + Tin/Gold mismatch!
+    run(&mut s, "harness.port.create", json!({"refdes": "J1", "anchor": [0, 0, 0], "exit_dir": [0, 0, 1], "stub_length": "10 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J2", "anchor": [20, 0, 0], "exit_dir": [0, 0, 1], "stub_length": "10 mm"}));
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_FAULT",
+            "nodes": [
+                {"id": "a", "kind": "port", "refdes": "J1"},
+                {"id": "b", "kind": "port", "refdes": "J2"}
+            ],
+            "segments": [
+                {"id": "s_bad", "from": "a", "to": "b", "is_dynamic": true, "min_bend_factor": 8}
+            ]
+        }),
+    );
+
+    let bad = run(&mut s, "harness.check", json!({"harness": "H_FAULT", "check_mates": false}));
+    assert_eq!(bad["ok"], false, "expected faults: {bad}");
+    assert!(!bad["bend_violations"].as_array().unwrap().is_empty(), "expected bend violation: {bad}");
+    assert!(!bad["dynamic_strain_violations"].as_array().unwrap().is_empty(), "expected strain-relief violation: {bad}");
+    assert!(!bad["plating_mismatches"].as_array().unwrap().is_empty(), "expected Tin<->Gold plating violation: {bad}");
+
+    // Fix all 3 faults: match plating, spread J2 out cleanly, add strain-relief clips.
+    run(&mut s, "harness.port.edit", json!({"refdes": "J2", "anchor": [0, 0, 220], "exit_dir": [0, 0, -1], "meta": {"plating": "tin"}}));
+    run(&mut s, "harness.clip.create", json!({"tag": "SR_A", "anchor": [0, 0, 60], "axis": [0, 0, 1], "is_strain_relief": true}));
+    run(&mut s, "harness.clip.create", json!({"tag": "SR_B", "anchor": [0, 0, 160], "axis": [0, 0, 1], "is_strain_relief": true}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_FAULT", "set_clips": {"segment": "s_bad", "clips": ["SR_A", "SR_B"]}}));
+
+    let clean = run(&mut s, "harness.check", json!({"harness": "H_FAULT", "check_mates": false}));
+    assert_eq!(clean["ok"], true, "expected 0 violations after fixes: {clean}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harness_kinematic_joint_sweep_drc() {
+    let mut s = Session::default();
+    // Create two assembly components connected by a slider joint (`LiftJoint`).
+    run(&mut s, "component.create", json!({"name": "BaseComp"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 20, "corner": [0, 0, 0], "body_name": "BaseBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "LiftComp"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 20, "corner": [0, 0, 120], "body_name": "LiftBox"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let base_occ = s.doc.occurrence_of(s.doc.find_component("BaseComp").unwrap()).unwrap().id;
+    let lift_occ = s.doc.occurrence_of(s.doc.find_component("LiftComp").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": base_occ, "grounded": true}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": {"face": [30, 30, 20]}, "b": {"face": [30, 30, 140]}, "flip": true, "name": "LiftJoint"}),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "LiftJoint", "value": 120}));
+
+    // Attach ports & strain-relief clips to each occurrence.
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "J_BASE", "occurrence": base_occ, "anchor": [30, 30, 20], "exit_dir": [0, 0, 1], "stub_length": "10 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "J_LIFT", "occurrence": lift_occ, "anchor": [30, 30, 120], "exit_dir": [0, 0, -1], "stub_length": "10 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({"tag": "CL_BASE", "occurrence": base_occ, "anchor": [30, 30, 35], "axis": [0, 0, 1], "is_strain_relief": true}),
+    );
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({"tag": "CL_LIFT", "occurrence": lift_occ, "anchor": [30, 30, 105], "axis": [0, 0, 1], "is_strain_relief": true}),
+    );
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_LIFT",
+            "nodes": [
+                {"id": "n0", "kind": "port", "refdes": "J_BASE"},
+                {"id": "n1", "kind": "port", "refdes": "J_LIFT"}
+            ],
+            "segments": [{
+                "id": "seg_lift",
+                "from": "n0",
+                "to": "n1",
+                "clips": ["CL_BASE", "CL_LIFT"],
+                "is_dynamic": true,
+                "slack_percent": 5,
+                "fallback_od": "6 mm"
+            }]
+        }),
+    );
+
+    // Sweeping from 120 -> 200 mm (+80 mm stretch vs 5% slack) must catch dynamic over-stretch!
+    let over = run(
+        &mut s,
+        "harness.check",
+        json!({
+            "harness": "H_LIFT",
+            "check_clearance": false,
+            "check_mates": false,
+            "sweep_joints": [{"joint": "LiftJoint", "from": 120, "to": 200, "step": 40}]
+        }),
+    );
+    assert_eq!(over["ok"], false, "expected over-stretch violation: {over}");
+    assert_eq!(over["poses_checked"], 4, "nominal + 3 swept poses: {over}");
+    assert!(!over["over_stretch_violations"].as_array().unwrap().is_empty(), "expected over-stretch violation: {over}");
+
+    // Sweeping within the 5% slack envelope (120 -> 122 mm) must pass cleanly!
+    let ok = run(
+        &mut s,
+        "harness.check",
+        json!({
+            "harness": "H_LIFT",
+            "check_clearance": false,
+            "check_mates": false,
+            "sweep_joints": [{"joint": "LiftJoint", "from": 120, "to": 122, "step": 1}]
+        }),
+    );
+    assert_eq!(ok["ok"], true, "expected clean sweep inside slack envelope: {ok}");
+}
+
+#[test]
+fn harness_hostile_params_never_panic() {
+    let mut s = Session::default();
+    let cmds = [
+        "harness.port.create",
+        "harness.port.edit",
+        "harness.port.delete",
+        "harness.port.list",
+        "harness.clip.create",
+        "harness.clip.edit",
+        "harness.clip.delete",
+        "harness.route.create",
+        "harness.route.edit",
+        "harness.route.delete",
+        "harness.wireviz.import",
+        "harness.wireviz.sync",
+        "harness.check",
+        "harness.bom",
+        "harness.nailboard.export",
+        "harness.guide.export",
+    ];
+    let hostile = [
+        json!({}),
+        json!({"refdes": "", "anchor": "bad"}),
+        json!({"tag": "", "anchor": [1e308, 0, 0]}),
+        json!({"name": "", "nodes": [], "segments": []}),
+        json!({"path": "/nonexistent/nope.yml"}),
+        json!({"harness": 999999, "path": "/tmp/bad.exe"}),
+        json!({"harness": "NOPE", "sweep_joints": [{"joint": "X", "from": 0, "to": 90, "step": -5}]}),
+    ];
+    for cmd in cmds {
+        for payload in &hostile {
+            let _ = s.execute(cmd, payload);
+        }
+    }
+}
