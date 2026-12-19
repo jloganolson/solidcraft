@@ -4077,6 +4077,9 @@ impl SolveApp {
                         FeatureKind::ConstructionAxis { .. } => language.text("ui.feature_kind.construction_axis"),
                         FeatureKind::ConstructionPoint { .. } => language.text("ui.feature_kind.construction_point"),
                         FeatureKind::CapturePosition { .. } => language.text("cmd.component_capture_position"),
+                        FeatureKind::HarnessPort { .. } => language.text("ui.feature_kind.harness_port"),
+                        FeatureKind::HarnessClip { .. } => language.text("ui.feature_kind.harness_clip"),
+                        FeatureKind::HarnessRoute { .. } => language.text("ui.feature_kind.harness_route"),
                         _ => f.kind.base_name(),
                     };
                     self.set_status(tr!(language, "ui.feature_nothing_to_edit", kind = kind), false);

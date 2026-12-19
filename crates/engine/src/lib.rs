@@ -5728,6 +5728,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         saved_sections,
         notes,
         welds,
+        harness_netlist,
         visibility,
         drawings,
         next_component_color_index,
@@ -5738,6 +5739,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         container_generator,
     } = a;
     *plugin_data == b.plugin_data
+        && *harness_netlist == b.harness_netlist
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
         && *render == b.render

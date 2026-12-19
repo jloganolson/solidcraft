@@ -1506,6 +1506,12 @@ pub struct ModelState {
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
     pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+    /// Evaluated harness connector ports (C-Points), keyed by feature id.
+    pub harness_ports: BTreeMap<u64, crate::harness::EvaluatedHarnessPort>,
+    /// Evaluated harness routing clips (R-Points), keyed by feature id.
+    pub harness_clips: BTreeMap<u64, crate::harness::EvaluatedHarnessClip>,
+    /// Evaluated 3D harness routes, keyed by feature id.
+    pub harness_routes: BTreeMap<u64, crate::harness::EvaluatedHarnessRoute>,
 }
 
 /// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
@@ -1615,6 +1621,9 @@ impl ModelState {
             hole_start_moved,
             dogbones,
             tab_slots,
+            harness_ports,
+            harness_clips,
+            harness_routes,
         } = self;
         ModelState {
             frame_bodies: frame_bodies.clone(),
@@ -1643,6 +1652,9 @@ impl ModelState {
             hole_start_moved: hole_start_moved.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
+            harness_ports: harness_ports.clone(),
+            harness_clips: harness_clips.clone(),
+            harness_routes: harness_routes.clone(),
         }
     }
 
@@ -5309,6 +5321,13 @@ impl ModelState {
         if read.import {
             return self.import_change_from(before, feature);
         }
+        if matches!(f.kind, FeatureKind::HarnessPort { .. } | FeatureKind::HarnessClip { .. } | FeatureKind::HarnessRoute { .. })
+            || self.harness_ports.len() != before.harness_ports.len()
+            || self.harness_clips.len() != before.harness_clips.len()
+            || self.harness_routes.len() != before.harness_routes.len()
+        {
+            return None;
+        }
         let (kept, sketch) = match self.sketches.split_last() {
             Some((last, rest)) if last.feature == feature => (rest, Some(last.clone())),
             _ => (self.sketches.as_slice(), None),
@@ -6716,6 +6735,33 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
+        }
+        FeatureKind::HarnessPort { spec } => {
+            reads.geo_with_anchor(doc, f.component, st, &spec.anchor, &mut h, &mut has_captured_anchor);
+            let xform = crate::eval_harness::path_world_transform(doc, &spec.occurrence_path, f.component);
+            hash_placement(&xform, &mut h);
+            if let Ok(j) = serde_json::to_string(&doc.harness_netlist.connectors.get(&spec.refdes)) {
+                j.hash(&mut h);
+            }
+            has_captured_anchor = true;
+        }
+        FeatureKind::HarnessClip { spec } => {
+            reads.geo_with_anchor(doc, f.component, st, &spec.anchor, &mut h, &mut has_captured_anchor);
+            let xform = crate::eval_harness::path_world_transform(doc, &spec.occurrence_path, f.component);
+            hash_placement(&xform, &mut h);
+            has_captured_anchor = true;
+        }
+        FeatureKind::HarnessRoute { spec } => {
+            reads.all = true;
+            if let Ok(j) = serde_json::to_string(&doc.harness_netlist) {
+                j.hash(&mut h);
+            }
+            for o in &doc.occurrences {
+                o.id.hash(&mut h);
+                hash_placement(&o.transform, &mut h);
+            }
+            has_captured_anchor = true;
+            let _ = spec;
         }
         FeatureKind::Move { rotate_about: Some(about), .. } => {
             reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
@@ -24716,6 +24762,9 @@ fn eval_feature_kind(
             }
             Ok(())
         }
+        FeatureKind::HarnessPort { spec } => crate::eval_harness::eval_harness_port(doc, vals, st, f, spec),
+        FeatureKind::HarnessClip { spec } => crate::eval_harness::eval_harness_clip(doc, vals, st, f, spec),
+        FeatureKind::HarnessRoute { spec } => crate::eval_harness::eval_harness_route(doc, vals, st, f, spec),
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
             crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
         }
@@ -27799,7 +27848,13 @@ fn world_state_placed(
         first_occ_by_comp.entry(o.component).or_insert(o);
     }
     let mut first_paths: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
-    let mut out = ModelState { body_counter: st.body_counter, ..Default::default() };
+    let mut out = ModelState {
+        body_counter: st.body_counter,
+        harness_ports: st.harness_ports.clone(),
+        harness_clips: st.harness_clips.clone(),
+        harness_routes: st.harness_routes.clone(),
+        ..Default::default()
+    };
     // A body moved in from another component keeps its place (its offset).
     let body_matrix = |b: &ModelBody, m: &crate::Mat| doc.model_body_offset(b).map(|o| crate::mat_mul(m, o)).unwrap_or(*m);
     // Every body placed elsewhere than its definition, placed on all cores: a large assembly

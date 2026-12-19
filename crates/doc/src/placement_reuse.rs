@@ -899,8 +899,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
+        harness_netlist,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
+        && *harness_netlist == b.harness_netlist
         && *format == b.format
         && *format_pending == b.format_pending
         && *name == b.name

@@ -1,0 +1,612 @@
+//! Document-layer parametric wiring & cable harness specifications and evaluated state.
+//!
+//! Timeline features (`FeatureKind::HarnessPort`, `FeatureKind::HarnessClip`,
+//! `FeatureKind::HarnessRoute`) store persistent geometric anchors (`GeoRef`), parametric
+//! expressions (`Expr`), and optional occurrence paths so moving a part or changing a bracket
+//! parameter automatically moves attached ports, clips, and 3D routed bundles on rebuild.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+pub use solidcraft_feature_harness::bundle_od::{CoveringKind, CoveringSpec};
+pub use solidcraft_feature_harness::netlist::{
+    ConnectorMate, ConnectorMeta, ContactPlating, HarnessMetadata, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection,
+    RoutedWire,
+};
+pub use solidcraft_feature_harness::spline_graph::{EvaluatedSegment, ResolvedNode, ResolvedNodeKind};
+use solidcraft_kernel::api::record::Vec3;
+
+use crate::construct::GeoRef;
+use crate::expr::Kind;
+use crate::params::ExprRole;
+use crate::points::Dir;
+use crate::walk::{ExprItem, ExprItemMut, GeoItem, GeoItemMut, RefItem, RefItemMut, Walk};
+use crate::{Expr, FeatureId, Position};
+
+fn default_stub_length() -> Expr {
+    Expr::new("12 mm")
+}
+
+fn default_internal_length() -> Expr {
+    Expr::new("10 mm")
+}
+
+fn default_zero_expr() -> Expr {
+    Expr::new("0 mm")
+}
+
+fn default_max_bundle_od() -> Expr {
+    Expr::new("20 mm")
+}
+
+fn default_slack_percent() -> Expr {
+    Expr::new("5")
+}
+
+fn default_min_bend_factor() -> Expr {
+    Expr::new("6")
+}
+
+/// Connector C-Point feature specification (`FeatureKind::HarnessPort`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HarnessPortSpec {
+    /// Logical connector refdes matching WireViz `connectors.<key>`, e.g. `"J_BAY_BMI_BASE"`.
+    pub refdes: String,
+    /// Persistent geometric anchor (face, edge, snap, point, datum, etc.).
+    pub anchor: GeoRef,
+    /// Optional explicit body name owning the port (used for face-pick disambiguation & clearance ignore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Optional occurrence path if the port rides on a placed component instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrence_path: Vec<u64>,
+    /// Optional explicit wire exit direction (unit normal outward from rear of connector).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_dir: Option<Dir>,
+    /// Flip resolved face/axis exit direction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip_exit: bool,
+    /// Straight strain-relief stub length before spline curvature begins (mm).
+    #[serde(default = "default_stub_length")]
+    pub stub_length: Expr,
+    /// Internal strip + connector housing engagement allowance added to BOM cut length (mm).
+    #[serde(default = "default_internal_length")]
+    pub internal_length: Expr,
+    /// Optional plug-in / finger-access mating clearance forward of mating face (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mating_clearance: Option<Expr>,
+    /// Electrical and catalog metadata synced with WireViz.
+    #[serde(default)]
+    pub meta: ConnectorMeta,
+}
+
+impl Walk for HarnessPortSpec {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        f(("Stub length", &self.stub_length, Kind::Length, ExprRole::Input));
+        f(("Internal length", &self.internal_length, Kind::Length, ExprRole::Input));
+        if let Some(mc) = &self.mating_clearance {
+            f(("Mating clearance", mc, Kind::Length, ExprRole::Input));
+        }
+        if let Some(d) = &self.exit_dir {
+            d.walk_exprs(f);
+        }
+        self.anchor.walk_exprs(f);
+    }
+
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        f(("Stub length", &mut self.stub_length, Kind::Length, ExprRole::Input));
+        f(("Internal length", &mut self.internal_length, Kind::Length, ExprRole::Input));
+        if let Some(mc) = &mut self.mating_clearance {
+            f(("Mating clearance", mc, Kind::Length, ExprRole::Input));
+        }
+        if let Some(d) = &mut self.exit_dir {
+            d.walk_exprs_mut(f);
+        }
+        self.anchor.walk_exprs_mut(f);
+    }
+
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        self.anchor.walk_refs(f);
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.anchor.walk_refs_mut(f);
+    }
+
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        self.anchor.walk_geometry(f);
+    }
+
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        self.anchor.walk_geometry_mut(f);
+    }
+}
+
+/// Route Guide R-Point feature specification (`FeatureKind::HarnessClip`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HarnessClipSpec {
+    /// Human/BOM clip tag, e.g. `"CLIP_SPINE_LOWER"`.
+    pub tag: String,
+    /// Persistent geometric anchor (bore center, face, point, datum, etc.).
+    pub anchor: GeoRef,
+    /// Optional explicit body name owning the clip (ignored within pass length for clearance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Optional occurrence path if the clip rides on a placed component instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrence_path: Vec<u64>,
+    /// Optional pass-through axis direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<Dir>,
+    /// Straight pass-through length along `axis` (mm).
+    #[serde(default = "default_zero_expr")]
+    pub pass_length: Expr,
+    /// Maximum allowed bundle OD inside this clip/grommet (mm).
+    #[serde(default = "default_max_bundle_od")]
+    pub max_bundle_od: Expr,
+    /// Normal offset from anchor surface to bundle centerline (mm).
+    #[serde(default = "default_zero_expr")]
+    pub normal_offset: Expr,
+    /// True if clip mechanically clamps the bundle for strain relief (checked on dynamic segments).
+    #[serde(default)]
+    pub is_strain_relief: bool,
+    /// Optional routing zone label (e.g. `"Z_KNEE_FOLD_DYNAMIC"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+}
+
+impl Walk for HarnessClipSpec {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        f(("Pass length", &self.pass_length, Kind::Length, ExprRole::Input));
+        f(("Max bundle OD", &self.max_bundle_od, Kind::Length, ExprRole::Input));
+        f(("Normal offset", &self.normal_offset, Kind::Length, ExprRole::Input));
+        if let Some(a) = &self.axis {
+            a.walk_exprs(f);
+        }
+        self.anchor.walk_exprs(f);
+    }
+
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        f(("Pass length", &mut self.pass_length, Kind::Length, ExprRole::Input));
+        f(("Max bundle OD", &mut self.max_bundle_od, Kind::Length, ExprRole::Input));
+        f(("Normal offset", &mut self.normal_offset, Kind::Length, ExprRole::Input));
+        if let Some(a) = &mut self.axis {
+            a.walk_exprs_mut(f);
+        }
+        self.anchor.walk_exprs_mut(f);
+    }
+
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        self.anchor.walk_refs(f);
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        self.anchor.walk_refs_mut(f);
+    }
+
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        self.anchor.walk_geometry(f);
+    }
+
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        self.anchor.walk_geometry_mut(f);
+    }
+}
+
+/// Parametric 3D point used by branch and waypoint nodes inside a `HarnessRoute`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoutePoint {
+    /// Fixed or parametric position in component/world coordinates.
+    Position { pos: Position },
+    /// Resolved from a persistent `GeoRef` plus optional world offset.
+    Geo {
+        anchor: GeoRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<Position>,
+    },
+}
+
+impl Walk for RoutePoint {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        match self {
+            Self::Position { pos } => pos.walk_exprs(f),
+            Self::Geo { anchor, offset } => {
+                anchor.walk_exprs(f);
+                if let Some(off) = offset {
+                    off.walk_exprs(f);
+                }
+            }
+        }
+    }
+
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        match self {
+            Self::Position { pos } => pos.walk_exprs_mut(f),
+            Self::Geo { anchor, offset } => {
+                anchor.walk_exprs_mut(f);
+                if let Some(off) = offset {
+                    off.walk_exprs_mut(f);
+                }
+            }
+        }
+    }
+
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        if let Self::Geo { anchor, .. } = self {
+            anchor.walk_refs(f);
+        }
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        if let Self::Geo { anchor, .. } = self {
+            anchor.walk_refs_mut(f);
+        }
+    }
+
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        match self {
+            Self::Position { pos } => pos.walk_geometry(f),
+            Self::Geo { anchor, offset } => {
+                anchor.walk_geometry(f);
+                if let Some(off) = offset {
+                    off.walk_geometry(f);
+                }
+            }
+        }
+    }
+
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        match self {
+            Self::Position { pos } => pos.walk_geometry_mut(f),
+            Self::Geo { anchor, offset } => {
+                anchor.walk_geometry_mut(f);
+                if let Some(off) = offset {
+                    off.walk_geometry_mut(f);
+                }
+            }
+        }
+    }
+}
+
+/// Kind of node inside a `HarnessRoute` graph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RouteNodeKind {
+    /// References a `HarnessPort` by refdes and/or feature ID.
+    Port {
+        refdes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<FeatureId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        occurrence_path: Vec<u64>,
+    },
+    /// References a `HarnessClip` by tag and/or feature ID.
+    Clip {
+        tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature: Option<FeatureId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        occurrence_path: Vec<u64>,
+    },
+    /// Y/T breakout branch node.
+    Branch {
+        position: RoutePoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tangent: Option<Dir>,
+    },
+    /// Free 3D waypoint.
+    Waypoint { position: RoutePoint },
+}
+
+/// Node specification in a `HarnessRoute`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteNodeSpec {
+    /// Unique node identifier within the route.
+    pub id: String,
+    /// Node semantics.
+    #[serde(flatten)]
+    pub kind: RouteNodeKind,
+}
+
+impl Walk for RouteNodeSpec {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        match &self.kind {
+            RouteNodeKind::Branch { position, tangent } => {
+                position.walk_exprs(f);
+                if let Some(t) = tangent {
+                    t.walk_exprs(f);
+                }
+            }
+            RouteNodeKind::Waypoint { position } => position.walk_exprs(f),
+            RouteNodeKind::Port { .. } | RouteNodeKind::Clip { .. } => {}
+        }
+    }
+
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        match &mut self.kind {
+            RouteNodeKind::Branch { position, tangent } => {
+                position.walk_exprs_mut(f);
+                if let Some(t) = tangent {
+                    t.walk_exprs_mut(f);
+                }
+            }
+            RouteNodeKind::Waypoint { position } => position.walk_exprs_mut(f),
+            RouteNodeKind::Port { .. } | RouteNodeKind::Clip { .. } => {}
+        }
+    }
+
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        match &self.kind {
+            RouteNodeKind::Port { feature: Some(fid), .. } | RouteNodeKind::Clip { feature: Some(fid), .. } => fid.walk_refs(f),
+            RouteNodeKind::Branch { position, .. } | RouteNodeKind::Waypoint { position } => position.walk_refs(f),
+            RouteNodeKind::Port { feature: None, .. } | RouteNodeKind::Clip { feature: None, .. } => {}
+        }
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        match &mut self.kind {
+            RouteNodeKind::Port { feature: Some(fid), .. } | RouteNodeKind::Clip { feature: Some(fid), .. } => fid.walk_refs_mut(f),
+            RouteNodeKind::Branch { position, .. } | RouteNodeKind::Waypoint { position } => position.walk_refs_mut(f),
+            RouteNodeKind::Port { feature: None, .. } | RouteNodeKind::Clip { feature: None, .. } => {}
+        }
+    }
+
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        match &self.kind {
+            RouteNodeKind::Branch { position, .. } | RouteNodeKind::Waypoint { position } => position.walk_geometry(f),
+            RouteNodeKind::Port { .. } | RouteNodeKind::Clip { .. } => {}
+        }
+    }
+
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        match &mut self.kind {
+            RouteNodeKind::Branch { position, .. } | RouteNodeKind::Waypoint { position } => position.walk_geometry_mut(f),
+            RouteNodeKind::Port { .. } | RouteNodeKind::Clip { .. } => {}
+        }
+    }
+}
+
+/// Segment specification in a `HarnessRoute`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteSegmentSpec {
+    /// Segment ID (e.g. `"seg_fold_trunk"`).
+    pub id: String,
+    /// Start node ID.
+    pub from: String,
+    /// End node ID.
+    pub to: String,
+    /// Ordered interior clip tags passed through along this segment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<String>,
+    /// Ordered interior free 3D waypoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<RoutePoint>,
+    /// Optional protective covering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covering: Option<CoveringSpec>,
+    /// Slack percentage (e.g. `"5"` -> 5%).
+    #[serde(default = "default_slack_percent")]
+    pub slack_percent: Expr,
+    /// Extra service-loop allowance (mm).
+    #[serde(default = "default_zero_expr")]
+    pub extra_length: Expr,
+    /// Minimum bend radius multiplier (`R_min >= min_bend_factor * OD`).
+    #[serde(default = "default_min_bend_factor")]
+    pub min_bend_factor: Expr,
+    /// Optional absolute minimum bend radius floor (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_bend_radius_floor: Option<Expr>,
+    /// Optional explicit fallback bundle OD (mm) when no wires are assigned from netlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_od: Option<Expr>,
+    /// True if segment crosses a dynamic / moving joint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_dynamic: bool,
+}
+
+impl Walk for RouteSegmentSpec {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        f(("Slack %", &self.slack_percent, Kind::Unitless, ExprRole::Input));
+        f(("Extra length", &self.extra_length, Kind::Length, ExprRole::Input));
+        f(("Min bend factor", &self.min_bend_factor, Kind::Unitless, ExprRole::Input));
+        if let Some(floor) = &self.min_bend_radius_floor {
+            f(("Min bend radius", floor, Kind::Length, ExprRole::Input));
+        }
+        if let Some(od) = &self.fallback_od {
+            f(("Bundle OD", od, Kind::Length, ExprRole::Input));
+        }
+        for wp in &self.waypoints {
+            wp.walk_exprs(f);
+        }
+    }
+
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        f(("Slack %", &mut self.slack_percent, Kind::Unitless, ExprRole::Input));
+        f(("Extra length", &mut self.extra_length, Kind::Length, ExprRole::Input));
+        f(("Min bend factor", &mut self.min_bend_factor, Kind::Unitless, ExprRole::Input));
+        if let Some(floor) = &mut self.min_bend_radius_floor {
+            f(("Min bend radius", floor, Kind::Length, ExprRole::Input));
+        }
+        if let Some(od) = &mut self.fallback_od {
+            f(("Bundle OD", od, Kind::Length, ExprRole::Input));
+        }
+        for wp in &mut self.waypoints {
+            wp.walk_exprs_mut(f);
+        }
+    }
+
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        for wp in &self.waypoints {
+            wp.walk_refs(f);
+        }
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        for wp in &mut self.waypoints {
+            wp.walk_refs_mut(f);
+        }
+    }
+
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        for wp in &self.waypoints {
+            wp.walk_geometry(f);
+        }
+    }
+
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        for wp in &mut self.waypoints {
+            wp.walk_geometry_mut(f);
+        }
+    }
+}
+
+/// Complete 3D Harness Route feature specification (`FeatureKind::HarnessRoute`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HarnessRouteSpec {
+    /// Harness name, e.g. `"H_SPINE_UMBILICAL"`.
+    pub name: String,
+    /// Graph nodes (ports, clips, branches, waypoints).
+    pub nodes: Vec<RouteNodeSpec>,
+    /// Bundle segments connecting nodes.
+    pub segments: Vec<RouteSegmentSpec>,
+    /// Optional subset of WireViz cable IDs assigned to this harness route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netlist_filter: Option<Vec<String>>,
+    /// Optional override for large-bundle packing factor (`n >= 4`, default `1.25`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing_factor: Option<Expr>,
+}
+
+impl Walk for HarnessRouteSpec {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(ExprItem<'a>)) {
+        for n in &self.nodes {
+            n.walk_exprs(f);
+        }
+        for s in &self.segments {
+            s.walk_exprs(f);
+        }
+        if let Some(pf) = &self.packing_factor {
+            f(("Packing factor", pf, Kind::Unitless, ExprRole::Input));
+        }
+    }
+
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
+        for n in &mut self.nodes {
+            n.walk_exprs_mut(f);
+        }
+        for s in &mut self.segments {
+            s.walk_exprs_mut(f);
+        }
+        if let Some(pf) = &mut self.packing_factor {
+            f(("Packing factor", pf, Kind::Unitless, ExprRole::Input));
+        }
+    }
+
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        for n in &self.nodes {
+            n.walk_refs(f);
+        }
+        for s in &self.segments {
+            s.walk_refs(f);
+        }
+    }
+
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        for n in &mut self.nodes {
+            n.walk_refs_mut(f);
+        }
+        for s in &mut self.segments {
+            s.walk_refs_mut(f);
+        }
+    }
+
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        for n in &self.nodes {
+            n.walk_geometry(f);
+        }
+        for s in &self.segments {
+            s.walk_geometry(f);
+        }
+    }
+
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        for n in &mut self.nodes {
+            n.walk_geometry_mut(f);
+        }
+        for s in &mut self.segments {
+            s.walk_geometry_mut(f);
+        }
+    }
+}
+
+/// Evaluated world-frame connector port stored on [`crate::ModelState`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluatedHarnessPort {
+    /// Owning feature ID.
+    pub feature_id: u64,
+    /// Owning component ID.
+    pub component: u64,
+    /// Connector refdes.
+    pub refdes: String,
+    /// Optional occurrence path.
+    pub occurrence_path: Vec<u64>,
+    /// World origin (mm).
+    pub world_origin: Vec3,
+    /// Unit wire exit direction in world frame.
+    pub world_exit_dir: Vec3,
+    /// Straight stub length (mm).
+    pub stub_length_mm: f64,
+    /// Internal engagement allowance (mm).
+    pub internal_length_mm: f64,
+    /// Optional owning body name (ignored during clearance checks near port).
+    pub owner_body: Option<String>,
+    /// Connector metadata.
+    pub meta: ConnectorMeta,
+}
+
+/// Evaluated world-frame routing clip stored on [`crate::ModelState`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluatedHarnessClip {
+    /// Owning feature ID.
+    pub feature_id: u64,
+    /// Owning component ID.
+    pub component: u64,
+    /// Clip tag.
+    pub tag: String,
+    /// Optional occurrence path.
+    pub occurrence_path: Vec<u64>,
+    /// World center position (mm).
+    pub world_origin: Vec3,
+    /// Optional pass-through unit axis in world frame.
+    pub world_axis: Option<Vec3>,
+    /// Straight pass-through length (mm).
+    pub pass_length_mm: f64,
+    /// Max allowed bundle OD (mm).
+    pub max_bundle_od_mm: f64,
+    /// Strain-relief clamp flag.
+    pub is_strain_relief: bool,
+    /// Optional zone label.
+    pub zone: Option<String>,
+    /// Optional owning body name.
+    pub owner_body: Option<String>,
+}
+
+/// Evaluated 3D harness route stored on [`crate::ModelState`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvaluatedHarnessRoute {
+    /// Owning feature ID.
+    pub feature_id: u64,
+    /// Harness name.
+    pub name: String,
+    /// Resolved world-frame graph nodes.
+    pub nodes: BTreeMap<String, ResolvedNode>,
+    /// Evaluated exact spline segments.
+    pub segments: Vec<EvaluatedSegment>,
+    /// Routed logical wires assigned to this harness.
+    pub routed_wires: Vec<RoutedWire>,
+    /// Named B-Rep bodies created for this harness (segments + transition boots).
+    pub bodies: Vec<String>,
+    /// Owning chassis bodies of referenced ports/clips (auto-ignored by static/dynamic clearance).
+    pub anchor_bodies: Vec<String>,
+}

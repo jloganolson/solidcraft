@@ -465,7 +465,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::DeleteFace { .. } => "delete_face",
         FeatureKind::Remove { .. } => "delete",
         FeatureKind::BoundingSolid { .. } => "bounding_solid",
-        FeatureKind::Pipe { .. } => "pipe",
+        FeatureKind::Pipe { .. } | FeatureKind::HarnessPort { .. } | FeatureKind::HarnessClip { .. } | FeatureKind::HarnessRoute { .. } => "pipe",
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameGusset { .. } => "gusset",
         FeatureKind::FrameMember { .. } => "frame_member",

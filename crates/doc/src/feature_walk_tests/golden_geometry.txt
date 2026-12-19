@@ -290,3 +290,9 @@ mesh_convert
 mesh_reduce
 mesh_import
 repair
+harness_port
+  moves: spec.anchor.p[0], spec.anchor.p[1], spec.anchor.p[2]
+harness_clip
+  moves: spec.anchor.p[0], spec.anchor.p[1], spec.anchor.p[2]
+harness_route
+  moves: spec.nodes[1].position.pos[0], spec.nodes[1].position.pos[1], spec.nodes[1].position.pos[2]

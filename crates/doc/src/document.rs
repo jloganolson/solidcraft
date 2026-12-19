@@ -3831,6 +3831,18 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         joints: Vec<CapturedJoint>,
     },
+    /// Connector wire-entry/exit datum (C-Point) for parametric 3D cable harness routing.
+    HarnessPort {
+        spec: Box<crate::harness::HarnessPortSpec>,
+    },
+    /// Routing clip, clamp, grommet, or chase guide (R-Point) for parametric 3D cable harness routing.
+    HarnessClip {
+        spec: Box<crate::harness::HarnessClipSpec>,
+    },
+    /// Parametric 3D branching cable harness tree swept along tangent-clamped cubic Bézier centerlines.
+    HarnessRoute {
+        spec: Box<crate::harness::HarnessRouteSpec>,
+    },
 }
 
 fn zero_translate() -> [Expr; 3] {
@@ -5224,6 +5236,9 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
+            FeatureKind::HarnessPort { .. } => "HarnessPortFeature",
+            FeatureKind::HarnessClip { .. } => "HarnessClipFeature",
+            FeatureKind::HarnessRoute { .. } => "HarnessRouteFeature",
         }
     }
 
@@ -5332,6 +5347,9 @@ impl FeatureKind {
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
             FeatureKind::CapturePosition { .. } => "capture_position",
+            FeatureKind::HarnessPort { .. } => "harness_port",
+            FeatureKind::HarnessClip { .. } => "harness_clip",
+            FeatureKind::HarnessRoute { .. } => "harness_route",
         }
     }
 
@@ -5439,6 +5457,9 @@ impl FeatureKind {
             "MeshReduceFeature" => "mesh_reduce",
             "RepairFeature" => "repair",
             "CapturePositionFeature" => "capture_position",
+            "HarnessPortFeature" => "harness_port",
+            "HarnessClipFeature" => "harness_clip",
+            "HarnessRouteFeature" => "harness_route",
             _ => return None,
         })
     }
@@ -5561,6 +5582,9 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
+            FeatureKind::HarnessPort { .. } => DefaultFeatureKind::HarnessPort,
+            FeatureKind::HarnessClip { .. } => DefaultFeatureKind::HarnessClip,
+            FeatureKind::HarnessRoute { .. } => DefaultFeatureKind::HarnessRoute,
         }
     }
 }
@@ -5712,6 +5736,9 @@ define_default_feature_kinds!(
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
+    HarnessPort => ("HarnessPort", "feature_name.HarnessPort", Some("ui.feature_kind.harness_port")),
+    HarnessClip => ("HarnessClip", "feature_name.HarnessClip", Some("ui.feature_kind.harness_clip")),
+    HarnessRoute => ("HarnessRoute", "feature_name.HarnessRoute", Some("ui.feature_kind.harness_route")),
 );
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -6369,6 +6396,10 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// Logical wiring harness netlist (connectors, cables, pin-to-pin connections, and mates),
+    /// importable from and synced back to WireViz YAML.
+    #[serde(default, skip_serializing_if = "crate::harness::HarnessNetlist::is_empty")]
+    pub harness_netlist: crate::harness::HarnessNetlist,
     /// What was hidden when the design was saved. A session takes it from here when the design
     /// opens and keeps the live state itself (`browser.visibility`: saved, and undone like any
     /// other change), so a document in a session leaves this empty; the session puts it back when
@@ -6747,6 +6778,7 @@ impl Document {
             view_frame: None,
             notes: Vec::new(),
             welds: Vec::new(),
+            harness_netlist: Default::default(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
             plugin_data: Default::default(),

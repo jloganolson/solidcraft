@@ -397,6 +397,54 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("mesh_reduce", json!({"type": "mesh_reduce", "body": "B", "triangle_count": 10})),
         ("mesh_import", json!({"type": "mesh_import", "file": "a.stl", "meshes": []})),
         ("repair", json!({"type": "repair", "body": "B", "gap": "repair.gap", "patch_holes": true})),
+        (
+            "harness_port",
+            json!({
+                "type": "harness_port",
+                "spec": {
+                    "refdes": "J1",
+                    "anchor": {"type": "point", "p": [0.0, 0.0, 0.0]},
+                    "stub_length": "harness_port.stub",
+                    "internal_length": "harness_port.internal"
+                }
+            }),
+        ),
+        (
+            "harness_clip",
+            json!({
+                "type": "harness_clip",
+                "spec": {
+                    "tag": "CLIP1",
+                    "anchor": {"type": "point", "p": [0.0, 0.0, 50.0]},
+                    "pass_length": "harness_clip.pass",
+                    "max_bundle_od": "harness_clip.max_od",
+                    "normal_offset": "harness_clip.offset"
+                }
+            }),
+        ),
+        (
+            "harness_route",
+            json!({
+                "type": "harness_route",
+                "spec": {
+                    "name": "H1",
+                    "nodes": [
+                        {"id": "n1", "kind": "port", "refdes": "J1"},
+                        {"id": "n2", "kind": "branch", "position": {"kind": "position", "pos": [0.0, 0.0, 100.0]}}
+                    ],
+                    "segments": [
+                        {
+                            "id": "s1",
+                            "from": "n1",
+                            "to": "n2",
+                            "slack_percent": "harness_route.slack",
+                            "extra_length": "harness_route.extra",
+                            "min_bend_factor": "harness_route.bend_factor"
+                        }
+                    ]
+                }
+            }),
+        ),
     ]
 }
 

@@ -662,3 +662,20 @@ repair
   inputs:
     Gap = repair.gap (Length)
   expressions: repair.gap
+harness_port
+  inputs:
+    Stub length = harness_port.stub (Length)
+    Internal length = harness_port.internal (Length)
+  expressions: harness_port.stub, harness_port.internal
+harness_clip
+  inputs:
+    Pass length = harness_clip.pass (Length)
+    Max bundle OD = harness_clip.max_od (Length)
+    Normal offset = harness_clip.offset (Length)
+  expressions: harness_clip.pass, harness_clip.max_od, harness_clip.offset
+harness_route
+  inputs:
+    Slack % = harness_route.slack (Unitless)
+    Extra length = harness_route.extra (Length)
+    Min bend factor = harness_route.bend_factor (Unitless)
+  expressions: harness_route.slack, harness_route.extra, harness_route.bend_factor

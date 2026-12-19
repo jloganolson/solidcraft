@@ -1,0 +1,586 @@
+//! Step-by-step "Naive Builder's Guide" generator: turns a SolidCraft 3D harness, WireViz netlist,
+//! BOM, and 1:1 nailboard into plain-English assembly & robot-installation instructions (Markdown
+//! and standalone printable HTML) so someone with zero prior harness history can buy supplies,
+//! build, bench-test, and install the harness onto the robot safely.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use crate::nailboard::FlattenedNailboard;
+use crate::netlist::{HarnessBom, HarnessMetadata, HarnessNetlist};
+use crate::spline_graph::EvaluatedSegment;
+use crate::wire_table::format_color_name;
+
+/// Optional robot-installation context (clips, dynamic joints, nailboard image path).
+#[derive(Clone, Debug, Default)]
+pub struct BuildGuideContext {
+    /// Relative or display path to the companion 1:1 nailboard file (e.g. `"harness_nailboard.pdf"`).
+    pub nailboard_file: Option<String>,
+    /// Optional dynamic joint sweep descriptions (e.g. `"Pantograph_Fold (0° to 90°)"`).
+    pub moving_joints: Vec<String>,
+    /// Extra robot-specific installation notes.
+    pub extra_notes: Vec<String>,
+}
+
+/// Infer required hand tools from the actual connectors, gauges, and coverings in this harness.
+fn infer_required_tools(bom: &HarnessBom) -> Vec<&'static str> {
+    let mut tools = vec![
+        "Wire cutters (flush diagonal cutters) and metric ruler/tape measure",
+        "Wire stripper covering all gauges in this harness",
+        "Digital multimeter (continuity / beep mode + ohms) — REQUIRED before plugging into the robot",
+        "Label maker or heat-shrink wire markers + fine Sharpie",
+        "Printer + painter's tape + cardboard/plywood board (for the 1:1 nailboard template)",
+    ];
+
+    let mut has_heavy_lug = false;
+    let mut has_micro_crimp = false;
+    let mut has_heat_cover = !bom.coverings.is_empty();
+
+    for w in &bom.wires {
+        if w.gauge.starts_with("8 ") || w.gauge.starts_with("10 ") || w.gauge.starts_with("6 ") {
+            has_heavy_lug = true;
+        }
+        if w.gauge.starts_with("16 ")
+            || w.gauge.starts_with("18 ")
+            || w.gauge.starts_with("20 ")
+            || w.gauge.starts_with("22 ")
+            || w.gauge.starts_with("24 ")
+            || w.gauge.starts_with("26 ")
+            || w.gauge.starts_with("28 ")
+        {
+            has_micro_crimp = true;
+        }
+    }
+    for c in &bom.connectors {
+        let low = format!("{} {}", c.connector_type, c.mpn).to_ascii_lowercase();
+        if low.contains("molex") || low.contains("jst") || low.contains("micro-fit") || low.contains("mini-fit") {
+            has_micro_crimp = true;
+        }
+        if low.contains("ring") || low.contains("lug") || low.contains("stud") || low.contains("sb50") {
+            has_heavy_lug = true;
+        }
+        if low.contains("heatshrink") {
+            has_heat_cover = true;
+        }
+    }
+
+    if has_micro_crimp {
+        tools.push("Open-barrel precision crimper (e.g., Engineer PA-09 / PA-24 or Molex hand crimper) for Molex/JST pins");
+        tools.push("Pin extraction tool / fine tweezers (in case a pin goes into the wrong cavity)");
+    }
+    if has_heavy_lug {
+        tools.push("Heavy-duty hex/indent lug crimper (8–10 AWG) for ring lugs / Anderson SB50 contacts");
+    }
+    if has_heat_cover {
+        tools.push("Heat gun (or hot-air station) for heat-shrink boots & hot-knife/lighter to seal PET braid ends");
+    }
+    tools
+}
+
+/// Generate a complete, plain-English Markdown step-by-step build & robot installation guide.
+pub fn generate_build_guide_markdown(
+    harness_name: &str,
+    meta: &HarnessMetadata,
+    netlist: &HarnessNetlist,
+    bom: &HarnessBom,
+    segments: &[EvaluatedSegment],
+    flat: Option<&FlattenedNailboard>,
+    ctx: &BuildGuideContext,
+) -> String {
+    let mut md = String::new();
+    let title = if !meta.title.is_empty() { meta.title.as_str() } else { harness_name };
+    let _ = writeln!(md, "# Step-by-Step Wire Harness Build & Install Guide: {title}\n");
+    if !meta.pn.is_empty() || !meta.revision.is_empty() {
+        let _ = writeln!(
+            md,
+            "- **Harness:** `{harness_name}`  |  **Part Number:** `{}`  |  **Rev:** `{}`",
+            if meta.pn.is_empty() { harness_name } else { meta.pn.as_str() },
+            if meta.revision.is_empty() { "A" } else { meta.revision.as_str() }
+        );
+    }
+    let _ = writeln!(
+        md,
+        "- **Totals:** {} cut wires · {} connectors · {} segments · Estimated mass **{:.0} g** (copper {:.0} g)",
+        bom.wires.len(),
+        bom.connectors.len(),
+        segments.len(),
+        bom.total_harness_mass_g,
+        bom.total_copper_mass_g
+    );
+    let _ = writeln!(md, "- **Workmanship Standard:** IPC/WHMA-A-620 Class 2\n");
+
+    // -------------------------------------------------------------------------
+    // Section 0: Supplies & Tools Checklist
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## 0. Before You Start — Supplies & Tools Checklist\n");
+    let _ = writeln!(md, "### Tools Needed");
+    for tool in infer_required_tools(bom) {
+        let _ = writeln!(md, "- [ ] {tool}");
+    }
+    let _ = writeln!(md);
+
+    let _ = writeln!(md, "### Wire Stock to Buy / Pull from Bench (includes 10% cutting margin)");
+    if bom.wire_spools.is_empty() {
+        let _ = writeln!(md, "- *(No logical wires assigned yet — import a WireViz netlist first.)*\n");
+    } else {
+        let _ = writeln!(md, "| Done | Gauge | Color | Recommended Wire Spec | # Cuts | Total Cut (mm) | Buy At Least (m) |");
+        let _ = writeln!(md, "|---|---|---|---|---:|---:|---:|");
+        for sp in &bom.wire_spools {
+            let _ = writeln!(
+                md,
+                "| [ ] | {} | {} | {} | {} | {:.0} | **{:.1} m** |",
+                sp.gauge, sp.color_name, sp.ul_style, sp.wire_count, sp.total_cut_length_mm, sp.purchase_length_m
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    let _ = writeln!(md, "### Connectors & Crimp Terminals");
+    if bom.connectors.is_empty() {
+        let _ = writeln!(md, "- *(No connectors recorded.)*\n");
+    } else {
+        let _ = writeln!(md, "| Done | RefDes | Description | MPN | Terminal MPN | Populated Pins | Plating |");
+        let _ = writeln!(md, "|---|---|---|---|---|---:|---|");
+        for c in &bom.connectors {
+            let _ = writeln!(
+                md,
+                "| [ ] | `{}` | {} | `{}` | {} | {}/{} | {} |",
+                c.refdes,
+                if c.connector_type.is_empty() { "-" } else { c.connector_type.as_str() },
+                if c.mpn.is_empty() { "TBD" } else { c.mpn.as_str() },
+                if c.terminal_mpn.is_empty() { "Per housing spec" } else { c.terminal_mpn.as_str() },
+                c.populated_pins,
+                c.pincount,
+                if c.plating.is_empty() { "-" } else { c.plating.as_str() }
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    if !bom.coverings.is_empty() {
+        let _ = writeln!(md, "### Protective Sleeving & Heat-Shrink Boots");
+        let _ = writeln!(md, "| Done | Segment | Covering | Color | Nominal ID (mm) | Cut Length (mm) |");
+        let _ = writeln!(md, "|---|---|---|---|---:|---:|");
+        for cov in &bom.coverings {
+            let _ = writeln!(
+                md,
+                "| [ ] | `{}` | {} | {} | Ø{:.0} mm | {:.0} mm |",
+                cov.segment_id, cov.covering_kind, cov.color, cov.nominal_id_mm, cov.cut_length_mm
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 1: Print & Verify 1:1 Nailboard
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 1 — Print & Set Up the 1:1 Nailboard Template\n");
+    if let Some(ref file) = ctx.nailboard_file {
+        let _ = writeln!(md, "1. Print **`{file}`** at **100% / Actual Size** (turn OFF \"Fit to Page\" in your PDF viewer!).");
+    } else {
+        let _ = writeln!(md, "1. Export and print the 1:1 nailboard PDF at **100% / Actual Size** (turn OFF \"Fit to Page\").");
+    }
+    let _ = writeln!(
+        md,
+        "2. **Verify Scale:** Measure the printed `CALIBRATION BAR` with a ruler — it MUST read **100.0 mm** (±1 mm). If not, reprint at 100% scale."
+    );
+    let _ = writeln!(
+        md,
+        "3. Tape the sheet flat onto a piece of cardboard or plywood, and push thumbtacks/nails at each `BREAKOUT` circle and connector corner so branches stay aligned while you route.\n"
+    );
+
+    // -------------------------------------------------------------------------
+    // Step 2: Cut, Strip & Label Every Wire
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 2 — Cut, Strip & Label Every Wire\n");
+    let _ = writeln!(
+        md,
+        "Cut every wire cleanly to the exact `Cut Length (mm)` below (already includes 3D path length, flex slack, and connector strip allowance), then slip a printed label near **both ends**:\n"
+    );
+    if bom.wires.is_empty() {
+        let _ = writeln!(md, "- *(No wires in BOM.)*\n");
+    } else {
+        let _ = writeln!(md, "| Done | Wire ID | Gauge | Color | Cut Length (mm) | Strip A / B (mm) | End A | End B | Label Text |");
+        let _ = writeln!(md, "|---|---|---|---|---:|---:|---|---|---|");
+        for w in &bom.wires {
+            let _ = writeln!(
+                md,
+                "| [ ] | `{}` | {} | {} | **{:.0} mm** | {:.1} / {:.1} | `{}:{}` ({}) | `{}:{}` ({}) | `{}` |",
+                w.wire_id,
+                w.gauge,
+                format_color_name(&w.color),
+                w.cut_length_mm,
+                w.strip_a_mm,
+                w.strip_b_mm,
+                w.from_refdes,
+                w.from_pin,
+                w.from_pin_label,
+                w.to_refdes,
+                w.to_pin,
+                w.to_pin_label,
+                w.label_text
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 3: Critical Pre-Crimp Order-of-Operations Warning
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 3 — STOP! Slide Sleeving & Heat-Shrink On BEFORE Crimping End #2\n");
+    let _ = writeln!(
+        md,
+        "> **Golden Rule of Harness Building:** Once you crimp housings onto *both* ends of a bundle, you can no longer slide closed PET braid or heat-shrink tubing over the connectors!"
+    );
+    let _ = writeln!(md, "> 1. Crimp and populate **one** connector end first (e.g., the trunk connector).");
+    let _ = writeln!(
+        md,
+        "> 2. Lay the wires along the 1:1 nailboard, bundle them into their segments, and slide all **PET braided sleeving** and **breakout heat-shrink boots** on now."
+    );
+    let _ = writeln!(md, "> 3. Only *after* all sleeving and boots are on the wires, crimp and insert the second connector ends!\n");
+
+    // -------------------------------------------------------------------------
+    // Step 4: Connector-by-Connector Pin Insertion Map
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 4 — Crimp & Populate Each Connector (Pin by Pin)\n");
+    let _ = writeln!(
+        md,
+        "For every crimp terminal: strip cleanly without nicking copper strands, crimp conductor wings onto bare copper and insulation wings onto the jacket, insert into the rear of the housing until you hear/feel a sharp **click**, then give a **gentle tug test** to verify it cannot back out.\n"
+    );
+
+    let mut pins_by_connector: BTreeMap<String, Vec<(u32, String, String, String, String)>> = BTreeMap::new();
+    for w in &bom.wires {
+        pins_by_connector.entry(w.from_refdes.clone()).or_default().push((
+            w.from_pin,
+            w.from_pin_label.clone(),
+            w.wire_id.clone(),
+            w.gauge.clone(),
+            format_color_name(&w.color),
+        ));
+        pins_by_connector.entry(w.to_refdes.clone()).or_default().push((
+            w.to_pin,
+            w.to_pin_label.clone(),
+            w.wire_id.clone(),
+            w.gauge.clone(),
+            format_color_name(&w.color),
+        ));
+    }
+    for (refdes, mut rows) in pins_by_connector {
+        rows.sort_by_key(|r| r.0);
+        let meta_c = netlist.connectors.get(&refdes);
+        let mpn_info = meta_c.map(|c| format!(" — {} (`{}`)", c.meta.connector_type, c.meta.mpn)).unwrap_or_default();
+        let _ = writeln!(md, "### Connector `{refdes}`{mpn_info}");
+        let _ = writeln!(md, "- **Orientation check:** Locate the molded **Pin 1 triangle/dot** on the housing rear before inserting pins.");
+        if let Some(c) = meta_c
+            && let Some(p) = c.meta.plating
+        {
+            let _ = writeln!(md, "- **Plating check:** Use **{}** crimp contacts only (never mix Tin and Gold).", p.label());
+        }
+        let _ = writeln!(md, "| Done | Pin # | Signal | Wire ID | Gauge | Color |");
+        let _ = writeln!(md, "|---|---:|---|---|---|---|");
+        for (pin, sig, wid, g, col) in rows {
+            let _ = writeln!(md, "| [ ] | **{}** | `{}` | `{}` | {} | {} |", pin, sig, wid, g, col);
+        }
+        let _ = writeln!(md);
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 5: Bundle, Braid & Finish Breakouts on the Nailboard
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 5 — Route, Braid & Seal Breakouts on the Nailboard\n");
+    for seg in segments {
+        let cov_str = seg
+            .covering
+            .as_ref()
+            .map(|c| format!("Cover with **{}** ({:.0} mm long)", c.kind.label(), seg.arc_length_mm))
+            .unwrap_or_else(|| "Bundle neatly with harness tape / zip-ties every 40–50 mm".to_string());
+        let dyn_warn = if seg.is_dynamic {
+            format!(
+                " ⚠️ **DYNAMIC FLEX ZONE**: keep smooth bends `R >= {:.0} mm`, do NOT apply rigid adhesive heat-shrink inside the flexing middle!",
+                seg.required_bend_radius_mm
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            md,
+            "- [ ] **`{}`** (`{}` → `{}`): Target length **{:.1} mm**, expected OD **Ø{:.1} mm**. {cov_str}.{dyn_warn}",
+            seg.id, seg.from_node, seg.to_node, seg.arc_length_mm, seg.sizing.bundle_od_mm
+        );
+    }
+    if let Some(f) = flat
+        && f.cycles_cut > 0
+    {
+        let _ = writeln!(md, "- [ ] Close the {} loop-closure splice(s) marked on the nailboard.", f.cycles_cut);
+    }
+    let _ = writeln!(md);
+
+    // -------------------------------------------------------------------------
+    // Step 6: Bench Continuity & Smoke-Free Short Check
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 6 — Bench Multimeter Check (BEFORE Touching the Robot!)\n");
+    let _ = writeln!(md, "Set your multimeter to **Continuity (beep)** mode:\n");
+    let _ = writeln!(md, "1. **Pin-to-Pin Continuity:** Probe every row in Step 2 — each pair MUST beep (`< 1.0 Ω`):");
+    for w in &bom.wires {
+        let _ = writeln!(
+            md,
+            "   - [ ] `{}:{}` ({}) ↔ `{}:{}` ({}) — MUST BEEP (`< 1 Ω`)",
+            w.from_refdes, w.from_pin, w.from_pin_label, w.to_refdes, w.to_pin, w.to_pin_label
+        );
+    }
+    let _ = writeln!(
+        md,
+        "2. **CRITICAL Short-Circuit Check (Smoke Prevention):** Probe between every power pin (`12V`, `24V`, `5V`, `VBAT`, `CHG+`) and every `GND` / `BATT-` pin — the meter MUST read **`OL` (Open Line / NO BEEP)**!"
+    );
+    let _ = writeln!(md, "   - [ ] Confirmed `OL` (no shorts) between ALL power rails and ALL ground pins!\n");
+
+    // -------------------------------------------------------------------------
+    // Step 7: Install & Route onto the Robot
+    // -------------------------------------------------------------------------
+    let _ = writeln!(md, "## Step 7 — Install & Clamp onto the Robot\n");
+    let _ = writeln!(md, "1. **Power OFF first:** Confirm main battery disconnect switch is **OFF** and charger is unplugged.");
+    let mut step_num = 2_usize;
+    let mut seen_clips = BTreeSet::new();
+    for c in &bom.connectors {
+        let _ = writeln!(
+            md,
+            "{step_num}. Mate connector **`{}`** ({}) until latch clicks home; verify at least **12–18 mm** straight wire exit before any bend.",
+            c.refdes,
+            if c.connector_type.is_empty() { "connector" } else { c.connector_type.as_str() }
+        );
+        step_num += 1;
+    }
+    for seg in segments {
+        for cs in &seg.clip_stations {
+            if seen_clips.insert(cs.tag.clone()) {
+                let sr = if cs.is_strain_relief {
+                    " (**STRAIN-RELIEF CLAMP** — tighten snugly so cable cannot slide during motion!)"
+                } else {
+                    " (route cleanly through guide without pinching insulation)"
+                };
+                let _ = writeln!(md, "{step_num}. Secure bundle **`{}`** at clip **`{}`** (station {:.0} mm){sr}.", seg.id, cs.tag, cs.arc_length_mm);
+                step_num += 1;
+            }
+        }
+    }
+    if !ctx.moving_joints.is_empty() {
+        for j in &ctx.moving_joints {
+            let _ = writeln!(
+                md,
+                "{step_num}. **Full-Stroke Mechanical Dry Run:** Slowly move joint **`{j}`** through its entire travel by hand — verify the harness forms a gentle arc, never pulls taut, never kinks, and clears all metal edges/gears."
+            );
+            step_num += 1;
+        }
+    } else if segments.iter().any(|s| s.is_dynamic) {
+        let _ = writeln!(
+            md,
+            "{step_num}. **Full-Stroke Mechanical Dry Run:** Slowly cycle every moving joint crossed by `[DYNAMIC]` segments through its full stroke by hand — verify smooth curves, zero pinching, and zero tension on connectors."
+        );
+        step_num += 1;
+    }
+    let _ = writeln!(
+        md,
+        "{step_num}. **Final Tug & Visual Inspection:** Verify every connector latch is locked, no stray wire strands are visible, and close service panels before turning main power ON."
+    );
+    for note in &ctx.extra_notes {
+        let _ = writeln!(md, "\n> **Note:** {note}");
+    }
+
+    md
+}
+
+/// Generate a clean standalone printable HTML version of the build guide (checkboxes work in browser!).
+pub fn generate_build_guide_html(
+    harness_name: &str,
+    meta: &HarnessMetadata,
+    netlist: &HarnessNetlist,
+    bom: &HarnessBom,
+    segments: &[EvaluatedSegment],
+    flat: Option<&FlattenedNailboard>,
+    ctx: &BuildGuideContext,
+) -> String {
+    let md = generate_build_guide_markdown(harness_name, meta, netlist, bom, segments, flat, ctx);
+    let title = if !meta.title.is_empty() { meta.title.as_str() } else { harness_name };
+    let mut body = String::new();
+    let mut in_table = false;
+    let mut in_list = false;
+
+    let close_blocks = |body: &mut String, in_table: &mut bool, in_list: &mut bool| {
+        if *in_table {
+            body.push_str("</tbody></table>\n");
+            *in_table = false;
+        }
+        if *in_list {
+            body.push_str("</ul>\n");
+            *in_list = false;
+        }
+    };
+
+    for line in md.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            close_blocks(&mut body, &mut in_table, &mut in_list);
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("# ") {
+            close_blocks(&mut body, &mut in_table, &mut in_list);
+            let _ = writeln!(body, "<h1>{}</h1>", html_escape(h));
+        } else if let Some(h) = t.strip_prefix("## ") {
+            close_blocks(&mut body, &mut in_table, &mut in_list);
+            let _ = writeln!(body, "<h2>{}</h2>", html_escape(h));
+        } else if let Some(h) = t.strip_prefix("### ") {
+            close_blocks(&mut body, &mut in_table, &mut in_list);
+            let _ = writeln!(body, "<h3>{}</h3>", html_escape(h));
+        } else if let Some(q) = t.strip_prefix("> ") {
+            close_blocks(&mut body, &mut in_table, &mut in_list);
+            let _ = writeln!(body, "<div class=\"callout\">{}</div>", inline_md_to_html(q));
+        } else if t.starts_with('|') && t.ends_with('|') {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            let cells: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
+            if cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')) {
+                continue;
+            }
+            if !in_table {
+                body.push_str("<table><thead><tr>");
+                for c in cells {
+                    let _ = write!(body, "<th>{}</th>", inline_md_to_html(c));
+                }
+                body.push_str("</tr></thead><tbody>\n");
+                in_table = true;
+            } else {
+                body.push_str("<tr>");
+                for c in cells {
+                    if c == "[ ]" {
+                        body.push_str("<td><input type=\"checkbox\"></td>");
+                    } else {
+                        let _ = write!(body, "<td>{}</td>", inline_md_to_html(c));
+                    }
+                }
+                body.push_str("</tr>\n");
+            }
+        } else if let Some(item) = t.strip_prefix("- [ ] ") {
+            if in_table {
+                body.push_str("</tbody></table>\n");
+                in_table = false;
+            }
+            if !in_list {
+                body.push_str("<ul class=\"checklist\">\n");
+                in_list = true;
+            }
+            let _ = writeln!(body, "<li><label><input type=\"checkbox\"> {}</label></li>", inline_md_to_html(item));
+        } else if let Some(item) = t.strip_prefix("- ") {
+            if in_table {
+                body.push_str("</tbody></table>\n");
+                in_table = false;
+            }
+            if !in_list {
+                body.push_str("<ul>\n");
+                in_list = true;
+            }
+            let _ = writeln!(body, "<li>{}</li>", inline_md_to_html(item));
+        } else {
+            close_blocks(&mut body, &mut in_table, &mut in_list);
+            let _ = writeln!(body, "<p>{}</p>", inline_md_to_html(t));
+        }
+    }
+    close_blocks(&mut body, &mut in_table, &mut in_list);
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{title}</title>
+<style>
+  body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 980px; margin: 28px auto; padding: 0 20px; color: #111827; line-height: 1.5; }}
+  h1 {{ font-size: 1.65rem; border-bottom: 2px solid #1d4ed8; padding-bottom: 8px; }}
+  h2 {{ font-size: 1.25rem; margin-top: 28px; color: #1e3a8a; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }}
+  h3 {{ font-size: 1.05rem; margin-top: 18px; color: #374151; }}
+  table {{ border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 0.9rem; }}
+  th, td {{ border: 1px solid #d1d5db; padding: 6px 8px; text-align: left; }}
+  th {{ background: #f3f4f6; font-weight: 600; }}
+  tr:nth-child(even) {{ background: #f9fafb; }}
+  code {{ background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 0.88em; }}
+  .callout {{ background: #fffbeb; border-left: 4px solid #d97706; padding: 10px 14px; margin: 10px 0; border-radius: 4px; }}
+  ul.checklist {{ list-style: none; padding-left: 6px; }}
+  ul.checklist li {{ margin: 6px 0; }}
+  @media print {{ body {{ max-width: none; margin: 0; }} .callout {{ break-inside: avoid; }} table {{ break-inside: auto; }} tr {{ break-inside: avoid; }} }}
+</style>
+</head>
+<body>
+{body}
+</body>
+</html>
+"#,
+        title = html_escape(title),
+        body = body
+    )
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn inline_md_to_html(s: &str) -> String {
+    let escaped = html_escape(s);
+    // Convert `code` and **bold** spans safely.
+    let mut out = String::with_capacity(escaped.len() + 16);
+    let mut chars = escaped.chars().peekable();
+    let mut in_code = false;
+    let mut in_bold = false;
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            out.push_str(if in_code { "</code>" } else { "<code>" });
+            in_code = !in_code;
+        } else if !in_code && c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push_str(if in_bold { "</strong>" } else { "<strong>" });
+            in_bold = !in_bold;
+        } else {
+            out.push(c);
+        }
+    }
+    if in_code {
+        out.push_str("</code>");
+    }
+    if in_bold {
+        out.push_str("</strong>");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_markdown_and_html_build_guides() {
+        let bom = HarnessBom { harness_name: "H_TEST".into(), ..Default::default() };
+        let md = generate_build_guide_markdown(
+            "H_TEST",
+            &HarnessMetadata { title: "Test Harness".into(), pn: "P-1".into(), revision: "A".into(), ..Default::default() },
+            &HarnessNetlist::default(),
+            &bom,
+            &[],
+            None,
+            &BuildGuideContext::default(),
+        );
+        assert!(md.contains("IPC/WHMA-A-620 Class 2"));
+        assert!(md.contains("BEFORE Crimping End #2"));
+        assert!(md.contains("Bench Multimeter Check"));
+        let html = generate_build_guide_html(
+            "H_TEST",
+            &HarnessMetadata::default(),
+            &HarnessNetlist::default(),
+            &bom,
+            &[],
+            None,
+            &BuildGuideContext::default(),
+        );
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("type=\"checkbox\""));
+    }
+}
