@@ -69,7 +69,7 @@ fn infer_required_tools(bom: &HarnessBom) -> Vec<&'static str> {
             TerminationStyle::Crimp => has_micro_crimp = true,
         }
         let low = format!("{} {}", c.connector_type, c.mpn).to_ascii_lowercase();
-        if low.contains("ring") || low.contains("lug") || low.contains("stud") || low.contains("sb50") {
+        if low.contains("ring lug") || low.contains("crimp lug") || low.contains("stud") || low.contains("sb50") {
             has_heavy_lug = true;
         }
         if low.contains("heatshrink") {

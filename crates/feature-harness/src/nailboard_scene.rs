@@ -130,7 +130,7 @@ struct LabelBox {
 
 impl LabelBox {
     fn from_text(x: f64, y: f64, width: f64, height: f64) -> Self {
-        Self { x0: x - 1.5, y0: y - 1.0, x1: x + width + 1.5, y1: y + height + 1.0 }
+        Self { x0: x - 2.5, y0: y - 1.8, x1: x + width + 2.5, y1: y + height + 1.8 }
     }
 
     fn overlaps(self, o: Self) -> bool {
@@ -359,11 +359,11 @@ pub fn build_nailboard_scene(
                         node_items.push(pin1);
                     }
                     let ref_lbl = format!("{refdes} (P1)");
-                    let est_ref = (ref_lbl.len() as f64) * 2.8 * 0.58;
+                    let est_ref = (ref_lbl.len() as f64) * 2.8 * 0.74;
                     let label_x = (pt.x - bw * 0.5).clamp(lbl_x_min, (lbl_x_max - est_ref).max(lbl_x_min));
                     let below = node.dir[1] < -0.35;
                     if !mpn.is_empty() {
-                        let est_mpn = (mpn.len() as f64) * 2.0 * 0.58;
+                        let est_mpn = (mpn.len() as f64) * 2.0 * 0.74;
                         let mpn_x = (pt.x - bw * 0.5).clamp(lbl_x_min, (lbl_x_max - est_mpn).max(lbl_x_min));
                         let (ref_y_pref, mpn_y_pref) =
                             if below { (pt.y - bh * 0.5 - 5.2, pt.y - bh * 0.5 - 9.0) } else { (pt.y + bh * 0.5 + 6.5, pt.y + bh * 0.5 + 2.6) };
@@ -508,12 +508,12 @@ pub fn build_nailboard_scene(
                     }
                 }
                 let lbl = format!("{} ({:.0} mm){}", tick.tag, tick.station_mm, if tick.is_strain_relief { " [SR]" } else { "" });
-                let est_w = (lbl.len() as f64) * 2.2 * 0.58;
-                // Place clip labels cleanly clear of both horizontal AND vertical bundle walls!
+                let est_w = (lbl.len() as f64) * 2.2 * 0.74;
+                // Place clip labels cleanly clear of both horizontal, diagonal AND vertical bundle walls!
                 let (raw_x, lbl_y) = if ty.abs() > 0.6 {
-                    (pt.x + tick_h + 4.5, pt.y - 1.0)
+                    if tx < -0.2 { (pt.x - est_w - tick_h - 6.0, pt.y - 1.0) } else { (pt.x + tick_h + 6.0, pt.y - 1.0) }
                 } else {
-                    (pt.x - est_w * 0.5, pt.y - (tick_h + 6.5))
+                    (pt.x - est_w * 0.5, pt.y - (tick_h + 7.5))
                 };
                 let clamped_x = raw_x.clamp(lbl_x_min, (lbl_x_max - est_w).max(lbl_x_min));
                 let (lx, ly) =
@@ -537,7 +537,7 @@ pub fn build_nailboard_scene(
             });
             let callout = format!("{}: L={:.1} mm  OD={:.1} mm{}{}", seg.id, seg.arc_length_mm, seg.bundle_od_mm, cov_tag, dyn_tag);
             let font_h = 2.4_f64;
-            let est_w = (callout.len() as f64) * font_h * 0.58;
+            let est_w = (callout.len() as f64) * font_h * 0.74;
             let (raw_x, text_y) = if ty.abs() > 0.25 {
                 // Diagonal / vertical branch: place cleanly to the right (or left if pointing left) of the bundle wall.
                 if tx < -0.25 { (mp.x - est_w - half_w - 10.0, mp.y - 1.0) } else { (mp.x + half_w + 10.0, mp.y - 1.0) }
@@ -597,8 +597,8 @@ pub fn build_nailboard_scene(
         if let Some(it) = line_item(Vec2::new(x0, hdr_y), Vec2::new(x0 + wire_w, hdr_y), 0.3, None) {
             items.push(it);
         }
-        let cols = [0.0_f64, 0.16, 0.38, 0.60, 0.72, 0.81, 0.91];
-        let headers = ["WIRE", "FROM (REF:PIN)", "TO (REF:PIN)", "GAUGE", "COL", "CUT mm", "STRIP"];
+        let cols = [0.0_f64, 0.16, 0.37, 0.58, 0.70, 0.78, 0.87];
+        let headers = ["WIRE", "FROM (REF:PIN)", "TO (REF:PIN)", "GAUGE", "COL", "CUT mm", "STRIP A/B"];
         for (i, h) in headers.iter().enumerate() {
             let cx = x0 + wire_w * cols[i];
             if i > 0
@@ -618,6 +618,11 @@ pub fn build_nailboard_scene(
             if let Some(it) = line_item(Vec2::new(x0, next_y), Vec2::new(x0 + wire_w, next_y), 0.15, None) {
                 items.push(it);
             }
+            let strip_str = if (w.strip_a_mm - w.strip_b_mm).abs() < 0.05 {
+                format!("{:.1}", w.strip_a_mm)
+            } else {
+                format!("{:.1}/{:.1}", w.strip_a_mm, w.strip_b_mm)
+            };
             let cells = [
                 w.wire_id.clone(),
                 format!("{}:{}", w.from_refdes, w.from_pin),
@@ -625,7 +630,7 @@ pub fn build_nailboard_scene(
                 w.gauge.clone(),
                 w.color.clone(),
                 format!("{:.0}", w.cut_length_mm),
-                format!("{:.1}", w.strip_a_mm),
+                strip_str,
             ];
             for (ci, text) in cells.iter().enumerate() {
                 let cx = x0 + wire_w * cols[ci];

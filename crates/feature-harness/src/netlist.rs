@@ -555,20 +555,44 @@ pub struct BomSegmentInput {
 fn connector_strip_length_mm(conn: Option<&LogicalConnector>, gauge: WireGauge) -> f64 {
     if let Some(c) = conn {
         let low = format!("{} {} {}", c.meta.connector_type, c.meta.mpn, c.meta.terminal_mpn.as_deref().unwrap_or("")).to_ascii_lowercase();
-        if low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") {
-            return 8.0;
+        if low.contains("0690700000") || low.contains("h0,5/14") || low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") {
+            return 10.0;
         }
-        if low.contains("xt60") || low.contains("xt30") || low.contains("xt90") || low.contains("barrel") || low.contains("solder") {
+        if low.contains("xt60") || low.contains("xt30") || low.contains("xt90") || low.contains("pp3-002") || low.contains("barrel") || low.contains("solder") {
             return 5.0;
         }
-        if low.contains("micro-fit") || low.contains("43025") || low.contains("43030") || low.contains("jst") || low.contains("phr") || low.contains("5264") || low.contains("50-37") {
+        if low.contains("jst") || low.contains("phr") || low.contains("sph-002t") {
+            return 2.2;
+        }
+        if low.contains("micro-fit") || low.contains("43025") || low.contains("43030") || low.contains("5264") || low.contains("50-37") || low.contains("08-70-1040") {
             return 2.8;
         }
         if low.contains("mini-fit") || low.contains("39-01") || low.contains("15-06") || low.contains("39-00") {
-            return 3.5;
+            return 3.2;
         }
     }
     strip_length_mm(gauge)
+}
+
+/// Resolve gauge-qualified dual terminal MPNs (e.g. `"39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)"`)
+/// to the exact single terminal MPN matching `gauge` for per-wire From-To CSV rows.
+fn resolve_terminal_mpn_for_gauge(raw: &str, gauge: WireGauge) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains('|') {
+        return trimmed.to_string();
+    }
+    let n = gauge.nearest_awg();
+    for part in trimmed.split('|') {
+        let p = part.trim();
+        let low = p.to_ascii_lowercase();
+        if n <= 16 && low.contains("16awg") {
+            return p.split_whitespace().next().unwrap_or(p).to_string();
+        }
+        if n >= 18 && (low.contains("18-24") || low.contains("18–24") || low.contains("20-24") || low.contains("22-24")) {
+            return p.split_whitespace().next().unwrap_or(p).to_string();
+        }
+    }
+    trimmed.split('|').next().map(|s| s.split_whitespace().next().unwrap_or(s.trim())).unwrap_or(trimmed).to_string()
 }
 
 /// Build a complete [`HarnessBom`] + factory From-To table from routed wires and segment lengths.
@@ -607,8 +631,14 @@ pub fn build_harness_bom(
         let to_conn = netlist.connectors.get(&rw.connection.to_refdes);
         let from_pin_label = from_conn.map(|c| c.meta.pin_label(rw.connection.from_pin)).unwrap_or_else(|| format!("Pin {}", rw.connection.from_pin));
         let to_pin_label = to_conn.map(|c| c.meta.pin_label(rw.connection.to_pin)).unwrap_or_else(|| format!("Pin {}", rw.connection.to_pin));
-        let from_terminal_mpn = from_conn.and_then(|c| c.meta.terminal_mpn.clone()).unwrap_or_default();
-        let to_terminal_mpn = to_conn.and_then(|c| c.meta.terminal_mpn.clone()).unwrap_or_default();
+        let from_terminal_mpn = from_conn
+            .and_then(|c| c.meta.terminal_mpn.as_deref())
+            .map(|s| resolve_terminal_mpn_for_gauge(s, rw.gauge))
+            .unwrap_or_default();
+        let to_terminal_mpn = to_conn
+            .and_then(|c| c.meta.terminal_mpn.as_deref())
+            .map(|s| resolve_terminal_mpn_for_gauge(s, rw.gauge))
+            .unwrap_or_default();
 
         let strip_a = connector_strip_length_mm(from_conn, rw.gauge);
         let strip_b = connector_strip_length_mm(to_conn, rw.gauge);
@@ -664,9 +694,12 @@ pub fn build_harness_bom(
         })
         .collect();
 
+    // Include only connectors actually populated by wires in THIS harness (or fallback to port map if netlist has no routed wires).
     let mut connector_refdes: BTreeSet<String> = populated_by_refdes.keys().cloned().collect();
-    for r in port_internal_mm.keys() {
-        connector_refdes.insert(r.clone());
+    if connector_refdes.is_empty() {
+        for r in port_internal_mm.keys() {
+            connector_refdes.insert(r.clone());
+        }
     }
     let connectors: Vec<BomConnectorRow> = connector_refdes
         .into_iter()
