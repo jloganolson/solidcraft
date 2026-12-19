@@ -205,27 +205,37 @@ struct TreeEdge {
     forward: bool,
 }
 
-/// Simple 2D AABB for deterministic branch collision resolution.
-#[derive(Clone, Copy, Debug)]
-struct Rect2 {
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
+/// Minimum distance between point `p` and 2D segment `[a, b]`.
+fn point_seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    if len2 <= 1e-12 {
+        return p.distance(a);
+    }
+    let t = (((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2).clamp(0.0, 1.0);
+    p.distance(Vec2::new(a.x + ab.x * t, a.y + ab.y * t))
 }
 
-impl Rect2 {
-    fn from_point(p: Vec2, pad: f64) -> Self {
-        Self { min_x: p.x - pad, min_y: p.y - pad, max_x: p.x + pad, max_y: p.y + pad }
-    }
+/// Exact 2D cross product `(b - a) x (c - a)`.
+fn cross2(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
 
-    fn union(self, o: Self) -> Self {
-        Self { min_x: self.min_x.min(o.min_x), min_y: self.min_y.min(o.min_y), max_x: self.max_x.max(o.max_x), max_y: self.max_y.max(o.max_y) }
-    }
+/// True if 2D segments `[a0, a1]` and `[b0, b1]` properly intersect.
+fn segs_intersect(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> bool {
+    let d1 = cross2(a0, a1, b0);
+    let d2 = cross2(a0, a1, b1);
+    let d3 = cross2(b0, b1, a0);
+    let d4 = cross2(b0, b1, a1);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
 
-    fn overlaps(self, o: Self) -> bool {
-        self.min_x < o.max_x && self.max_x > o.min_x && self.min_y < o.max_y && self.max_y > o.min_y
+/// Exact minimum Euclidean distance between two 2D segments `[a0, a1]` and `[b0, b1]`.
+fn seg_seg_dist(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> f64 {
+    if segs_intersect(a0, a1, b0, b1) {
+        return 0.0;
     }
+    point_seg_dist(a0, b0, b1).min(point_seg_dist(a1, b0, b1)).min(point_seg_dist(b0, a0, a1)).min(point_seg_dist(b1, a0, a1))
 }
 
 /// Flatten an evaluated 3D harness graph into a deterministic, collision-free 1:1 2D nailboard.
@@ -345,7 +355,8 @@ pub fn flatten_harness(
 
     let mut flat_nodes: Vec<FlatNode> = Vec::new();
     let mut flat_segments: Vec<FlatSegment> = Vec::new();
-    let mut occupied_boxes: Vec<Rect2> = Vec::new();
+    let mut placed_segs: Vec<(Vec2, Vec2, f64)> = Vec::new();
+    let mut placed_nodes: Vec<(Vec2, f64)> = Vec::new();
     let mut collisions_resolved = 0_u32;
     let mut folded = false;
 
@@ -365,7 +376,10 @@ pub fn flatten_harness(
 
     // Place root node `end_a` at origin `(0, 0)`.
     let root_deg = tree_adj.get(&end_a).map_or(0, Vec::len);
-    flat_nodes.push(make_flat_node(&end_a, Vec2::ZERO, Vec2::new(-1.0, 0.0), root_deg));
+    let root_flat = make_flat_node(&end_a, Vec2::ZERO, Vec2::new(-1.0, 0.0), root_deg);
+    let root_r = if matches!(root_flat.kind, FlatNodeKind::Connector { .. }) { 22.0 } else { 8.0 };
+    placed_nodes.push((Vec2::ZERO, root_r));
+    flat_nodes.push(root_flat);
 
     // Recursive-free iterative placement queue: (node_id, parent_id, pos_2d, heading_angle_rad, ref_up_3d).
     let mut place_queue: VecDeque<(String, Option<String>, Vec2, f64, Vec3)> = VecDeque::new();
@@ -393,58 +407,86 @@ pub fn flatten_harness(
             let len = seg.arc_length_mm.max(1.0);
             let half_w = seg.sizing.bundle_od_mm * 0.5 + opts.branch_margin_mm;
 
-            // Choose initial departure angle preserving 3D chirality.
+            // Choose initial departure angle preserving 3D chirality and alternating across sides
+            // when a single breakout feeds multiple non-backbone branches.
             let mut chosen_angle = if is_backbone {
                 u_angle
             } else {
                 off_backbone_rank += 1;
                 let dir_3d = ref_3d_dir(&u, &child.neighbor, child.seg_idx, child.forward);
                 let cross_z = parent_dir_3d.cross(dir_3d).dot(ref_up);
-                let sign = if cross_z.abs() > 1e-4 {
+                let chirality = if cross_z.abs() > 1e-4 {
                     cross_z.signum()
                 } else {
                     let s = side_toggle;
                     side_toggle = -side_toggle;
                     s
                 };
-                let base_deg = match off_backbone_rank {
-                    1 => 45.0_f64,
-                    2 => 45.0_f64,
-                    3 => 75.0_f64,
-                    _ => 105.0_f64,
+                let signed_deg = match off_backbone_rank {
+                    1 => chirality * 45.0_f64,
+                    2 => -chirality * 45.0_f64,
+                    3 => chirality * 85.0_f64,
+                    4 => -chirality * 85.0_f64,
+                    _ => chirality * 120.0_f64,
                 };
-                u_angle + sign * base_deg.to_radians()
+                u_angle + signed_deg.to_radians()
             };
 
-            // Collision-free fan-out check against already placed branches (non-backbone branches).
-            let candidate_rect = |angle: f64| -> Rect2 {
+            // Exact 2D segment & connector clearance evaluation for collision-free fan-out.
+            let min_clearance = |angle: f64| -> f64 {
                 let dir = Vec2::new(angle.cos(), angle.sin());
-                // Skip the immediate junction overlap zone (first 25 mm from `u_pos`).
-                let start_check = u_pos + dir * (25.0_f64.min(len * 0.4));
-                let end_check = u_pos + dir * len;
-                Rect2::from_point(start_check, half_w * 0.5).union(Rect2::from_point(end_check, half_w * 0.7))
+                // Skip the immediate breakout collar (first 22 mm from `u_pos`) so incident edges
+                // meeting at `u_pos` are not treated as colliding with each other.
+                let start_check = u_pos + dir * (22.0_f64.min(len * 0.35));
+                let end_pt = u_pos + dir * len;
+                let mut worst = f64::INFINITY;
+                for &(pa, pb, pw) in &placed_segs {
+                    let d = seg_seg_dist(start_check, end_pt, pa, pb) - (half_w + pw) * 0.55;
+                    if d < worst {
+                        worst = d;
+                    }
+                }
+                for &(np, nr) in &placed_nodes {
+                    if np.distance(u_pos) < 1e-3 {
+                        continue;
+                    }
+                    let d_end = end_pt.distance(np) - (nr + 24.0);
+                    let d_mid = point_seg_dist(np, start_check, end_pt) - (nr + half_w * 0.45);
+                    worst = worst.min(d_end).min(d_mid);
+                }
+                worst
             };
 
             if !is_backbone {
-                let mut best_angle = chosen_angle;
-                if occupied_boxes.iter().any(|b| b.overlaps(candidate_rect(best_angle))) {
+                let init_clr = min_clearance(chosen_angle);
+                if init_clr < 0.0 {
                     let step_rad = 15.0_f64.to_radians();
-                    for k in 1..=10 {
-                        let a_plus = chosen_angle + f64::from(k) * step_rad;
-                        if !occupied_boxes.iter().any(|b| b.overlaps(candidate_rect(a_plus))) {
-                            best_angle = a_plus;
-                            collisions_resolved += 1;
-                            break;
+                    let mut best_angle = chosen_angle;
+                    let mut best_clr = init_clr;
+                    let mut found_clean = false;
+                    for k in 1..=11 {
+                        for sign in [1.0_f64, -1.0_f64] {
+                            let cand = chosen_angle + sign * f64::from(k) * step_rad;
+                            let clr = min_clearance(cand);
+                            if clr > best_clr {
+                                best_clr = clr;
+                                best_angle = cand;
+                            }
+                            if clr >= 0.0 {
+                                best_angle = cand;
+                                found_clean = true;
+                                break;
+                            }
                         }
-                        let a_minus = chosen_angle - f64::from(k) * step_rad;
-                        if !occupied_boxes.iter().any(|b| b.overlaps(candidate_rect(a_minus))) {
-                            best_angle = a_minus;
-                            collisions_resolved += 1;
+                        if found_clean {
                             break;
                         }
                     }
+                    if (best_angle - chosen_angle).abs() > 1e-6 {
+                        collisions_resolved += 1;
+                    }
+                    chosen_angle = best_angle;
                 }
-                chosen_angle = best_angle;
             }
 
             let dir = Vec2::new(chosen_angle.cos(), chosen_angle.sin());
@@ -488,8 +530,12 @@ pub fn flatten_harness(
                 pieces.push(FlatPiece::Line { a: [u_pos.x, u_pos.y], b: [end_pos.x, end_pos.y] });
             }
 
-            // Record occupied box for subsequent sibling checks.
-            occupied_boxes.push(candidate_rect(chosen_angle));
+            // Record placed geometry for subsequent sibling clearance checks.
+            for p in &pieces {
+                if let FlatPiece::Line { a, b } = p {
+                    placed_segs.push((Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), half_w));
+                }
+            }
 
             // Place clip tick marks at their exact arc-length stations along this flattened segment.
             let clip_ticks: Vec<FlatClipTick> = seg
@@ -525,7 +571,10 @@ pub fn flatten_harness(
 
             let child_deg = tree_adj.get(&child.neighbor).map_or(0, Vec::len);
             let arrival_dir = Vec2::new(end_angle.cos(), end_angle.sin());
-            flat_nodes.push(make_flat_node(&child.neighbor, end_pos, arrival_dir, child_deg));
+            let child_flat = make_flat_node(&child.neighbor, end_pos, arrival_dir, child_deg);
+            let child_r = if matches!(child_flat.kind, FlatNodeKind::Connector { .. }) { 22.0 } else { 8.0 };
+            placed_nodes.push((end_pos, child_r));
+            flat_nodes.push(child_flat);
 
             // Parallel-transport 3D reference up vector along child direction.
             let child_3d = ref_3d_dir(&u, &child.neighbor, child.seg_idx, child.forward);

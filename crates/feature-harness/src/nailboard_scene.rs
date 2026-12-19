@@ -119,6 +119,42 @@ fn circle_item(center: Vec2, radius: f64, width_mm: f64) -> Option<Item> {
     })
 }
 
+/// Simple 2D label bounding box for deterministic text de-overlapping on dense nailboards.
+#[derive(Clone, Copy)]
+struct LabelBox {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl LabelBox {
+    fn from_text(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self { x0: x - 1.5, y0: y - 1.0, x1: x + width + 1.5, y1: y + height + 1.0 }
+    }
+
+    fn overlaps(self, o: Self) -> bool {
+        self.x0 < o.x1 && self.x1 > o.x0 && self.y0 < o.y1 && self.y1 > o.y0
+    }
+}
+
+/// Find a non-overlapping `(x, y)` for a text label by nudging vertically inside `[y_min, y_max]`.
+fn place_label_no_overlap(placed: &mut Vec<LabelBox>, x: f64, y: f64, width: f64, height: f64, y_min: f64, y_max: f64) -> (f64, f64) {
+    let step = (height + 2.2).max(4.2);
+    let offsets = [0.0, -step, step, -2.0 * step, 2.0 * step, -3.0 * step, 3.0 * step, -4.0 * step, 4.0 * step];
+    for dy in offsets {
+        let cy = (y + dy).clamp(y_min, y_max);
+        let cand = LabelBox::from_text(x, cy, width, height);
+        if !placed.iter().any(|b| b.overlaps(cand)) {
+            placed.push(cand);
+            return (x, cy);
+        }
+    }
+    let clamped_y = y.clamp(y_min, y_max);
+    placed.push(LabelBox::from_text(x, clamped_y, width, height));
+    (x, clamped_y)
+}
+
 /// Build a validated `solidcraft_geom::paper::Scene` for a 1:1 (or scaled) factory nailboard.
 pub fn build_nailboard_scene(
     flat: &FlattenedNailboard,
@@ -224,7 +260,87 @@ pub fn build_nailboard_scene(
         groups.push(Group { object: alloc_obj(), kind: ObjectKind::ViewLabel, items });
     }
 
-    // 2. Harness Centerlines, Bundle Corridors, Coverings, and Clip Ticks.
+    // Track placed label boxes inside the drawing zone so dense multi-branch callouts never overlap.
+    let mut placed_labels: Vec<LabelBox> = Vec::new();
+    let lbl_y_min = draw_y0 - 4.0;
+    let lbl_y_max = draw_y1 - 4.0;
+
+    // 2. Connector Symbols, Breakout Nodes, and Loop Closure Markers (placed first so callouts dodge them).
+    {
+        let mut node_items = Vec::new();
+        for node in &flat.nodes {
+            let pt = to_sheet(node.pos);
+            match &node.kind {
+                FlatNodeKind::Connector { refdes, mpn } => {
+                    let bw = 14.0_f64;
+                    let bh = 10.0_f64;
+                    node_items.push(Item::Stroke {
+                        path: rect_path(pt.x - bw * 0.5, pt.y - bh * 0.5, pt.x + bw * 0.5, pt.y + bh * 0.5),
+                        closed: true,
+                        width_mm: 0.55,
+                        pattern: None,
+                    });
+                    placed_labels.push(LabelBox {
+                        x0: pt.x - bw * 0.5 - 1.5,
+                        y0: pt.y - bh * 0.5 - 1.5,
+                        x1: pt.x + bw * 0.5 + 1.5,
+                        y1: pt.y + bh * 0.5 + 1.5,
+                    });
+                    // Pin-1 triangle/circle indicator in top-left corner of connector box.
+                    if let Some(pin1) = circle_item(Vec2::new(pt.x - bw * 0.5 + 2.2, pt.y + bh * 0.5 - 2.2), 1.0, 0.35) {
+                        node_items.push(pin1);
+                    }
+                    let ref_lbl = format!("{refdes} (P1)");
+                    let est_ref = (ref_lbl.len() as f64) * 2.8 * 0.58;
+                    let label_x = (pt.x - bw * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_ref - 4.0).max(margin + 4.0));
+                    let below = node.dir[1] < -0.35;
+                    if !mpn.is_empty() {
+                        let est_mpn = (mpn.len() as f64) * 2.0 * 0.58;
+                        let mpn_x = (pt.x - bw * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_mpn - 4.0).max(margin + 4.0));
+                        let (ref_y_pref, mpn_y_pref) =
+                            if below { (pt.y - bh * 0.5 - 5.2, pt.y - bh * 0.5 - 8.6) } else { (pt.y + bh * 0.5 + 6.2, pt.y + bh * 0.5 + 2.6) };
+                        let (rx, ry) = place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_y_min, lbl_y_max);
+                        let (mx, my) = place_label_no_overlap(&mut placed_labels, mpn_x, mpn_y_pref, est_mpn, 2.0, lbl_y_min, lbl_y_max);
+                        add_text(&mut node_items, &ref_lbl, Vec2::new(rx, ry), 2.8, 0.0);
+                        add_text(&mut node_items, mpn, Vec2::new(mx, my), 2.0, 0.0);
+                    } else {
+                        let ref_y_pref = if below { pt.y - bh * 0.5 - 5.2 } else { pt.y + bh * 0.5 + 3.0 };
+                        let (rx, ry) = place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_y_min, lbl_y_max);
+                        add_text(&mut node_items, &ref_lbl, Vec2::new(rx, ry), 2.8, 0.0);
+                    }
+                }
+                FlatNodeKind::Breakout => {
+                    if let Some(c) = circle_item(pt, 3.2, 0.45) {
+                        node_items.push(c);
+                    }
+                    let b_lbl = format!("BREAKOUT {}", node.id);
+                    let est_b = (b_lbl.len() as f64) * 2.1 * 0.58;
+                    let bx = (pt.x - est_b * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_b - 4.0).max(margin + 4.0));
+                    let (lx, ly) = place_label_no_overlap(&mut placed_labels, bx, pt.y - 12.0, est_b, 2.1, lbl_y_min, lbl_y_max);
+                    add_text(&mut node_items, &b_lbl, Vec2::new(lx, ly), 2.1, 0.0);
+                }
+                FlatNodeKind::LoopClosure { marker } => {
+                    if let Some(c) = circle_item(pt, 2.5, 0.35) {
+                        node_items.push(c);
+                    }
+                    let est_m = (marker.len() as f64) * 2.3 * 0.58;
+                    let (lx, ly) = place_label_no_overlap(&mut placed_labels, pt.x + 4.0, pt.y - 1.0, est_m, 2.3, lbl_y_min, lbl_y_max);
+                    add_text(&mut node_items, marker, Vec2::new(lx, ly), 2.3, 0.0);
+                }
+                FlatNodeKind::Guide { label } => {
+                    if let Some(c) = circle_item(pt, 2.0, 0.3) {
+                        node_items.push(c);
+                    }
+                    let est_g = (label.len() as f64) * 2.1 * 0.58;
+                    let (lx, ly) = place_label_no_overlap(&mut placed_labels, pt.x + 3.5, pt.y + 2.0, est_g, 2.1, lbl_y_min, lbl_y_max);
+                    add_text(&mut node_items, label, Vec2::new(lx, ly), 2.1, 0.0);
+                }
+            }
+        }
+        groups.push(Group { object: alloc_obj(), kind: ObjectKind::Note, items: node_items });
+    }
+
+    // 3. Harness Centerlines, Bundle Corridors, Coverings, and Clip Ticks.
     {
         let mut view_items = Vec::new();
         let mut centre_items = Vec::new();
@@ -318,12 +434,13 @@ pub fn build_nailboard_scene(
                     }
                 }
                 let lbl = format!("{} ({:.0} mm){}", tick.tag, tick.station_mm, if tick.is_strain_relief { " [SR]" } else { "" });
-                let est_w = (lbl.len() as f64) * 2.3 * 0.58;
+                let est_w = (lbl.len() as f64) * 2.2 * 0.58;
                 // Place clip labels BELOW the bundle (opposite side from segment callouts above) so they never overlap!
                 let raw_x = pt.x - nx * (tick_h + 4.5) - est_w * 0.5;
                 let clamped_x = raw_x.clamp(margin + 4.0, (sheet_w - margin - est_w - 4.0).max(margin + 4.0));
                 let lbl_y = pt.y - ny * (tick_h + 5.5) - 2.0;
-                add_text(&mut dim_items, &lbl, Vec2::new(clamped_x, lbl_y), 2.2, 0.0);
+                let (lx, ly) = place_label_no_overlap(&mut placed_labels, clamped_x, lbl_y, est_w, 2.2, lbl_y_min, lbl_y_max);
+                add_text(&mut dim_items, &lbl, Vec2::new(lx, ly), 2.2, 0.0);
             }
 
             // Segment millimetre callout offset cleanly away from bundle walls & clamped inside the border.
@@ -344,80 +461,23 @@ pub fn build_nailboard_scene(
             let font_h = 2.4_f64;
             let est_w = (callout.len() as f64) * font_h * 0.58;
             let (raw_x, text_y) = if ty.abs() > 0.25 {
-                // Diagonal / vertical branch: place cleanly to the right of the bundle wall so text never crosses the wires.
-                (mp.x + half_w + 8.5, mp.y - 1.0)
+                // Diagonal / vertical branch: place cleanly to the right (or left if pointing left) of the bundle wall.
+                if tx < -0.25 { (mp.x - est_w - half_w - 8.5, mp.y - 1.0) } else { (mp.x + half_w + 8.5, mp.y - 1.0) }
             } else if seg.clip_ticks.is_empty() && seg.arc_length_mm * eff_scale < 120.0 {
-                // Short clip-free horizontal leg (e.g. near a breakout + connector): place cleanly BELOW
-                // the bundle so it clears both diagonal branches above and connector refdes labels above.
+                // Short clip-free horizontal leg: place cleanly BELOW the bundle.
                 (mp.x - est_w * 0.5 + 10.0, mp.y - ny.abs() * (half_w + 7.5) - 6.5)
             } else {
                 // Horizontal trunk: center cleanly ABOVE the bundle walls + covering sheath.
                 (mp.x - est_w * 0.5, mp.y + ny.abs() * (half_w + 6.5) + 1.5)
             };
             let clamped_x = raw_x.clamp(margin + 4.0, (sheet_w - margin - est_w - 4.0).max(margin + 4.0));
-            add_text(&mut dim_items, &callout, Vec2::new(clamped_x, text_y), font_h, 0.0);
+            let (lx, ly) = place_label_no_overlap(&mut placed_labels, clamped_x, text_y, est_w, font_h, lbl_y_min, lbl_y_max);
+            add_text(&mut dim_items, &callout, Vec2::new(lx, ly), font_h, 0.0);
         }
 
         groups.push(Group { object: alloc_obj(), kind: ObjectKind::CentreLine, items: centre_items });
         groups.push(Group { object: alloc_obj(), kind: ObjectKind::View, items: view_items });
         groups.push(Group { object: alloc_obj(), kind: ObjectKind::Dimension, items: dim_items });
-    }
-
-    // 3. Connector Symbols, Breakout Nodes, and Loop Closure Markers.
-    {
-        let mut node_items = Vec::new();
-        for node in &flat.nodes {
-            let pt = to_sheet(node.pos);
-            match &node.kind {
-                FlatNodeKind::Connector { refdes, mpn } => {
-                    let bw = 14.0_f64;
-                    let bh = 10.0_f64;
-                    node_items.push(Item::Stroke {
-                        path: rect_path(pt.x - bw * 0.5, pt.y - bh * 0.5, pt.x + bw * 0.5, pt.y + bh * 0.5),
-                        closed: true,
-                        width_mm: 0.55,
-                        pattern: None,
-                    });
-                    // Pin-1 triangle/circle indicator in top-left corner of connector box.
-                    if let Some(pin1) = circle_item(Vec2::new(pt.x - bw * 0.5 + 2.2, pt.y + bh * 0.5 - 2.2), 1.0, 0.35) {
-                        node_items.push(pin1);
-                    }
-                    let ref_lbl = format!("{refdes} (P1)");
-                    let est_ref = (ref_lbl.len() as f64) * 3.0 * 0.58;
-                    let label_x = (pt.x - bw * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_ref - 4.0).max(margin + 4.0));
-                    if !mpn.is_empty() {
-                        let est_mpn = (mpn.len() as f64) * 2.1 * 0.58;
-                        let mpn_x = (pt.x - bw * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_mpn - 4.0).max(margin + 4.0));
-                        add_text(&mut node_items, &ref_lbl, Vec2::new(label_x, pt.y + bh * 0.5 + 6.2), 2.8, 0.0);
-                        add_text(&mut node_items, mpn, Vec2::new(mpn_x, pt.y + bh * 0.5 + 2.6), 2.0, 0.0);
-                    } else {
-                        add_text(&mut node_items, &ref_lbl, Vec2::new(label_x, pt.y + bh * 0.5 + 3.0), 2.8, 0.0);
-                    }
-                }
-                FlatNodeKind::Breakout => {
-                    if let Some(c) = circle_item(pt, 3.2, 0.45) {
-                        node_items.push(c);
-                    }
-                    let b_lbl = format!("BREAKOUT {}", node.id);
-                    let est_b = (b_lbl.len() as f64) * 2.1 * 0.58;
-                    let bx = (pt.x - est_b * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_b - 4.0).max(margin + 4.0));
-                    add_text(&mut node_items, &b_lbl, Vec2::new(bx, pt.y - 12.0), 2.1, 0.0);
-                }
-                FlatNodeKind::LoopClosure { marker } => {
-                    if let Some(c) = circle_item(pt, 2.5, 0.35) {
-                        node_items.push(c);
-                    }
-                    add_text(&mut node_items, marker, Vec2::new(pt.x + 4.0, pt.y - 1.0), 2.3, 0.0);
-                }
-                FlatNodeKind::Guide { label } => {
-                    if let Some(c) = circle_item(pt, 2.0, 0.3) {
-                        node_items.push(c);
-                    }
-                    add_text(&mut node_items, label, Vec2::new(pt.x + 3.5, pt.y + 2.0), 2.1, 0.0);
-                }
-            }
-        }
-        groups.push(Group { object: alloc_obj(), kind: ObjectKind::Note, items: node_items });
     }
 
     // 4. 100 mm Calibration Scale Bar (verify 1:1 print scale with a ruler!).
