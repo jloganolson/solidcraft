@@ -157,6 +157,7 @@ pub mod test_support {
 mod threemf;
 pub mod urdf;
 pub mod vfs;
+pub mod wireviz;
 
 pub use airfoil::Airfoil;
 pub use airfoil::AirfoilFormat;

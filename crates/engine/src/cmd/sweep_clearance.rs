@@ -93,6 +93,10 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
             if r.get("stopped_by_loop").is_some_and(Value::is_object) {
                 return Err(bad(CMD, format!("the joint cannot be driven to {x}: a closed loop stops it")));
             }
+            // Re-evaluate any 3D harness routes so dynamic umbilicals deform with the driven joint.
+            if t.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::HarnessRoute { .. })) {
+                t.refresh();
+            }
         }
     }
     Ok(t)
