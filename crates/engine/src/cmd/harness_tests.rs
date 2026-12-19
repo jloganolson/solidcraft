@@ -438,6 +438,7 @@ fn harness_hostile_params_never_panic() {
         "harness.route.create",
         "harness.route.edit",
         "harness.route.delete",
+        "harness.route.auto",
         "harness.netlist.set",
         "harness.netlist.get",
         "harness.wireviz.import",
@@ -545,4 +546,82 @@ fn harness_native_netlist_zero_yaml_e2e() {
     assert!(std::fs::read_to_string(&guide_path).unwrap().contains("Native Self-Contained Loom"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harness_auto_route_avoids_battery_inside_outer_shell_e2e() {
+    let mut s = Session::default();
+
+    // 1. Chassis floor plate [-140..140, -110..110, 0..8] + central battery block [-45..45, -50..50, 8..95]
+    //    + solid outer keep-in envelope [-140..140, -110..110, 8..130].
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [140, 110]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "operation": "new_body", "body_name": "Chassis_Floor"}));
+
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [45, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 87, "operation": "new_body", "body_name": "Battery_Block"}));
+
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [140, 110]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 122, "operation": "new_body", "body_name": "Outer_Shell_Envelope"}));
+
+    // 2. Ports on opposite sides of the central battery!
+    run(&mut s, "harness.port.create", json!({"refdes": "J_LEFT", "anchor": [-110, 0, 26], "exit_dir": [1, 0, 0], "stub_length": "12 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_RIGHT", "anchor": [110, 0, 26], "exit_dir": [-1, 0, 0], "stub_length": "12 mm"}));
+
+    // Initial straight route crashes straight through Battery_Block!
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_AUTO",
+            "nodes": [
+                {"id": "L", "kind": "port", "refdes": "J_LEFT"},
+                {"id": "R", "kind": "port", "refdes": "J_RIGHT"}
+            ],
+            "segments": [
+                {"id": "s_main", "from": "L", "to": "R", "fallback_od": "8 mm", "min_bend_factor": 3.0}
+            ]
+        }),
+    );
+
+    // Localized B-Rep clearance check MUST catch the Battery_Block penetration!
+    let bad_chk = run(&mut s, "harness.check", json!({"harness": "H_AUTO", "check_clearance": true, "clearance_mm": 2.0, "check_mates": false}));
+    let hits = bad_chk["clearance_hits"].as_array().unwrap();
+    assert!(
+        hits.iter().any(|h| h["other_body"] == "Battery_Block" && h["overlap"] == true),
+        "straight route must collide with Battery_Block: {bad_chk}"
+    );
+
+    // 3. Call `harness.route.auto` to detour around Battery_Block while staying strictly INSIDE Outer_Shell_Envelope!
+    let auto = run(
+        &mut s,
+        "harness.route.auto",
+        json!({
+            "harness": "H_AUTO",
+            "keep_inside": ["Outer_Shell_Envelope"],
+            "avoid_bodies": ["Chassis_Floor", "Battery_Block"],
+            "wall_bodies": ["Chassis_Floor", "Outer_Shell_Envelope"],
+            "clearance_mm": 4.0,
+            "grid_step_mm": 12.0,
+            "apply": true
+        }),
+    );
+    let segs = auto["routed_segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 1);
+    assert!(!segs[0]["waypoints"].as_array().unwrap().is_empty(), "auto-router must insert detour waypoints: {auto}");
+
+    // Verify 0 collisions against Battery_Block and Chassis_Floor!
+    let clean_chk = run(&mut s, "harness.check", json!({"harness": "H_AUTO", "check_clearance": true, "clearance_mm": 2.0, "check_mates": false}));
+    let battery_or_floor_hits: Vec<_> = clean_chk["clearance_hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["other_body"] == "Battery_Block" || h["other_body"] == "Chassis_Floor")
+        .collect();
+    assert!(battery_or_floor_hits.is_empty(), "auto-routed cable must completely clear Battery_Block and Chassis_Floor: {clean_chk}");
 }

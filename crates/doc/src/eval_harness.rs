@@ -276,6 +276,26 @@ fn circle_region(radius: f64) -> Region2 {
     }
 }
 
+/// Build an annular (ring) `Region2` for P-clamp collars, bulkhead grommets, and connector strain-relief boots.
+fn annulus_region(r_outer: f64, r_inner: f64) -> Region2 {
+    let pi = std::f64::consts::PI;
+    let ri = r_inner.clamp(0.4, (r_outer - 0.5).max(0.4));
+    Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: r_outer, start: 0.0, sweep: pi },
+                Seg2::Arc { center: Vec2::ZERO, radius: r_outer, start: pi, sweep: pi },
+            ],
+        },
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: ri, start: 0.0, sweep: -pi },
+                Seg2::Arc { center: Vec2::ZERO, radius: ri, start: -pi, sweep: -pi },
+            ],
+        }],
+    }
+}
+
 /// Convert `CenterlinePiece`s to a kernel `PointPath` (`PathPiece::Segs(Vec<PathSeg>)`).
 fn centerline_to_point_path(pieces: &[CenterlinePiece]) -> Result<PointPath> {
     let mut segs = Vec::with_capacity(pieces.len());
@@ -486,17 +506,35 @@ pub(crate) fn eval_harness_route(
 
     // 5. Sweep each segment into a real 3D B-Rep solid using `kernel::sweep_point_path_with`.
     let mut created_bodies = Vec::new();
+    let mut segment_bodies = Vec::new();
+    let mut hardware_bodies = Vec::new();
+    let mut contact_zones: Vec<(Vec3, f64)> = Vec::new();
     let mut branch_max_radius: BTreeMap<String, f64> = BTreeMap::new();
+    let mut port_max_radius: BTreeMap<String, f64> = BTreeMap::new();
+    let mut clip_collar_specs: BTreeMap<String, (Vec3, Vec3, f64, f64)> = BTreeMap::new();
 
-    for seg in &evaluated_segments {
+    for (seg, seg_in) in evaluated_segments.iter().zip(seg_inputs.iter()) {
         let radius = (seg.sizing.bundle_od_mm * 0.5).max(0.5);
         for nid in [&seg.from_node, &seg.to_node] {
-            if let Some(n) = resolved_nodes.get(nid)
-                && matches!(n.kind, ResolvedNodeKind::Branch { .. })
-            {
-                branch_max_radius.entry(nid.clone()).and_modify(|r| *r = r.max(radius)).or_insert(radius);
+            if let Some(n) = resolved_nodes.get(nid) {
+                match &n.kind {
+                    ResolvedNodeKind::Branch { .. } => {
+                        branch_max_radius.entry(nid.clone()).and_modify(|r| *r = r.max(radius)).or_insert(radius);
+                    }
+                    ResolvedNodeKind::Port { .. } => {
+                        port_max_radius.entry(nid.clone()).and_modify(|r| *r = r.max(radius)).or_insert(radius);
+                    }
+                    _ => {}
+                }
             }
         }
+        for cp in &seg_in.clips {
+            let axis = cp.axis.unwrap_or(seg.start_tangent);
+            let len = cp.pass_length_mm.clamp(7.0, 14.0);
+            clip_collar_specs.entry(cp.tag.clone()).and_modify(|entry| entry.2 = entry.2.max(radius)).or_insert((cp.position, axis, radius, len));
+            contact_zones.push((cp.position, len * 0.5 + radius + 3.5));
+        }
+
         let start = seg.start_point().ok_or_else(|| DocError::Invalid(format!("segment `{}` has no start point", seg.id)))?;
         let plane =
             Plane::from_normal(start, seg.start_tangent).ok_or_else(|| DocError::Invalid(format!("segment `{}` has invalid start plane", seg.id)))?;
@@ -516,21 +554,62 @@ pub(crate) fn eval_harness_route(
             let mut mb = ModelBody::new(body_name.clone(), swept, f.id);
             mb.component = f.component;
             st.bodies.push(mb);
-            created_bodies.push(body_name);
+            created_bodies.push(body_name.clone());
+            segment_bodies.push(body_name);
+        }
+    }
+
+    // Emit visible 3D connector backshell / strain-relief collars at every routed Port node
+    // and register each port's localized termination contact zone.
+    for (nid, max_r) in port_max_radius {
+        if let Some(node) = resolved_nodes.get(&nid)
+            && let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, .. } = &node.kind
+        {
+            contact_zones.push((node.position, stub_length_mm.max(6.0) + max_r + 3.0));
+            let boot_len = (stub_length_mm * 0.48).clamp(4.5, 10.0);
+            if let Some(plane) = Plane::from_normal(node.position, *exit_dir)
+                && let Ok(mut bodies) = kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len)
+                && let Some(collar) = bodies.pop()
+            {
+                let body_name = format!("{}:port_{refdes}", spec.name);
+                st.bodies.retain(|b| b.name != body_name);
+                let mut mb = ModelBody::new(body_name.clone(), collar, f.id);
+                mb.component = f.component;
+                st.bodies.push(mb);
+                created_bodies.push(body_name.clone());
+                hardware_bodies.push(body_name);
+            }
+        }
+    }
+
+    // Emit visible 3D P-clamp / bulkhead grommet collars at every referenced Clip station.
+    for (tag, (pos, axis, max_r, len)) in clip_collar_specs {
+        if let Some(plane) = Plane::from_normal(pos, axis)
+            && let Ok(mut bodies) = kernel::extrude(&plane, &[annulus_region(max_r + 2.5, max_r + 0.15)], -len * 0.5, len * 0.5)
+            && let Some(collar) = bodies.pop()
+        {
+            let body_name = format!("{}:clip_{tag}", spec.name);
+            st.bodies.retain(|b| b.name != body_name);
+            let mut mb = ModelBody::new(body_name.clone(), collar, f.id);
+            mb.component = f.component;
+            st.bodies.push(mb);
+            created_bodies.push(body_name.clone());
+            hardware_bodies.push(body_name);
         }
     }
 
     // Add smooth transition boot spheres at Y/T Branch nodes so multi-diameter splits look clean.
     for (nid, max_r) in branch_max_radius {
         if let Some(node) = resolved_nodes.get(&nid) {
-            let boot_r = max_r * 1.12;
+            let boot_r = max_r * 1.15;
             if let Ok(sphere) = kernel::sphere(node.position, boot_r) {
                 let body_name = format!("{}:boot_{nid}", spec.name);
                 let mut mb = ModelBody::new(body_name.clone(), sphere, f.id);
                 mb.component = f.component;
                 st.bodies.retain(|b| b.name != body_name);
                 st.bodies.push(mb);
-                created_bodies.push(body_name);
+                created_bodies.push(body_name.clone());
+                hardware_bodies.push(body_name);
             }
         }
     }
@@ -544,6 +623,9 @@ pub(crate) fn eval_harness_route(
             segments: evaluated_segments,
             routed_wires,
             bodies: created_bodies,
+            segment_bodies,
+            hardware_bodies,
+            contact_zones,
             anchor_bodies,
         },
     );

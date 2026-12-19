@@ -19,6 +19,7 @@ use solidcraft_doc::harness::{
     RouteNodeKind, RouteNodeSpec, RoutePoint, RouteSegmentSpec,
 };
 use solidcraft_doc::{Dir, Expr, FeatureKind, Position};
+use solidcraft_feature_harness::auto_route::{AutoRouteRequest, ObstacleField, auto_route_segment};
 use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_guide_html, generate_build_guide_markdown};
 use solidcraft_feature_harness::drc::{ClearanceHit, DrcOptions, DrcReport, check_dynamic_overstretch, run_drc};
 use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
@@ -28,6 +29,7 @@ use solidcraft_feature_harness::netlist::{
     format_from_to_csv,
 };
 use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::paper::NoPictures;
 use solidcraft_io::paper::{PdfOptions, PngColour, PngOptions, paper_dxf, paper_pdf, paper_png, paper_svg};
 use solidcraft_io::wireviz::{MAX_WIREVIZ_BYTES, parse_wireviz_yaml, sync_wireviz_lengths};
@@ -37,12 +39,13 @@ use solidcraft_sketch::TextStyle;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::harness::{
-    ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult, HarnessClipCreateParams, HarnessClipDeleteParams,
-    HarnessClipEditParams, HarnessClipResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult, HarnessNailboardExportParams,
-    HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult,
-    HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult,
-    HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult, HarnessWirevizImportParams,
-    HarnessWirevizImportResult, HarnessWirevizSyncParams, HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
+    AutoRoutedSegmentSummary, ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult,
+    HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult, HarnessDeleteResult, HarnessGuideExportParams,
+    HarnessGuideExportResult, HarnessNailboardExportParams, HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult,
+    HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams,
+    HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams, HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams,
+    HarnessRouteEditParams, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams,
+    HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -57,6 +60,7 @@ const CLIP_DELETE_CONTRACT: TypedContract<HarnessClipDeleteParams> = TypedContra
 const ROUTE_CREATE_CONTRACT: TypedContract<HarnessRouteCreateParams> = TypedContract::new();
 const ROUTE_EDIT_CONTRACT: TypedContract<HarnessRouteEditParams> = TypedContract::new();
 const ROUTE_DELETE_CONTRACT: TypedContract<HarnessRouteDeleteParams> = TypedContract::new();
+const ROUTE_AUTO_CONTRACT: TypedContract<HarnessRouteAutoParams> = TypedContract::new();
 const WIREVIZ_IMPORT_CONTRACT: TypedContract<HarnessWirevizImportParams> = TypedContract::new();
 const WIREVIZ_SYNC_CONTRACT: TypedContract<HarnessWirevizSyncParams> = TypedContract::new();
 const CHECK_CONTRACT: TypedContract<HarnessCheckParams> = TypedContract::new();
@@ -122,6 +126,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ROUTE_DELETE_CONTRACT)
         .output(output_schema_for::<HarnessDeleteResult>)
         .params("harness: name|feature_id → {deleted_feature_id, name}"),
+    CommandSpec::new("harness.route.auto", "Auto-Route Harness Around Shells & Obstacles", crate::checked!("harness.route.auto", route_auto))
+        .icon("spline")
+        .contract(&ROUTE_AUTO_CONTRACT)
+        .output(output_schema_for::<HarnessRouteAutoResult>)
+        .params("harness?: name|feature_id; segments?: [segment_id]; from?: port_refdes|[x,y,z]; to?: port_refdes|[x,y,z]; via_clips?: [tag]; keep_inside?: [outer_shell_volume_bodies]; avoid_bodies?: [body_names]; wall_bodies?: [body_names]; clearance_mm?: num; bundle_od_mm?: num; grid_step_mm?: num; wall_hug_weight?: num; wall_hug_band_mm?: num; turn_penalty_mm?: num; apply?: bool → {harness, applied, routed_segments, clearance_hits, bend_violations, drc_ok}"),
     CommandSpec::new("harness.netlist.set", "Set Harness Netlist", crate::checked!("harness.netlist.set", netlist_set))
         .icon("edit")
         .contract(&NETLIST_SET_CONTRACT)
@@ -1181,6 +1190,345 @@ fn route_delete(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(HarnessDeleteResult { deleted_feature_id: fid, name }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
 }
 
+struct BrepBodyEntry<'a> {
+    body: &'a solidcraft_kernel::Body,
+    bounds: solidcraft_geom::Aabb3,
+}
+
+impl BrepBodyEntry<'_> {
+    fn near_bounds(&self, pt: Vec3, margin: f64) -> bool {
+        pt.x >= self.bounds.min.x - margin
+            && pt.x <= self.bounds.max.x + margin
+            && pt.y >= self.bounds.min.y - margin
+            && pt.y <= self.bounds.max.y + margin
+            && pt.z >= self.bounds.min.z - margin
+            && pt.z <= self.bounds.max.z + margin
+    }
+}
+
+/// Exact B-Rep obstacle & wall-distance query adapter for `harness.route.auto`.
+struct BrepObstacleField<'a> {
+    obstacles: Vec<BrepBodyEntry<'a>>,
+    keep_inside: Vec<BrepBodyEntry<'a>>,
+    walls: Vec<BrepBodyEntry<'a>>,
+    wall_search_cap_mm: f64,
+    exempt_zones: Vec<(Vec3, f64)>,
+}
+
+impl ObstacleField for BrepObstacleField<'_> {
+    fn is_free(&mut self, pt: Vec3, required_radius_mm: f64) -> bool {
+        let in_exempt = self.exempt_zones.iter().any(|&(c, r)| c.distance(pt) <= r);
+        for env in &self.keep_inside {
+            if !env.near_bounds(pt, 0.0) || !env.body.contains(pt) {
+                return false;
+            }
+            if !in_exempt && env.body.face_and_dist_at(pt, required_radius_mm).is_some() {
+                return false;
+            }
+        }
+        for obs in &self.obstacles {
+            if !obs.near_bounds(pt, required_radius_mm) {
+                continue;
+            }
+            if obs.body.contains(pt) {
+                return false;
+            }
+            if !in_exempt && obs.body.face_and_dist_at(pt, required_radius_mm).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wall_distance_mm(&mut self, pt: Vec3) -> f64 {
+        let mut best = f64::INFINITY;
+        for w in &self.walls {
+            let reach = best.min(self.wall_search_cap_mm);
+            if !w.near_bounds(pt, reach) {
+                continue;
+            }
+            if let Some((d, _)) = w.body.face_and_dist_at(pt, reach)
+                && d < best
+            {
+                best = d;
+            }
+        }
+        best
+    }
+}
+
+fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.route.auto";
+    let req: HarnessRouteAutoParams = crate::schema::read(cmd, p)?;
+    let clearance_mm = req.clearance_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(3.0);
+    let wall_hug_weight = req.wall_hug_weight.filter(|x| x.is_finite()).unwrap_or(0.45).clamp(0.0, 2.0);
+    let wall_hug_band_mm = req.wall_hug_band_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(22.0);
+    let turn_penalty_mm = req.turn_penalty_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(16.0);
+    let grid_step_mm = req.grid_step_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0);
+    let apply = req.apply.unwrap_or(true);
+
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<String> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.clone());
+        }
+    }
+
+    let keep_inside_set: BTreeSet<String> = req.keep_inside.clone().unwrap_or_default().into_iter().collect();
+    let explicit_avoid: Option<BTreeSet<String>> = req.avoid_bodies.clone().map(|v| v.into_iter().collect());
+    let explicit_walls: Option<BTreeSet<String>> = req.wall_bodies.clone().map(|v| v.into_iter().collect());
+
+    let mut obstacles = Vec::new();
+    let mut keep_inside = Vec::new();
+    let mut walls = Vec::new();
+    let mut scene_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut scene_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+
+    for mb in &ws.bodies {
+        if all_harness_bodies.contains(&mb.name) || mb.body.is_mesh() {
+            continue;
+        }
+        let Ok(bounds) = mb.body.exact_bounds() else { continue };
+        if !bounds.min.is_finite() || !bounds.max.is_finite() || bounds.is_empty() {
+            continue;
+        }
+        scene_min = Vec3::new(scene_min.x.min(bounds.min.x), scene_min.y.min(bounds.min.y), scene_min.z.min(bounds.min.z));
+        scene_max = Vec3::new(scene_max.x.max(bounds.max.x), scene_max.y.max(bounds.max.y), scene_max.z.max(bounds.max.z));
+
+        if keep_inside_set.contains(&mb.name) {
+            keep_inside.push(BrepBodyEntry { body: &mb.body, bounds });
+        } else if explicit_avoid.as_ref().is_none_or(|set| set.contains(&mb.name)) {
+            obstacles.push(BrepBodyEntry { body: &mb.body, bounds });
+        }
+        if explicit_walls.as_ref().is_none_or(|set| set.contains(&mb.name)) {
+            walls.push(BrepBodyEntry { body: &mb.body, bounds });
+        }
+    }
+
+    // Mode 1: Route an existing HarnessRoute (all or selected segments).
+    if let Some(ref h_ref) = req.harness {
+        let fid = find_route_feature_id(s, cmd, h_ref)?;
+        let eval_route = ws.harness_routes.get(&fid).cloned().ok_or_else(|| bad(cmd, "harness route did not evaluate"))?;
+        let filter_segs: Option<BTreeSet<String>> = req.segments.clone().map(|v| v.into_iter().collect());
+
+        let mut planned: Vec<(String, Vec<[f64; 3]>, f64, f64, usize, f64)> = Vec::new();
+
+        for seg in &eval_route.segments {
+            if filter_segs.as_ref().is_some_and(|set| !set.contains(&seg.id)) {
+                continue;
+            }
+            let from_node = eval_route.nodes.get(&seg.from_node).ok_or_else(|| bad(cmd, format!("unknown node `{}`", seg.from_node)))?;
+            let to_node = eval_route.nodes.get(&seg.to_node).ok_or_else(|| bad(cmd, format!("unknown node `{}`", seg.to_node)))?;
+
+            let (start_exit_dir, start_stub_mm) = match &from_node.kind {
+                solidcraft_feature_harness::spline_graph::ResolvedNodeKind::Port { exit_dir, stub_length_mm, .. } => {
+                    (Some(*exit_dir), *stub_length_mm)
+                }
+                _ => (None, 0.0),
+            };
+            let (end_exit_dir, end_stub_mm) = match &to_node.kind {
+                solidcraft_feature_harness::spline_graph::ResolvedNodeKind::Port { exit_dir, stub_length_mm, .. } => {
+                    (Some(*exit_dir), *stub_length_mm)
+                }
+                _ => (None, 0.0),
+            };
+
+            let mut via_pts = Vec::new();
+            for cs in &seg.clip_stations {
+                if let Some(c) = ws.harness_clips.values().find(|c| c.tag == cs.tag) {
+                    via_pts.push(c.world_origin);
+                }
+            }
+            if let Some(ref extra_clips) = req.via_clips {
+                for tag in extra_clips {
+                    if let Some(c) = ws.harness_clips.values().find(|c| c.tag == *tag)
+                        && !via_pts.iter().any(|p| p.distance(c.world_origin) < 1.0)
+                    {
+                        via_pts.push(c.world_origin);
+                    }
+                }
+            }
+
+            let pad = 60.0_f64;
+            let mut bmin = Vec3::new(
+                from_node.position.x.min(to_node.position.x) - pad,
+                from_node.position.y.min(to_node.position.y) - pad,
+                from_node.position.z.min(to_node.position.z) - pad,
+            );
+            let mut bmax = Vec3::new(
+                from_node.position.x.max(to_node.position.x) + pad,
+                from_node.position.y.max(to_node.position.y) + pad,
+                from_node.position.z.max(to_node.position.z) + pad,
+            );
+            if scene_min.is_finite() && scene_max.is_finite() {
+                bmin = Vec3::new(bmin.x.min(scene_min.x - 25.0), bmin.y.min(scene_min.y - 25.0), bmin.z.min(scene_min.z - 25.0));
+                bmax = Vec3::new(bmax.x.max(scene_max.x + 25.0), bmax.y.max(scene_max.y + 25.0), bmax.z.max(scene_max.z + 25.0));
+            }
+
+            let bundle_od = seg.sizing.bundle_od_mm.max(2.0);
+            let mut exempt_zones = vec![
+                (from_node.position, start_stub_mm.max(6.0) + bundle_od * 0.5 + 3.0),
+                (to_node.position, end_stub_mm.max(6.0) + bundle_od * 0.5 + 3.0),
+            ];
+            for vp in &via_pts {
+                exempt_zones.push((*vp, bundle_od * 0.5 + 8.0));
+            }
+
+            let mut field = BrepObstacleField {
+                obstacles: obstacles.iter().map(|e| BrepBodyEntry { body: e.body, bounds: e.bounds }).collect(),
+                keep_inside: keep_inside.iter().map(|e| BrepBodyEntry { body: e.body, bounds: e.bounds }).collect(),
+                walls: walls.iter().map(|e| BrepBodyEntry { body: e.body, bounds: e.bounds }).collect(),
+                wall_search_cap_mm: wall_hug_band_mm + 45.0,
+                exempt_zones,
+            };
+
+            let auto_req = AutoRouteRequest {
+                start: from_node.position,
+                start_exit_dir,
+                start_stub_mm,
+                end: to_node.position,
+                end_exit_dir,
+                end_stub_mm,
+                via_points: via_pts,
+                bundle_od_mm: bundle_od,
+                clearance_mm,
+                min_bend_factor: (seg.required_bend_radius_mm / bundle_od).clamp(2.0, 12.0),
+                grid_step_mm,
+                bounds_min: bmin,
+                bounds_max: bmax,
+                wall_hug_weight,
+                wall_hug_band_mm,
+                turn_penalty_mm,
+                ..Default::default()
+            };
+            let res = auto_route_segment(&auto_req, &mut field).map_err(|e| bad(cmd, format!("segment `{}`: {e}", seg.id)))?;
+            let wps: Vec<[f64; 3]> = res.waypoints.iter().map(|w| [w.x, w.y, w.z]).collect();
+            planned.push((seg.id.clone(), wps, res.estimated_length_mm, res.wall_hugged_fraction, res.expanded_nodes, res.grid_step_mm));
+        }
+
+        let harness_name = eval_route.name.clone();
+        if apply && !planned.is_empty() {
+            if let Some(feat) = s.doc_mut().feature_mut(fid)
+                && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+            {
+                for (sid, wps, ..) in &planned {
+                    if let Some(seg) = spec.segments.iter_mut().find(|x| x.id == *sid) {
+                        seg.waypoints = wps.iter().map(|&p| RoutePoint::Position { pos: Position(Vec3::new(p[0], p[1], p[2])) }).collect();
+                    }
+                }
+            }
+            s.refresh();
+        }
+
+        let (clearance_hits, bend_violations, drc_ok) = if apply {
+            let chk = harness_check(s, &json!({ "harness": harness_name, "clearance_mm": clearance_mm, "check_clearance": true }))?;
+            let ch = chk.get("clearance_hits").and_then(Value::as_array).map_or(0, Vec::len);
+            let bv = chk.get("bend_violations").and_then(Value::as_array).map_or(0, Vec::len);
+            let ok = chk.get("ok").and_then(Value::as_bool);
+            (ch, bv, ok)
+        } else {
+            (0, 0, None)
+        };
+
+        let routed_segments = planned
+            .into_iter()
+            .map(|(segment_id, waypoints, estimated_length_mm, wall_hugged_fraction, expanded_nodes, grid_step_mm)| AutoRoutedSegmentSummary {
+                segment_id,
+                waypoints,
+                estimated_length_mm,
+                wall_hugged_fraction,
+                expanded_nodes,
+                grid_step_mm,
+            })
+            .collect();
+
+        return serde_json::to_value(HarnessRouteAutoResult {
+            harness: Some(harness_name),
+            applied: apply,
+            routed_segments,
+            clearance_hits,
+            bend_violations,
+            drc_ok,
+        })
+        .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()));
+    }
+
+    // Mode 2: Single-segment planning (`from` -> `to`) returning clean obstacle-free waypoints.
+    let from_val = req.from.as_ref().ok_or_else(|| bad(cmd, "specify either `harness` or both `from` and `to`"))?;
+    let to_val = req.to.as_ref().ok_or_else(|| bad(cmd, "specify either `harness` or both `from` and `to`"))?;
+
+    let resolve_end = |v: &Value| -> Result<(Vec3, Option<Vec3>, f64)> {
+        if let Some(refdes) = v.as_str() {
+            let port = ws.harness_ports.values().find(|p| p.refdes == refdes).ok_or_else(|| bad(cmd, format!("unknown harness port `{refdes}`")))?;
+            return Ok((port.world_origin, Some(port.world_exit_dir), port.stub_length_mm));
+        }
+        let pt = parse_point3(Some(v)).ok_or_else(|| bad(cmd, "`from`/`to` must be a port refdes string or `[x, y, z]`"))?;
+        Ok((pt, None, 0.0))
+    };
+
+    let (start, start_exit_dir, start_stub_mm) = resolve_end(from_val)?;
+    let (end, end_exit_dir, end_stub_mm) = resolve_end(to_val)?;
+    let mut via_pts = Vec::new();
+    for tag in req.via_clips.unwrap_or_default() {
+        let clip = ws.harness_clips.values().find(|c| c.tag == tag).ok_or_else(|| bad(cmd, format!("unknown harness clip `{tag}`")))?;
+        via_pts.push(clip.world_origin);
+    }
+
+    let bundle_od_mm = req.bundle_od_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(8.0);
+    let pad = 60.0_f64;
+    let mut bmin = Vec3::new(start.x.min(end.x) - pad, start.y.min(end.y) - pad, start.z.min(end.z) - pad);
+    let mut bmax = Vec3::new(start.x.max(end.x) + pad, start.y.max(end.y) + pad, start.z.max(end.z) + pad);
+    if scene_min.is_finite() && scene_max.is_finite() {
+        bmin = Vec3::new(bmin.x.min(scene_min.x - 25.0), bmin.y.min(scene_min.y - 25.0), bmin.z.min(scene_min.z - 25.0));
+        bmax = Vec3::new(bmax.x.max(scene_max.x + 25.0), bmax.y.max(scene_max.y + 25.0), bmax.z.max(scene_max.z + 25.0));
+    }
+
+    let mut exempt_zones = vec![(start, start_stub_mm.max(6.0) + bundle_od_mm * 0.5 + 3.0), (end, end_stub_mm.max(6.0) + bundle_od_mm * 0.5 + 3.0)];
+    for vp in &via_pts {
+        exempt_zones.push((*vp, bundle_od_mm * 0.5 + 8.0));
+    }
+
+    let mut field = BrepObstacleField { obstacles, keep_inside, walls, wall_search_cap_mm: wall_hug_band_mm + 45.0, exempt_zones };
+
+    let auto_req = AutoRouteRequest {
+        start,
+        start_exit_dir,
+        start_stub_mm,
+        end,
+        end_exit_dir,
+        end_stub_mm,
+        via_points: via_pts,
+        bundle_od_mm,
+        clearance_mm,
+        grid_step_mm,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        wall_hug_weight,
+        wall_hug_band_mm,
+        turn_penalty_mm,
+        ..Default::default()
+    };
+    let res = auto_route_segment(&auto_req, &mut field).map_err(|e| bad(cmd, e.to_string()))?;
+    let summary = AutoRoutedSegmentSummary {
+        segment_id: "planned".into(),
+        waypoints: res.waypoints.iter().map(|w| [w.x, w.y, w.z]).collect(),
+        estimated_length_mm: res.estimated_length_mm,
+        wall_hugged_fraction: res.wall_hugged_fraction,
+        expanded_nodes: res.expanded_nodes,
+        grid_step_mm: res.grid_step_mm,
+    };
+    serde_json::to_value(HarnessRouteAutoResult {
+        harness: None,
+        applied: false,
+        routed_segments: vec![summary],
+        clearance_hits: 0,
+        bend_violations: 0,
+        drc_ok: None,
+    })
+    .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
 // ============================================================================
 // Native JSON Netlist Authoring (`harness.netlist.set`, `harness.netlist.get`)
 // ============================================================================
@@ -1571,22 +1919,34 @@ fn wireviz_sync(s: &mut Session, p: &Value) -> Result<Value> {
 // DRC & Kinematic Joint-Sweep Check (`harness.check`)
 // ============================================================================
 
+fn parse_point3(v: Option<&Value>) -> Option<Vec3> {
+    let arr = v?.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let (x, y, z) = (arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?);
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some(Vec3::new(x, y, z))
+}
+
+fn in_contact_zone(zones: &[(Vec3, f64)], pt: Vec3) -> bool {
+    zones.iter().any(|&(c, r)| c.distance(pt) <= r)
+}
+
 fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearance_mm: f64, pose_label: Option<&str>) -> Result<Vec<ClearanceHit>> {
     let ws = s.world_state()?;
-    let harness_bodies: BTreeSet<&str> = route.bodies.iter().map(String::as_str).collect();
-    let ignored_anchors: BTreeSet<&str> = route.anchor_bodies.iter().map(String::as_str).collect();
-    let other_bodies: Vec<String> = ws
-        .bodies
-        .iter()
-        .map(|b| b.name.as_str())
-        .filter(|n| !harness_bodies.contains(*n) && !ignored_anchors.contains(*n))
-        .map(str::to_string)
-        .collect();
-    if other_bodies.is_empty() || route.bodies.is_empty() {
+    let all_harness_bodies: BTreeSet<&str> = route.bodies.iter().map(String::as_str).collect();
+    let seg_bodies: Vec<&str> = if route.segment_bodies.is_empty() {
+        route.bodies.iter().map(String::as_str).collect()
+    } else {
+        route.segment_bodies.iter().map(String::as_str).collect()
+    };
+    let other_bodies: Vec<String> =
+        ws.bodies.iter().map(|b| b.name.as_str()).filter(|n| !all_harness_bodies.contains(*n)).map(str::to_string).collect();
+    if other_bodies.is_empty() || seg_bodies.is_empty() {
         return Ok(Vec::new());
     }
     let mut pairs = Vec::new();
-    for hb in &route.bodies {
+    for hb in &seg_bodies {
         for ob in &other_bodies {
             pairs.push(json!([hb, ob]));
         }
@@ -1597,7 +1957,13 @@ fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearan
     for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
         let a = get_str(o, "a");
         let b = get_str(o, "b");
-        let (hb, ob) = if harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+        let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+        let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+        // Only excuse microscopic tangential seating (< 1.5 mm³) directly at a port face or clip collar;
+        // any real solid penetration — even into an owning chassis/PCB body — is always reported!
+        if vol < 1.5 && parse_point3(o.get("center")).is_some_and(|c| in_contact_zone(&route.contact_zones, c)) {
+            continue;
+        }
         hits.push(ClearanceHit {
             harness_body: hb,
             other_body: ob,
@@ -1613,7 +1979,12 @@ fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearan
         {
             let a = get_str(n, "a");
             let b = get_str(n, "b");
-            let (hb, ob) = if harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+            let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+            // Shallow face approach right at a connector port face or P-clamp/grommet collar is expected seating.
+            let near_pt = parse_point3(n.get("from")).or_else(|| parse_point3(n.get("to")));
+            if near_pt.is_some_and(|pt| in_contact_zone(&route.contact_zones, pt)) {
+                continue;
+            }
             hits.push(ClearanceHit {
                 harness_body: hb,
                 other_body: ob,

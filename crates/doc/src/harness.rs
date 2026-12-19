@@ -605,8 +605,15 @@ pub struct EvaluatedHarnessRoute {
     pub segments: Vec<EvaluatedSegment>,
     /// Routed logical wires assigned to this harness.
     pub routed_wires: Vec<RoutedWire>,
-    /// Named B-Rep bodies created for this harness (segments + transition boots).
+    /// All named B-Rep bodies created for this harness (segments + clips/boots/collars).
     pub bodies: Vec<String>,
-    /// Owning chassis bodies of referenced ports/clips (auto-ignored by static/dynamic clearance).
+    /// Swept cable/bundle segment solid bodies only (checked by `harness.check` clearance DRC).
+    pub segment_bodies: Vec<String>,
+    /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
+    pub hardware_bodies: Vec<String>,
+    /// Localized termination/pass-through contact zones `(world_center, radius_mm)` where shallow
+    /// face seating against an owning PCB/bulkhead is expected (never exempts solid overlaps).
+    pub contact_zones: Vec<(Vec3, f64)>,
+    /// Owning chassis bodies of referenced ports/clips (retained for provenance metadata).
     pub anchor_bodies: Vec<String>,
 }

@@ -321,6 +321,79 @@ pub struct HarnessRouteDeleteParams {
     pub harness: Value,
 }
 
+/// Parameters for `harness.route.auto` (shell- & obstacle-aware wall-hugging 3D pathfinder).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessRouteAutoParams {
+    /// Optional existing harness route name or feature ID (routes all or selected `segments` of this harness).
+    #[serde(default)]
+    pub harness: Option<Value>,
+    /// Optional subset of segment IDs when `harness` is given (default: all segments in `harness`).
+    #[serde(default)]
+    pub segments: Option<Vec<String>>,
+    /// Single-segment planning mode: start port refdes or `[x, y, z]` point.
+    #[serde(default)]
+    pub from: Option<Value>,
+    /// Single-segment planning mode: end port refdes or `[x, y, z]` point.
+    #[serde(default)]
+    pub to: Option<Value>,
+    /// Optional mandatory clip tags or `[x, y, z]` checkpoints to pass through in order.
+    #[serde(default)]
+    pub via_clips: Option<Vec<String>>,
+    /// Optional solid outer envelope body names that the cable must remain strictly INSIDE (with wall clearance).
+    #[serde(default)]
+    pub keep_inside: Option<Vec<String>>,
+    /// Optional explicit obstacle body names to avoid (default: all non-harness solid bodies not in `keep_inside`).
+    #[serde(default)]
+    pub avoid_bodies: Option<Vec<String>>,
+    /// Optional structural wall/tray/deck body names to hug neatly (default: all non-harness bodies).
+    #[serde(default)]
+    pub wall_bodies: Option<Vec<String>>,
+    /// Minimum clearance from obstacle solids & outer shell walls in mm (default `3.0`).
+    #[serde(default)]
+    pub clearance_mm: Option<f64>,
+    /// Optional override for bundle OD in single-segment mode (mm, default `8.0`).
+    #[serde(default)]
+    pub bundle_od_mm: Option<f64>,
+    /// Optional search grid step in mm (`3..35`, default auto from span).
+    #[serde(default)]
+    pub grid_step_mm: Option<f64>,
+    /// Wall-hugging preference weight (`0.0..2.0`, default `0.45`).
+    #[serde(default)]
+    pub wall_hug_weight: Option<f64>,
+    /// Target offset band from walls/floors/trays in mm (default `22.0`).
+    #[serde(default)]
+    pub wall_hug_band_mm: Option<f64>,
+    /// Turn penalty in equivalent mm to favor clean rectilinear runs (default `16.0`).
+    #[serde(default)]
+    pub turn_penalty_mm: Option<f64>,
+    /// When `harness` is provided and `apply` is true (default `true`), write computed waypoints directly into the route and rebuild.
+    #[serde(default)]
+    pub apply: Option<bool>,
+}
+
+/// One auto-routed segment summary returned by `harness.route.auto`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AutoRoutedSegmentSummary {
+    pub segment_id: String,
+    pub waypoints: Vec<[f64; 3]>,
+    pub estimated_length_mm: f64,
+    pub wall_hugged_fraction: f64,
+    pub expanded_nodes: usize,
+    pub grid_step_mm: f64,
+}
+
+/// Result of `harness.route.auto`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessRouteAutoResult {
+    pub harness: Option<String>,
+    pub applied: bool,
+    pub routed_segments: Vec<AutoRoutedSegmentSummary>,
+    pub clearance_hits: usize,
+    pub bend_violations: usize,
+    pub drc_ok: Option<bool>,
+}
+
 /// Summary of one evaluated harness segment.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SegmentSummary {
