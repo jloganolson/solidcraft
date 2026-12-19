@@ -23,7 +23,11 @@ use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_
 use solidcraft_feature_harness::drc::{ClearanceHit, DrcOptions, DrcReport, check_dynamic_overstretch, run_drc};
 use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
 use solidcraft_feature_harness::nailboard_scene::{NailboardSceneOptions, SheetPreset, build_nailboard_scene};
-use solidcraft_feature_harness::netlist::{BomSegmentInput, HarnessBom, build_harness_bom, format_from_to_csv};
+use solidcraft_feature_harness::netlist::{
+    BomSegmentInput, ConnectorMate, HarnessBom, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection, build_harness_bom,
+    format_from_to_csv,
+};
+use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
 use solidcraft_geom::paper::NoPictures;
 use solidcraft_io::paper::{PdfOptions, PngColour, PngOptions, paper_dxf, paper_pdf, paper_png, paper_svg};
 use solidcraft_io::wireviz::{MAX_WIREVIZ_BYTES, parse_wireviz_yaml, sync_wireviz_lengths};
@@ -35,9 +39,10 @@ use crate::params::bad;
 use crate::schema::harness::{
     ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult, HarnessClipCreateParams, HarnessClipDeleteParams,
     HarnessClipEditParams, HarnessClipResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult, HarnessNailboardExportParams,
-    HarnessNailboardExportResult, HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams,
-    HarnessPortListResult, HarnessPortResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult,
-    HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams, HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
+    HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult,
+    HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult,
+    HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult, HarnessWirevizImportParams,
+    HarnessWirevizImportResult, HarnessWirevizSyncParams, HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -58,6 +63,8 @@ const CHECK_CONTRACT: TypedContract<HarnessCheckParams> = TypedContract::new();
 const BOM_CONTRACT: TypedContract<HarnessBomParams> = TypedContract::new();
 const NAILBOARD_CONTRACT: TypedContract<HarnessNailboardExportParams> = TypedContract::new();
 const GUIDE_CONTRACT: TypedContract<HarnessGuideExportParams> = TypedContract::new();
+const NETLIST_SET_CONTRACT: TypedContract<HarnessNetlistSetParams> = TypedContract::new();
+const NETLIST_GET_CONTRACT: TypedContract<HarnessNetlistGetParams> = TypedContract::new();
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_SWEEP_STEPS: usize = 500;
@@ -115,6 +122,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ROUTE_DELETE_CONTRACT)
         .output(output_schema_for::<HarnessDeleteResult>)
         .params("harness: name|feature_id → {deleted_feature_id, name}"),
+    CommandSpec::new("harness.netlist.set", "Set Harness Netlist", crate::checked!("harness.netlist.set", netlist_set))
+        .icon("edit")
+        .contract(&NETLIST_SET_CONTRACT)
+        .output(output_schema_for::<HarnessNetlistSetResult>)
+        .params("merge_mode?: update|replace; metadata?: {title?, pn?, revision?, notes?}; connectors?: {REFDES: {...}} | [{refdes, ...}]; cables?: {CABLE_ID: {gauge?, wirecount?, colors?, shield?, type?, mpn?, length_m?, notes?}} | [{id, ...}]; connections?: [{from: \"J1:1\", cable: \"W1:1\", to: \"J2:1\"} | {from_refdes, from_pin|from_pins, cable_id, wire_index|wires, to_refdes, to_pin|to_pins}]; mates?: [{a, b, a_pins?, b_pins?}] → {connectors_total, cables_total, connections_total, mates_total, matched_ports, unmatched_refdes}"),
+    CommandSpec::new("harness.netlist.get", "Get Harness Netlist", crate::checked!("harness.netlist.get", netlist_get))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&NETLIST_GET_CONTRACT)
+        .output(output_schema_for::<HarnessNetlistGetResult>)
+        .params("→ {metadata, connectors, cables, connections, mates}"),
     CommandSpec::new("harness.wireviz.import", "Import WireViz Netlist", crate::checked!("harness.wireviz.import", wireviz_import))
         .icon("import")
         .contract(&WIREVIZ_IMPORT_CONTRACT)
@@ -1160,6 +1179,305 @@ fn route_delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut().features.retain(|f| f.id != fid);
     s.refresh();
     serde_json::to_value(HarnessDeleteResult { deleted_feature_id: fid, name }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Native JSON Netlist Authoring (`harness.netlist.set`, `harness.netlist.get`)
+// ============================================================================
+
+fn parse_pin_list(v: &Value) -> Vec<u32> {
+    if let Some(n) = v.as_u64().and_then(|u| u32::try_from(u).ok())
+        && n >= 1
+    {
+        return vec![n];
+    }
+    if let Some(arr) = v.as_array() {
+        return arr.iter().filter_map(|x| x.as_u64().and_then(|u| u32::try_from(u).ok())).filter(|&n| n >= 1).collect();
+    }
+    Vec::new()
+}
+
+fn parse_ref_pin_str(raw: &str) -> Option<(String, u32)> {
+    let (lhs, rhs) = raw.split_once(':')?;
+    let name = lhs.trim();
+    let pin = rhs.trim().parse::<u32>().ok()?;
+    if name.is_empty() || pin == 0 {
+        return None;
+    }
+    Some((name.to_string(), pin))
+}
+
+fn parse_connector_entry(cmd: &str, refdes: &str, obj: &serde_json::Map<String, Value>) -> Result<LogicalConnector> {
+    let mut meta = ConnectorMeta::default();
+    if let Some(v) = obj.get("connector_type").or_else(|| obj.get("type")).and_then(Value::as_str) {
+        meta.connector_type = v.to_string();
+    }
+    if let Some(v) = obj.get("subtype").and_then(Value::as_str) {
+        meta.subtype = Some(v.to_string());
+    }
+    if let Some(v) = obj.get("manufacturer").and_then(Value::as_str) {
+        meta.manufacturer = v.to_string();
+    }
+    if let Some(v) = obj.get("mpn").and_then(Value::as_str) {
+        meta.mpn = v.to_string();
+    }
+    if let Some(v) = obj.get("terminal_mpn").and_then(Value::as_str) {
+        meta.terminal_mpn = Some(v.to_string());
+    }
+    if let Some(n) = obj.get("pincount").and_then(Value::as_u64).and_then(|u| u32::try_from(u).ok()) {
+        meta.pincount = n;
+    }
+    if let Some(arr) = obj.get("pinlabels").and_then(Value::as_array) {
+        meta.pinlabels = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    }
+    if let Some(v) = obj.get("color").and_then(Value::as_str) {
+        meta.color = Some(v.to_string());
+    }
+    if let Some(v) = obj.get("plating").and_then(Value::as_str) {
+        meta.plating = ContactPlating::parse(v);
+        if meta.plating.is_none() {
+            return Err(bad(cmd, format!("unknown contact plating `{v}` on connector `{refdes}`")));
+        }
+    }
+    if let Some(v) = obj.get("notes").and_then(Value::as_str) {
+        meta.notes = v.to_string();
+    }
+    if (meta.pincount as usize) < meta.pinlabels.len() {
+        meta.pincount = meta.pinlabels.len() as u32;
+    }
+    Ok(LogicalConnector { refdes: refdes.to_string(), meta })
+}
+
+fn parse_cable_entry(cmd: &str, id: &str, obj: &serde_json::Map<String, Value>) -> Result<LogicalCable> {
+    let gauge = match obj.get("gauge") {
+        Some(Value::String(s)) => WireGauge::parse(s).ok_or_else(|| bad(cmd, format!("invalid gauge `{s}` on cable `{id}`")))?,
+        Some(Value::Number(n)) => {
+            let s = format!("{n} AWG");
+            WireGauge::parse(&s).ok_or_else(|| bad(cmd, format!("invalid gauge `{n}` on cable `{id}`")))?
+        }
+        None | Some(Value::Null) => WireGauge::Awg(22),
+        _ => return Err(bad(cmd, format!("`gauge` on cable `{id}` must be a string or AWG number"))),
+    };
+    let cable_type = obj.get("cable_type").or_else(|| obj.get("type")).and_then(Value::as_str).unwrap_or("").to_string();
+    let insulation = match obj.get("insulation").and_then(Value::as_str) {
+        Some(raw) => InsulationType::infer_from_description(raw),
+        None => InsulationType::infer_from_description(&cable_type),
+    };
+    let shield = obj.get("shield").and_then(Value::as_bool).unwrap_or(false);
+    let declared_length_m = obj.get("length_m").and_then(Value::as_f64).filter(|x| x.is_finite() && *x >= 0.0);
+    let mpn = obj.get("mpn").and_then(Value::as_str).unwrap_or("").to_string();
+    let notes = obj.get("notes").and_then(Value::as_str).unwrap_or("").to_string();
+
+    let colors: Vec<String> = obj
+        .get("colors")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let declared_count = obj.get("wirecount").and_then(Value::as_u64).and_then(|u| u32::try_from(u).ok()).unwrap_or(0);
+    let wirecount = declared_count.max(colors.len() as u32).max(1);
+
+    let mut wires = Vec::with_capacity(wirecount as usize);
+    for idx in 1..=wirecount {
+        let color = colors.get((idx - 1) as usize).cloned().unwrap_or_else(|| "BK".to_string());
+        wires.push(LogicalWire { index: idx, color, gauge, insulation, od_override_mm: None, shielded: shield });
+    }
+    Ok(LogicalCable { id: id.to_string(), gauge, insulation, declared_length_m, wirecount, wires, shield, cable_type, mpn, notes })
+}
+
+fn netlist_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.netlist.set";
+    let req: HarnessNetlistSetParams = crate::schema::read(cmd, p)?;
+    let replace = match req.merge_mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("update") => false,
+        Some("replace") => true,
+        Some(other) => return Err(bad(cmd, format!("unknown `merge_mode` `{other}` (expected update or replace)"))),
+    };
+
+    let mut net = HarnessNetlist::default();
+
+    if let Some(ref mv) = req.metadata {
+        let obj = mv.as_object().ok_or_else(|| bad(cmd, "`metadata` must be an object"))?;
+        if let Some(v) = obj.get("title").and_then(Value::as_str) {
+            net.metadata.title = v.to_string();
+        }
+        if let Some(v) = obj.get("pn").and_then(Value::as_str) {
+            net.metadata.pn = v.to_string();
+        }
+        if let Some(v) = obj.get("revision").and_then(Value::as_str) {
+            net.metadata.revision = v.to_string();
+        }
+        if let Some(v) = obj.get("notes").and_then(Value::as_str) {
+            net.metadata.notes = v.to_string();
+        }
+    }
+
+    if let Some(ref cv) = req.connectors {
+        if let Some(map) = cv.as_object() {
+            for (refdes, val) in map {
+                let obj = val.as_object().ok_or_else(|| bad(cmd, format!("connector `{refdes}` must be an object")))?;
+                net.connectors.insert(refdes.clone(), parse_connector_entry(cmd, refdes, obj)?);
+            }
+        } else if let Some(arr) = cv.as_array() {
+            for item in arr {
+                let obj = item.as_object().ok_or_else(|| bad(cmd, "each connector entry must be an object"))?;
+                let refdes = obj
+                    .get("refdes")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad(cmd, "connector array item requires non-empty `refdes`"))?;
+                net.connectors.insert(refdes.to_string(), parse_connector_entry(cmd, refdes, obj)?);
+            }
+        } else {
+            return Err(bad(cmd, "`connectors` must be an object map or array of connector objects"));
+        }
+    }
+
+    if let Some(ref cbv) = req.cables {
+        if let Some(map) = cbv.as_object() {
+            for (cid, val) in map {
+                let obj = val.as_object().ok_or_else(|| bad(cmd, format!("cable `{cid}` must be an object")))?;
+                net.cables.insert(cid.clone(), parse_cable_entry(cmd, cid, obj)?);
+            }
+        } else if let Some(arr) = cbv.as_array() {
+            for item in arr {
+                let obj = item.as_object().ok_or_else(|| bad(cmd, "each cable entry must be an object"))?;
+                let cid = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad(cmd, "cable array item requires non-empty `id`"))?;
+                net.cables.insert(cid.to_string(), parse_cable_entry(cmd, cid, obj)?);
+            }
+        } else {
+            return Err(bad(cmd, "`cables` must be an object map or array of cable objects"));
+        }
+    }
+
+    if let Some(ref conns) = req.connections {
+        for item in conns {
+            let obj = item.as_object().ok_or_else(|| bad(cmd, "each connection must be an object"))?;
+            if let (Some(from_s), Some(to_s)) = (obj.get("from").and_then(Value::as_str), obj.get("to").and_then(Value::as_str)) {
+                let (from_refdes, from_pin) =
+                    parse_ref_pin_str(from_s).ok_or_else(|| bad(cmd, format!("invalid `from` `{from_s}` (expected \"REFDES:PIN\")")))?;
+                let (to_refdes, to_pin) =
+                    parse_ref_pin_str(to_s).ok_or_else(|| bad(cmd, format!("invalid `to` `{to_s}` (expected \"REFDES:PIN\")")))?;
+                let (cable_id, wire_index) = if let Some(cs) = obj.get("cable").and_then(Value::as_str) {
+                    if let Some((cid, w)) = parse_ref_pin_str(cs) {
+                        (cid, w)
+                    } else {
+                        let w = obj.get("wire").or_else(|| obj.get("wire_index")).and_then(Value::as_u64).unwrap_or(1) as u32;
+                        (cs.trim().to_string(), w.max(1))
+                    }
+                } else {
+                    return Err(bad(cmd, "connection requires `cable` (e.g. \"W1:1\")"));
+                };
+                net.connections.push(NetConnection { from_refdes, from_pin, cable_id, wire_index, to_refdes, to_pin });
+                continue;
+            }
+            let from_refdes = obj
+                .get("from_refdes")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(cmd, "connection requires `from` or `from_refdes`"))?;
+            let to_refdes = obj
+                .get("to_refdes")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(cmd, "connection requires `to` or `to_refdes`"))?;
+            let cable_id = obj
+                .get("cable_id")
+                .or_else(|| obj.get("cable"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(cmd, "connection requires `cable_id` or `cable`"))?;
+            let from_pins = obj.get("from_pins").or_else(|| obj.get("from_pin")).map(parse_pin_list).unwrap_or_default();
+            let to_pins = obj.get("to_pins").or_else(|| obj.get("to_pin")).map(parse_pin_list).unwrap_or_default();
+            let wires = obj.get("wires").or_else(|| obj.get("wire_index")).or_else(|| obj.get("wire")).map(parse_pin_list).unwrap_or_default();
+            let n = from_pins.len().min(to_pins.len()).min(wires.len());
+            if n == 0 {
+                return Err(bad(cmd, "connection requires non-empty pin and wire indices (>= 1)"));
+            }
+            for k in 0..n {
+                net.connections.push(NetConnection {
+                    from_refdes: from_refdes.to_string(),
+                    from_pin: from_pins[k],
+                    cable_id: cable_id.to_string(),
+                    wire_index: wires[k],
+                    to_refdes: to_refdes.to_string(),
+                    to_pin: to_pins[k],
+                });
+            }
+        }
+    }
+
+    if let Some(ref mates) = req.mates {
+        for item in mates {
+            let obj = item.as_object().ok_or_else(|| bad(cmd, "each mate entry must be an object"))?;
+            let a_refdes = obj
+                .get("a")
+                .or_else(|| obj.get("a_refdes"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(cmd, "mate entry requires `a` (or `a_refdes`)"))?
+                .to_string();
+            let b_refdes = obj
+                .get("b")
+                .or_else(|| obj.get("b_refdes"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| bad(cmd, "mate entry requires `b` (or `b_refdes`)"))?
+                .to_string();
+            let a_pins = obj.get("a_pins").map(parse_pin_list).unwrap_or_default();
+            let b_pins = obj.get("b_pins").map(parse_pin_list).unwrap_or_default();
+            net.mates.push(ConnectorMate { a_refdes, a_pins, b_refdes, b_pins });
+        }
+    }
+
+    s.doc_mut().harness_netlist.merge(net, replace);
+    s.refresh();
+
+    let st = s.model.state();
+    let placed_refdes: BTreeSet<&str> = st.harness_ports.values().map(|pt| pt.refdes.as_str()).collect();
+    let mut matched_ports = 0_usize;
+    let mut unmatched_refdes = Vec::new();
+    for refdes in s.doc.harness_netlist.connectors.keys() {
+        if placed_refdes.contains(refdes.as_str()) {
+            matched_ports += 1;
+        } else {
+            unmatched_refdes.push(refdes.clone());
+        }
+    }
+
+    let res = HarnessNetlistSetResult {
+        connectors_total: s.doc.harness_netlist.connectors.len(),
+        cables_total: s.doc.harness_netlist.cables.len(),
+        connections_total: s.doc.harness_netlist.connections.len(),
+        mates_total: s.doc.harness_netlist.mates.len(),
+        matched_ports,
+        unmatched_refdes,
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn netlist_get(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.netlist.get";
+    let _req: HarnessNetlistGetParams = crate::schema::read(cmd, p)?;
+    let nl = &s.doc.harness_netlist;
+    let res = HarnessNetlistGetResult {
+        metadata: serde_json::to_value(&nl.metadata).unwrap_or_default(),
+        connectors: serde_json::to_value(&nl.connectors).unwrap_or_default(),
+        cables: serde_json::to_value(&nl.cables).unwrap_or_default(),
+        connections: nl.connections.iter().filter_map(|c| serde_json::to_value(c).ok()).collect(),
+        mates: nl.mates.iter().filter_map(|m| serde_json::to_value(m).ok()).collect(),
+    };
+    serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
 }
 
 // ============================================================================

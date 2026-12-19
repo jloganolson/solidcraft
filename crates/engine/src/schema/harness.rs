@@ -583,3 +583,53 @@ pub struct HarnessGuideExportResult {
     pub connector_count: usize,
     pub bytes: usize,
 }
+
+/// Parameters for `harness.netlist.set` (native JSON netlist authoring inside `.sc`, zero YAML required).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessNetlistSetParams {
+    /// `"update"` (default, merge into existing netlist) or `"replace"` (overwrite existing netlist).
+    #[serde(default)]
+    pub merge_mode: Option<String>,
+    /// Optional harness metadata `{title?, pn?, revision?, notes?}`.
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    /// Optional connectors map `{REFDES: {connector_type|type?, subtype?, manufacturer?, mpn?, terminal_mpn?, pincount?, pinlabels?, color?, plating?, notes?}}` or array `[{refdes, ...}]`.
+    #[serde(default)]
+    pub connectors: Option<Value>,
+    /// Optional cables map `{CABLE_ID: {gauge?, wirecount?, colors?, insulation?, shield?, cable_type|type?, mpn?, length_m?, notes?}}` or array `[{id, ...}]`.
+    #[serde(default)]
+    pub cables: Option<Value>,
+    /// Optional pin-to-pin connections: `[{from: "J1:1", cable: "W1:1", to: "J2:1"}]` or `[{from_refdes, from_pin|from_pins, cable_id, wire_index|wires, to_refdes, to_pin|to_pins}]`.
+    #[serde(default)]
+    pub connections: Option<Vec<Value>>,
+    /// Optional direct connector mates: `[{a: "J1", b: "J2", a_pins?: [1,2], b_pins?: [1,2]}]` (or `a_refdes`/`b_refdes`).
+    #[serde(default)]
+    pub mates: Option<Vec<Value>>,
+}
+
+/// Result of `harness.netlist.set`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessNetlistSetResult {
+    pub connectors_total: usize,
+    pub cables_total: usize,
+    pub connections_total: usize,
+    pub mates_total: usize,
+    pub matched_ports: usize,
+    pub unmatched_refdes: Vec<String>,
+}
+
+/// Parameters for `harness.netlist.get`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessNetlistGetParams {}
+
+/// Result of `harness.netlist.get`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessNetlistGetResult {
+    pub metadata: Value,
+    pub connectors: Value,
+    pub cables: Value,
+    pub connections: Vec<Value>,
+    pub mates: Vec<Value>,
+}

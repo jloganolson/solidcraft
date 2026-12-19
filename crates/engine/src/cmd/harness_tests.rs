@@ -438,6 +438,8 @@ fn harness_hostile_params_never_panic() {
         "harness.route.create",
         "harness.route.edit",
         "harness.route.delete",
+        "harness.netlist.set",
+        "harness.netlist.get",
         "harness.wireviz.import",
         "harness.wireviz.sync",
         "harness.check",
@@ -459,4 +461,88 @@ fn harness_hostile_params_never_panic() {
             let _ = s.execute(cmd, payload);
         }
     }
+}
+
+#[test]
+fn harness_native_netlist_zero_yaml_e2e() {
+    let dir = temp_dir("native-netlist");
+    let mut s = Session::default();
+
+    // Author the entire wiring netlist natively inside SolidCraft JSON (zero external YAML files!).
+    let set = run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "merge_mode": "replace",
+            "metadata": {"title": "Native Self-Contained Loom", "pn": "XG-NATIVE-001", "revision": "A"},
+            "connectors": {
+                "J_SRC": {
+                    "type": "Molex Mini-Fit Jr 4P",
+                    "mpn": "39-01-2040",
+                    "terminal_mpn": "39-00-0038",
+                    "pincount": 4,
+                    "plating": "tin",
+                    "pinlabels": ["12V", "GND", "CANH", "CANL"]
+                },
+                "J_DST": {
+                    "type": "Molex Mini-Fit Jr 4P",
+                    "mpn": "39-01-2040",
+                    "terminal_mpn": "39-00-0038",
+                    "pincount": 4,
+                    "plating": "tin",
+                    "pinlabels": ["12V", "GND", "CANH", "CANL"]
+                }
+            },
+            "cables": {
+                "W_PWR": {"gauge": "14 AWG", "wirecount": 2, "colors": ["RD", "BK"], "type": "Silicone Power"},
+                "W_CAN": {"gauge": "22 AWG", "wirecount": 2, "colors": ["YE", "GN"], "shield": true, "type": "Shielded Twisted Pair"}
+            },
+            "connections": [
+                {"from": "J_SRC:1", "cable": "W_PWR:1", "to": "J_DST:1"},
+                {"from": "J_SRC:2", "cable": "W_PWR:2", "to": "J_DST:2"},
+                {"from_refdes": "J_SRC", "from_pins": [3, 4], "cable_id": "W_CAN", "wires": [1, 2], "to_refdes": "J_DST", "to_pins": [3, 4]}
+            ]
+        }),
+    );
+    assert_eq!(set["connectors_total"], 2);
+    assert_eq!(set["cables_total"], 2);
+    assert_eq!(set["connections_total"], 4);
+
+    let got = run(&mut s, "harness.netlist.get", json!({}));
+    assert_eq!(got["metadata"]["pn"], "XG-NATIVE-001");
+    assert_eq!(got["connections"].as_array().unwrap().len(), 4);
+
+    // Place ports, route in 3D, run DRC, export From-To CSV + 1:1 Nailboard + Step-by-Step Guide!
+    run(&mut s, "harness.port.create", json!({"refdes": "J_SRC", "anchor": [0, 0, 0], "exit_dir": [0, 0, 1], "stub_length": "12 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_DST", "anchor": [0, 0, 180], "exit_dir": [0, 0, -1], "stub_length": "12 mm"}));
+    let route = run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_NATIVE",
+            "nodes": [
+                {"id": "a", "kind": "port", "refdes": "J_SRC"},
+                {"id": "b", "kind": "port", "refdes": "J_DST"}
+            ],
+            "segments": [
+                {"id": "seg_main", "from": "a", "to": "b", "covering": {"kind": "pet_braid", "wall_mm": 0.6}}
+            ]
+        }),
+    );
+    assert_eq!(route["routed_wires"], 4);
+
+    let drc = run(&mut s, "harness.check", json!({"harness": "H_NATIVE"}));
+    assert_eq!(drc["ok"], true, "{drc}");
+
+    let csv_path = dir.join("H_NATIVE.csv");
+    let nb_path = dir.join("H_NATIVE.pdf");
+    let guide_path = dir.join("H_NATIVE.html");
+    run(&mut s, "harness.bom", json!({"harness": "H_NATIVE", "path": csv_path.to_string_lossy()}));
+    run(&mut s, "harness.nailboard.export", json!({"harness": "H_NATIVE", "path": nb_path.to_string_lossy()}));
+    run(&mut s, "harness.guide.export", json!({"harness": "H_NATIVE", "path": guide_path.to_string_lossy()}));
+    assert!(std::fs::read_to_string(&csv_path).unwrap().contains("W_CAN:2"));
+    assert!(std::fs::read(&nb_path).unwrap().starts_with(b"%PDF-"));
+    assert!(std::fs::read_to_string(&guide_path).unwrap().contains("Native Self-Contained Loom"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

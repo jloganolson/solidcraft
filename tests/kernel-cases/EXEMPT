@@ -295,6 +295,8 @@ harness.clip.delete               removes a cable harness clip: tested in crates
 harness.clip.edit                 edits a cable harness clip: tested in crates/engine/src/cmd/harness_tests.rs
 harness.guide.export              exports step-by-step harness build guide: tested in crates/engine/src/cmd/harness_tests.rs
 harness.nailboard.export          exports 1:1 2D harness nailboard: tested in crates/engine/src/cmd/harness_tests.rs
+harness.netlist.get               reads native harness netlist from document: tested in crates/engine/src/cmd/harness_tests.rs
+harness.netlist.set               authors native harness netlist in JSON without external files: tested in crates/engine/src/cmd/harness_tests.rs
 harness.port.create               cable harness connector port (C-Point): tested in crates/engine/src/cmd/harness_tests.rs
 harness.port.delete               removes a cable harness port: tested in crates/engine/src/cmd/harness_tests.rs
 harness.port.edit                 edits a cable harness port: tested in crates/engine/src/cmd/harness_tests.rs
