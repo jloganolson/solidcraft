@@ -542,8 +542,8 @@ pub fn build_nailboard_scene(
                 // Diagonal / vertical branch: place cleanly to the right (or left if pointing left) of the bundle wall.
                 if tx < -0.25 { (mp.x - est_w - half_w - 10.0, mp.y - 1.0) } else { (mp.x + half_w + 10.0, mp.y - 1.0) }
             } else if seg.clip_ticks.is_empty() && seg.arc_length_mm * eff_scale < 120.0 {
-                // Short clip-free horizontal leg: place cleanly ABOVE the bundle.
-                (mp.x - est_w * 0.5, mp.y + ny.abs() * (half_w + 8.0) + 2.0)
+                // Short clip-free horizontal leg: place cleanly BELOW the bundle so it clears end connector labels above.
+                (mp.x - est_w * 0.5, mp.y - ny.abs() * (half_w + 8.5) - 5.0)
             } else {
                 // Horizontal trunk: center cleanly ABOVE the bundle walls + covering sheath.
                 (mp.x - est_w * 0.5, mp.y + ny.abs() * (half_w + 7.5) + 2.0)

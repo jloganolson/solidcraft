@@ -578,11 +578,9 @@ fn connector_strip_length_mm(conn: Option<&LogicalConnector>, gauge: WireGauge) 
 /// to the exact single terminal MPN matching `gauge` for per-wire From-To CSV rows.
 fn resolve_terminal_mpn_for_gauge(raw: &str, gauge: WireGauge) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.contains('|') {
-        return trimmed.to_string();
-    }
+    let sep = if trimmed.contains(';') { ';' } else if trimmed.contains('|') { '|' } else { return trimmed.to_string(); };
     let n = gauge.nearest_awg();
-    for part in trimmed.split('|') {
+    for part in trimmed.split(sep) {
         let p = part.trim();
         let low = p.to_ascii_lowercase();
         if n <= 16 && low.contains("16awg") {
@@ -592,7 +590,7 @@ fn resolve_terminal_mpn_for_gauge(raw: &str, gauge: WireGauge) -> String {
             return p.split_whitespace().next().unwrap_or(p).to_string();
         }
     }
-    trimmed.split('|').next().map(|s| s.split_whitespace().next().unwrap_or(s.trim())).unwrap_or(trimmed).to_string()
+    trimmed.split(sep).next().map(|s| s.split_whitespace().next().unwrap_or(s.trim())).unwrap_or(trimmed).to_string()
 }
 
 /// Build a complete [`HarnessBom`] + factory From-To table from routed wires and segment lengths.
