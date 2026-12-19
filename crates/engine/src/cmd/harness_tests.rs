@@ -26,11 +26,11 @@ metadata:
 connectors:
   J_BASE_PDB:
     type: Base Power PDB
-    pincount: 4
+    pincount: 6
     mpn: XG-BASE-PDB-V2
     terminal_mpn: 43030-0001
     plating: tin
-    pinlabels: [VBAT_12V, GND_PWR, CANH, CANL]
+    pinlabels: [VBAT_12V, GND_PWR, CANH, CANL, BAY_12V, BAY_GND]
   J_BAY_BMI_BASE:
     type: Molex Mini-Fit BMI 8P
     subtype: female
@@ -80,7 +80,7 @@ cables:
 connections:
   - [J_BASE_PDB: [1, 2], W_UMB_PWR: [1, 2], J_SPINE: [1, 2]]
   - [J_BASE_PDB: [3, 4], W_UMB_SIG: [1, 2], J_SPINE: [3, 4]]
-  - [J_BASE_PDB: [1, 2], W_BASE_BAY: [1, 2], J_BAY_BMI_BASE: [1, 2]]
+  - [J_BASE_PDB: [5, 6], W_BASE_BAY: [1, 2], J_BAY_BMI_BASE: [1, 2]]
   - [J_BAY_BMI_BASE: [1-4], ===, J_BAY_BMI_MOD: [1-4]]
 "#;
 

@@ -396,6 +396,28 @@ pub fn run_drc(
                 }
             }
         }
+        // 5b. Illegal double-crimp cavity check (IPC/WHMA-A-620 Class 2: max 1 wire per connector cavity).
+        let mut cavity_wires: BTreeMap<(&str, u32), Vec<String>> = BTreeMap::new();
+        for conn in &netlist.connections {
+            let wid = format!("{}:{}", conn.cable_id, conn.wire_index);
+            cavity_wires.entry((conn.from_refdes.as_str(), conn.from_pin)).or_default().push(wid.clone());
+            cavity_wires.entry((conn.to_refdes.as_str(), conn.to_pin)).or_default().push(wid);
+        }
+        for ((refdes, pin), wires) in cavity_wires {
+            if wires.len() > 1 {
+                report.mate_violations.push(MateViolation {
+                    a_refdes: format!("{refdes}:{pin}"),
+                    b_refdes: wires.join(" + "),
+                    distance_mm: 0.0,
+                    axis_error_deg: 0.0,
+                    message: format!(
+                        "illegal double-crimp on cavity `{refdes}:{pin}`: {} wires ({}) share one terminal cavity — split onto dedicated pins or an approved splice",
+                        wires.len(),
+                        wires.join(", ")
+                    ),
+                });
+            }
+        }
     }
 
     report.recompute_ok();

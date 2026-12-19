@@ -551,6 +551,26 @@ pub struct BomSegmentInput {
     pub covering: Option<CoveringSpec>,
 }
 
+/// Determine recommended conductor strip length (mm) for a specific connector family and gauge.
+fn connector_strip_length_mm(conn: Option<&LogicalConnector>, gauge: WireGauge) -> f64 {
+    if let Some(c) = conn {
+        let low = format!("{} {} {}", c.meta.connector_type, c.meta.mpn, c.meta.terminal_mpn.as_deref().unwrap_or("")).to_ascii_lowercase();
+        if low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") {
+            return 8.0;
+        }
+        if low.contains("xt60") || low.contains("xt30") || low.contains("xt90") || low.contains("barrel") || low.contains("solder") {
+            return 5.0;
+        }
+        if low.contains("micro-fit") || low.contains("43025") || low.contains("43030") || low.contains("jst") || low.contains("phr") || low.contains("5264") || low.contains("50-37") {
+            return 2.8;
+        }
+        if low.contains("mini-fit") || low.contains("39-01") || low.contains("15-06") || low.contains("39-00") {
+            return 3.5;
+        }
+    }
+    strip_length_mm(gauge)
+}
+
 /// Build a complete [`HarnessBom`] + factory From-To table from routed wires and segment lengths.
 pub fn build_harness_bom(
     harness_name: &str,
@@ -590,7 +610,8 @@ pub fn build_harness_bom(
         let from_terminal_mpn = from_conn.and_then(|c| c.meta.terminal_mpn.clone()).unwrap_or_default();
         let to_terminal_mpn = to_conn.and_then(|c| c.meta.terminal_mpn.clone()).unwrap_or_default();
 
-        let strip = strip_length_mm(rw.gauge);
+        let strip_a = connector_strip_length_mm(from_conn, rw.gauge);
+        let strip_b = connector_strip_length_mm(to_conn, rw.gauge);
         let wire_id = format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index);
         let gauge_str = rw.gauge.display_label();
         let ul_style = rw.insulation.recommended_ul_style().to_string();
@@ -628,8 +649,8 @@ pub fn build_harness_bom(
             ul_style,
             measured_3d_mm: measured_3d,
             cut_length_mm: cut_mm,
-            strip_a_mm: strip,
-            strip_b_mm: strip,
+            strip_a_mm: strip_a,
+            strip_b_mm: strip_b,
             shielded: rw.shielded,
             label_text,
         });
@@ -682,12 +703,13 @@ pub fn build_harness_bom(
         if let Some(ref cov) = s.covering {
             let cut_mm = round_up_mm(s.arc_length_mm * (1.0 + s.slack_fraction.max(0.0)), round_increment_mm);
             total_harness_mass_g += cov.kind.mass_g_per_m_per_mm_od() * s.bundle_od_mm * (cut_mm / 1000.0);
+            let min_id = if matches!(cov.kind, crate::bundle_od::CoveringKind::CorrugatedLoom) { 6.0 } else { 4.0 };
             coverings.push(BomCoveringRow {
                 segment_id: s.segment_id.clone(),
                 covering_kind: cov.kind.label().to_string(),
                 color: cov.color.clone().unwrap_or_else(|| "BK".to_string()),
                 mpn: cov.mpn.clone().unwrap_or_default(),
-                nominal_id_mm: (s.core_od_mm * 1.15).ceil(),
+                nominal_id_mm: (s.core_od_mm * 1.25 + 1.0).ceil().max(min_id),
                 cut_length_mm: cut_mm,
             });
         }

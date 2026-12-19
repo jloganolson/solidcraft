@@ -22,6 +22,25 @@ pub struct BuildGuideContext {
     pub extra_notes: Vec<String>,
 }
 
+/// Termination hardware family inferred from connector type/MPN.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminationStyle {
+    Crimp,
+    SolderCup,
+    ScrewFerrule,
+}
+
+fn infer_termination_style(connector_type: &str, mpn: &str, terminal_mpn: &str) -> TerminationStyle {
+    let low = format!("{connector_type} {mpn} {terminal_mpn}").to_ascii_lowercase();
+    if low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") {
+        TerminationStyle::ScrewFerrule
+    } else if low.contains("xt60") || low.contains("xt30") || low.contains("xt90") || low.contains("barrel") || low.contains("solder") {
+        TerminationStyle::SolderCup
+    } else {
+        TerminationStyle::Crimp
+    }
+}
+
 /// Infer required hand tools from the actual connectors, gauges, and coverings in this harness.
 fn infer_required_tools(bom: &HarnessBom) -> Vec<&'static str> {
     let mut tools = vec![
@@ -29,33 +48,27 @@ fn infer_required_tools(bom: &HarnessBom) -> Vec<&'static str> {
         "Wire stripper covering all gauges in this harness",
         "Digital multimeter (continuity / beep mode + ohms) — REQUIRED before plugging into the robot",
         "Label maker or heat-shrink wire markers + fine Sharpie",
-        "Printer + painter's tape + cardboard/plywood board (for the 1:1 nailboard template)",
+        "Wide-format 1:1 print (or 100% poster-tiled print) + painter's tape + cardboard/plywood board for the nailboard",
     ];
 
     let mut has_heavy_lug = false;
     let mut has_micro_crimp = false;
+    let mut has_solder = false;
+    let mut has_screw = false;
     let mut has_heat_cover = !bom.coverings.is_empty();
 
     for w in &bom.wires {
         if w.gauge.starts_with("8 ") || w.gauge.starts_with("10 ") || w.gauge.starts_with("6 ") {
             has_heavy_lug = true;
         }
-        if w.gauge.starts_with("16 ")
-            || w.gauge.starts_with("18 ")
-            || w.gauge.starts_with("20 ")
-            || w.gauge.starts_with("22 ")
-            || w.gauge.starts_with("24 ")
-            || w.gauge.starts_with("26 ")
-            || w.gauge.starts_with("28 ")
-        {
-            has_micro_crimp = true;
-        }
     }
     for c in &bom.connectors {
-        let low = format!("{} {}", c.connector_type, c.mpn).to_ascii_lowercase();
-        if low.contains("molex") || low.contains("jst") || low.contains("micro-fit") || low.contains("mini-fit") {
-            has_micro_crimp = true;
+        match infer_termination_style(&c.connector_type, &c.mpn, &c.terminal_mpn) {
+            TerminationStyle::SolderCup => has_solder = true,
+            TerminationStyle::ScrewFerrule => has_screw = true,
+            TerminationStyle::Crimp => has_micro_crimp = true,
         }
+        let low = format!("{} {}", c.connector_type, c.mpn).to_ascii_lowercase();
         if low.contains("ring") || low.contains("lug") || low.contains("stud") || low.contains("sb50") {
             has_heavy_lug = true;
         }
@@ -67,6 +80,12 @@ fn infer_required_tools(bom: &HarnessBom) -> Vec<&'static str> {
     if has_micro_crimp {
         tools.push("Open-barrel precision crimper (e.g., Engineer PA-09 / PA-24 or Molex hand crimper) for Molex/JST pins");
         tools.push("Pin extraction tool / fine tweezers (in case a pin goes into the wrong cavity)");
+    }
+    if has_solder {
+        tools.push("Temperature-controlled soldering iron (≥60 W, chisel tip), rosin-core Sn/Cu solder & helping-hands vise (for XT60/barrel solder cups)");
+    }
+    if has_screw {
+        tools.push("Bootlace ferrule crimper + #1 Phillips/Pozidriv torque screwdriver (0.8–1.2 N·m) for screw-clamp terminal blocks");
     }
     if has_heavy_lug {
         tools.push("Heavy-duty hex/indent lug crimper (8–10 AWG) for ring lugs / Anderson SB50 contacts");
@@ -159,13 +178,43 @@ pub fn generate_build_guide_markdown(
 
     if !bom.coverings.is_empty() {
         let _ = writeln!(md, "### Protective Sleeving & Heat-Shrink Boots");
-        let _ = writeln!(md, "| Done | Segment | Covering | Color | Nominal ID (mm) | Cut Length (mm) |");
-        let _ = writeln!(md, "|---|---|---|---|---:|---:|");
+        let _ = writeln!(md, "| Done | Segment | Covering | MPN | Color | Nominal ID (mm) | Cut Length (mm) |");
+        let _ = writeln!(md, "|---|---|---|---|---|---:|---:|");
         for cov in &bom.coverings {
             let _ = writeln!(
                 md,
-                "| [ ] | `{}` | {} | {} | Ø{:.0} mm | {:.0} mm |",
-                cov.segment_id, cov.covering_kind, cov.color, cov.nominal_id_mm, cov.cut_length_mm
+                "| [ ] | `{}` | {} | {} | {} | Ø{:.0} mm | {:.0} mm |",
+                cov.segment_id,
+                cov.covering_kind,
+                if cov.mpn.is_empty() { "-" } else { cov.mpn.as_str() },
+                cov.color,
+                cov.nominal_id_mm,
+                cov.cut_length_mm
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    // List all P-clamps / mounting guides referenced by segments so Step 0 is a complete shop shopping list.
+    let mut clamp_rows: Vec<(String, String, f64, bool)> = Vec::new();
+    let mut seen_clamps_bom = BTreeSet::new();
+    for seg in segments {
+        for cs in &seg.clip_stations {
+            if seen_clamps_bom.insert(cs.tag.clone()) {
+                clamp_rows.push((cs.tag.clone(), seg.id.clone(), seg.sizing.bundle_od_mm, cs.is_strain_relief));
+            }
+        }
+    }
+    if !clamp_rows.is_empty() {
+        let _ = writeln!(md, "### P-Clamps & Strain-Relief Mounting Hardware");
+        let _ = writeln!(md, "| Done | Clip Tag | Segment | Bundle OD | Recommended Cushioned P-Clamp ID | Strain Relief |");
+        let _ = writeln!(md, "|---|---|---|---:|---:|---|");
+        for (tag, seg_id, od, sr) in clamp_rows {
+            let clamp_id = (od + 0.5).ceil().max(6.0);
+            let _ = writeln!(
+                md,
+                "| [ ] | `{tag}` | `{seg_id}` | Ø{od:.1} mm | Ø{clamp_id:.0} mm EPDM-cushioned 304 SS (e.g. McMaster 3225T / Heyco) | {} |",
+                if sr { "Yes (lock snugly)" } else { "Guide" }
             );
         }
         let _ = writeln!(md);
@@ -179,6 +228,16 @@ pub fn generate_build_guide_markdown(
         let _ = writeln!(md, "1. Print **`{file}`** at **100% / Actual Size** (turn OFF \"Fit to Page\" in your PDF viewer!).");
     } else {
         let _ = writeln!(md, "1. Export and print the 1:1 nailboard PDF at **100% / Actual Size** (turn OFF \"Fit to Page\").");
+    }
+    if let Some(f) = flat {
+        let span_w = (f.bbox_max[0] - f.bbox_min[0]).abs();
+        let span_h = (f.bbox_max[1] - f.bbox_min[1]).abs();
+        if span_w > 270.0 || span_h > 200.0 {
+            let _ = writeln!(
+                md,
+                "   - *Sheet note:* Harness footprint is **{span_w:.0} × {span_h:.0} mm** (larger than US Letter/A4). Print 1:1 on a 36″/A0 wide-format plotter **or** use PDF Reader **Poster Mode (100% tile)** and tape pages together aligning the border lines."
+            );
+        }
     }
     let _ = writeln!(
         md,
@@ -269,12 +328,36 @@ pub fn generate_build_guide_markdown(
         rows.sort_by_key(|r| r.0);
         let meta_c = netlist.connectors.get(&refdes);
         let mpn_info = meta_c.map(|c| format!(" — {} (`{}`)", c.meta.connector_type, c.meta.mpn)).unwrap_or_default();
+        let term_mpn = meta_c.and_then(|c| c.meta.terminal_mpn.as_deref()).unwrap_or("");
+        let style = meta_c
+            .map(|c| infer_termination_style(&c.meta.connector_type, &c.meta.mpn, term_mpn))
+            .unwrap_or(TerminationStyle::Crimp);
         let _ = writeln!(md, "### Connector `{refdes}`{mpn_info}");
-        let _ = writeln!(md, "- **Orientation check:** Locate the molded **Pin 1 triangle/dot** on the housing rear before inserting pins.");
-        if let Some(c) = meta_c
-            && let Some(p) = c.meta.plating
-        {
-            let _ = writeln!(md, "- **Plating check:** Use **{}** crimp contacts only (never mix Tin and Gold).", p.label());
+        match style {
+            TerminationStyle::Crimp => {
+                let _ = writeln!(md, "- **Orientation check:** Locate the molded **Pin 1 triangle/dot** on the housing rear before inserting pins.");
+                if !term_mpn.is_empty() {
+                    let _ = writeln!(md, "- **Crimp terminal:** `{term_mpn}` — insert until latch clicks, then tug-test.");
+                }
+                if let Some(c) = meta_c
+                    && let Some(p) = c.meta.plating
+                {
+                    let _ = writeln!(md, "- **Plating check:** Use **{}** crimp contacts only (never mix Tin and Gold).", p.label());
+                }
+            }
+            TerminationStyle::SolderCup => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (Solder Cup):** Pre-slide heat-shrink tubing onto each lead BEFORE soldering! Verify **+ / −** (or **Center-Positive** on DC barrels) polarity markings, tin cup & wire, solder cleanly with zero stray strands, and shrink insulation over each joint."
+                );
+            }
+            TerminationStyle::ScrewFerrule => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (Screw Clamp + Ferrule):** Crimp insulated bootlace ferrules (`{}`) onto stripped ends, insert fully into the NC/NO screw clamp cavities, and torque to **0.8–1.2 N·m** (#1 Phillips/Pozidriv).",
+                    if term_mpn.is_empty() { "per wire gauge" } else { term_mpn }
+                );
+            }
         }
         let _ = writeln!(md, "| Done | Pin # | Signal | Wire ID | Gauge | Color |");
         let _ = writeln!(md, "|---|---:|---|---|---|---|");
@@ -288,12 +371,14 @@ pub fn generate_build_guide_markdown(
     // Step 5: Bundle, Braid & Finish Breakouts on the Nailboard
     // -------------------------------------------------------------------------
     let _ = writeln!(md, "## Step 5 — Route, Braid & Seal Breakouts on the Nailboard\n");
+    let cov_by_seg: BTreeMap<&str, &crate::netlist::BomCoveringRow> =
+        bom.coverings.iter().map(|c| (c.segment_id.as_str(), c)).collect();
     for seg in segments {
-        let cov_str = seg
-            .covering
-            .as_ref()
-            .map(|c| format!("Cover with **{}** ({:.0} mm long)", c.kind.label(), seg.arc_length_mm))
-            .unwrap_or_else(|| "Bundle neatly with harness tape / zip-ties every 40–50 mm".to_string());
+        let cov_str = if let Some(bc) = cov_by_seg.get(seg.id.as_str()) {
+            format!("Cover with **{}** (Nominal ID **Ø{:.0} mm**, cut length **{:.0} mm** — matches Step 0 BOM)", bc.covering_kind, bc.nominal_id_mm, bc.cut_length_mm)
+        } else {
+            "Bundle neatly with harness tape / zip-ties every 40–50 mm".to_string()
+        };
         let dyn_warn = if seg.is_dynamic {
             format!(
                 " ⚠️ **DYNAMIC FLEX ZONE**: keep smooth bends `R >= {:.0} mm`, do NOT apply rigid adhesive heat-shrink inside the flexing middle!",
@@ -304,8 +389,8 @@ pub fn generate_build_guide_markdown(
         };
         let _ = writeln!(
             md,
-            "- [ ] **`{}`** (`{}` → `{}`): Target length **{:.1} mm**, expected OD **Ø{:.1} mm**. {cov_str}.{dyn_warn}",
-            seg.id, seg.from_node, seg.to_node, seg.arc_length_mm, seg.sizing.bundle_od_mm
+            "- [ ] **`{}`** (`{}` → `{}`): Target 3D arc **{:.1} mm**, core OD Ø{:.1} mm / covered OD **Ø{:.1} mm**. {cov_str}.{dyn_warn}",
+            seg.id, seg.from_node, seg.to_node, seg.arc_length_mm, seg.sizing.core_od_mm, seg.sizing.bundle_od_mm
         );
     }
     if let Some(f) = flat
@@ -330,9 +415,20 @@ pub fn generate_build_guide_markdown(
     }
     let _ = writeln!(
         md,
-        "2. **CRITICAL Short-Circuit Check (Smoke Prevention):** Probe between every power pin (`12V`, `24V`, `5V`, `VBAT`, `CHG+`) and every `GND` / `BATT-` pin — the meter MUST read **`OL` (Open Line / NO BEEP)**!"
+        "2. **CRITICAL Short-Circuit Check (Smoke Prevention):** Probe between every power pin (`12V`, `12V8`, `19V`, `24V`, `5V`, `VBAT`, `CHG+`) and every `GND` / `BATT-` pin — the meter MUST read **`OL` (Open Line / NO BEEP)**!"
     );
-    let _ = writeln!(md, "   - [ ] Confirmed `OL` (no shorts) between ALL power rails and ALL ground pins!\n");
+    let _ = writeln!(md, "   - [ ] Confirmed `OL` (no shorts) between ALL power rails and ALL ground pins!");
+    let _ = writeln!(
+        md,
+        "3. **Adjacent-Pin Isolation Check:** On every multi-pin connector, probe adjacent cavities (especially `CAN_H ↔ CAN_L`, `DXL ↔ 12V/GND`, and `ESTOP` leads to `GND`) — confirm **`OL`** (no whisker/solder bridges)."
+    );
+    if bom.connectors.iter().any(|c| c.refdes.to_ascii_uppercase().contains("ESTOP") || c.mpn.to_ascii_uppercase().contains("XB4")) {
+        let _ = writeln!(
+            md,
+            "4. **E-Stop NC Functional Test:** Probe across the E-Stop loop pins — MUST read **`< 1 Ω` (closed)** when released and **`OL` (open)** when the mushroom button is pressed!"
+        );
+    }
+    let _ = writeln!(md);
 
     // -------------------------------------------------------------------------
     // Step 7: Install & Route onto the Robot
@@ -342,23 +438,34 @@ pub fn generate_build_guide_markdown(
     let mut step_num = 2_usize;
     let mut seen_clips = BTreeSet::new();
     for c in &bom.connectors {
-        let _ = writeln!(
-            md,
-            "{step_num}. Mate connector **`{}`** ({}) until latch clicks home; verify at least **12–18 mm** straight wire exit before any bend.",
-            c.refdes,
-            if c.connector_type.is_empty() { "connector" } else { c.connector_type.as_str() }
-        );
+        let style = infer_termination_style(&c.connector_type, &c.mpn, &c.terminal_mpn);
+        let desc = if c.connector_type.is_empty() { "connector" } else { c.connector_type.as_str() };
+        match style {
+            TerminationStyle::ScrewFerrule => {
+                let _ = writeln!(md, "{step_num}. Land ferruled leads onto **`{}`** ({desc}) screw terminals, torque to **0.8–1.2 N·m**, and tug-test each wire.", c.refdes);
+            }
+            TerminationStyle::SolderCup => {
+                let _ = writeln!(md, "{step_num}. Mate **`{}`** ({desc}) firmly until seated; double-check **+ / −** polarity and strain-relieve exit lead.", c.refdes);
+            }
+            TerminationStyle::Crimp => {
+                let _ = writeln!(md, "{step_num}. Mate connector **`{}`** ({desc}) until latch clicks home; verify at least **8–12 mm** straight wire exit before any bend.", c.refdes);
+            }
+        }
         step_num += 1;
     }
     for seg in segments {
         for cs in &seg.clip_stations {
             if seen_clips.insert(cs.tag.clone()) {
                 let sr = if cs.is_strain_relief {
-                    " (**STRAIN-RELIEF CLAMP** — tighten snugly so cable cannot slide during motion!)"
+                    " (**STRAIN-RELIEF CLAMP** — tighten snugly so cable cannot slide!)"
                 } else {
                     " (route cleanly through guide without pinching insulation)"
                 };
-                let _ = writeln!(md, "{step_num}. Secure bundle **`{}`** at clip **`{}`** (station {:.0} mm){sr}.", seg.id, cs.tag, cs.arc_length_mm);
+                let _ = writeln!(
+                    md,
+                    "{step_num}. Secure bundle **`{}`** at clip **`{}`** (station **{:.0} mm** from `{}`){sr}.",
+                    seg.id, cs.tag, cs.arc_length_mm, seg.from_node
+                );
                 step_num += 1;
             }
         }

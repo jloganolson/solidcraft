@@ -548,7 +548,7 @@ pub fn flatten_harness(
                         tag: cs.tag.clone(),
                         pos: [pt.x, pt.y],
                         tangent: [tan.x, tan.y],
-                        station_mm: s,
+                        station_mm: cs.arc_length_mm,
                         is_strain_relief: cs.is_strain_relief,
                     }
                 })

@@ -138,21 +138,61 @@ impl LabelBox {
     }
 }
 
-/// Find a non-overlapping `(x, y)` for a text label by nudging vertically inside `[y_min, y_max]`.
-fn place_label_no_overlap(placed: &mut Vec<LabelBox>, x: f64, y: f64, width: f64, height: f64, y_min: f64, y_max: f64) -> (f64, f64) {
-    let step = (height + 2.2).max(4.2);
-    let offsets = [0.0, -step, step, -2.0 * step, 2.0 * step, -3.0 * step, 3.0 * step, -4.0 * step, 4.0 * step];
-    for dy in offsets {
+/// Find a non-overlapping `(x, y)` for a text label by searching vertically and horizontally
+/// inside `[x_min, x_max] × [y_min, y_max]` while avoiding both prior labels AND bundle geometry.
+#[allow(clippy::too_many_arguments)]
+fn place_label_no_overlap(
+    placed: &mut Vec<LabelBox>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+) -> (f64, f64) {
+    let sy = (height + 2.8).max(4.8);
+    let sx = (width * 0.45).clamp(16.0, 48.0);
+    let offsets = [
+        (0.0, 0.0),
+        (0.0, sy),
+        (0.0, -sy),
+        (0.0, 2.0 * sy),
+        (0.0, -2.0 * sy),
+        (sx, 0.0),
+        (-sx, 0.0),
+        (sx, sy),
+        (-sx, sy),
+        (sx, -sy),
+        (-sx, -sy),
+        (0.0, 3.0 * sy),
+        (0.0, -3.0 * sy),
+        (sx, 2.0 * sy),
+        (-sx, 2.0 * sy),
+        (sx, -2.0 * sy),
+        (-sx, -2.0 * sy),
+        (1.8 * sx, 0.0),
+        (-1.8 * sx, 0.0),
+        (0.0, 4.5 * sy),
+        (0.0, -4.5 * sy),
+        (1.8 * sx, 2.0 * sy),
+        (-1.8 * sx, -2.0 * sy),
+    ];
+    let hi_x = (x_max - width).max(x_min);
+    for (dx, dy) in offsets {
+        let cx = (x + dx).clamp(x_min, hi_x);
         let cy = (y + dy).clamp(y_min, y_max);
-        let cand = LabelBox::from_text(x, cy, width, height);
+        let cand = LabelBox::from_text(cx, cy, width, height);
         if !placed.iter().any(|b| b.overlaps(cand)) {
             placed.push(cand);
-            return (x, cy);
+            return (cx, cy);
         }
     }
-    let clamped_y = y.clamp(y_min, y_max);
-    placed.push(LabelBox::from_text(x, clamped_y, width, height));
-    (x, clamped_y)
+    let cx = x.clamp(x_min, hi_x);
+    let cy = y.clamp(y_min, y_max);
+    placed.push(LabelBox::from_text(cx, cy, width, height));
+    (cx, cy)
 }
 
 /// Build a validated `solidcraft_geom::paper::Scene` for a 1:1 (or scaled) factory nailboard.
@@ -260,10 +300,38 @@ pub fn build_nailboard_scene(
         groups.push(Group { object: alloc_obj(), kind: ObjectKind::ViewLabel, items });
     }
 
-    // Track placed label boxes inside the drawing zone so dense multi-branch callouts never overlap.
+    // Track placed label & geometry obstacle boxes inside the drawing zone so dense multi-branch callouts
+    // never collide with cable bundles, connector boxes, or each other.
     let mut placed_labels: Vec<LabelBox> = Vec::new();
+    let lbl_x_min = margin + 4.0;
+    let lbl_x_max = sheet_w - margin - 4.0;
     let lbl_y_min = draw_y0 - 4.0;
     let lbl_y_max = draw_y1 - 4.0;
+
+    // Pre-register every cable segment corridor as tight bounding boxes along its centerline so text dodges lines!
+    for seg in &flat.segments {
+        let half_w = (seg.bundle_od_mm * 0.5 * eff_scale).clamp(1.2, 18.0) + 2.6;
+        for piece in &seg.pieces {
+            if let FlatPiece::Line { a, b } = piece {
+                let pa = to_sheet(*a);
+                let pb = to_sheet(*b);
+                let len = ((pb.x - pa.x).powi(2) + (pb.y - pa.y).powi(2)).sqrt();
+                let steps = ((len / 14.0).ceil() as usize).clamp(2, 40);
+                for i in 0..steps {
+                    let t0 = (i as f64) / (steps as f64);
+                    let t1 = ((i + 1) as f64) / (steps as f64);
+                    let p0 = Vec2::new(pa.x + (pb.x - pa.x) * t0, pa.y + (pb.y - pa.y) * t0);
+                    let p1 = Vec2::new(pa.x + (pb.x - pa.x) * t1, pa.y + (pb.y - pa.y) * t1);
+                    placed_labels.push(LabelBox {
+                        x0: p0.x.min(p1.x) - half_w,
+                        y0: p0.y.min(p1.y) - half_w,
+                        x1: p0.x.max(p1.x) + half_w,
+                        y1: p0.y.max(p1.y) + half_w,
+                    });
+                }
+            }
+        }
+    }
 
     // 2. Connector Symbols, Breakout Nodes, and Loop Closure Markers (placed first so callouts dodge them).
     {
@@ -281,10 +349,10 @@ pub fn build_nailboard_scene(
                         pattern: None,
                     });
                     placed_labels.push(LabelBox {
-                        x0: pt.x - bw * 0.5 - 1.5,
-                        y0: pt.y - bh * 0.5 - 1.5,
-                        x1: pt.x + bw * 0.5 + 1.5,
-                        y1: pt.y + bh * 0.5 + 1.5,
+                        x0: pt.x - bw * 0.5 - 2.0,
+                        y0: pt.y - bh * 0.5 - 2.0,
+                        x1: pt.x + bw * 0.5 + 2.0,
+                        y1: pt.y + bh * 0.5 + 2.0,
                     });
                     // Pin-1 triangle/circle indicator in top-left corner of connector box.
                     if let Some(pin1) = circle_item(Vec2::new(pt.x - bw * 0.5 + 2.2, pt.y + bh * 0.5 - 2.2), 1.0, 0.35) {
@@ -292,20 +360,23 @@ pub fn build_nailboard_scene(
                     }
                     let ref_lbl = format!("{refdes} (P1)");
                     let est_ref = (ref_lbl.len() as f64) * 2.8 * 0.58;
-                    let label_x = (pt.x - bw * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_ref - 4.0).max(margin + 4.0));
+                    let label_x = (pt.x - bw * 0.5).clamp(lbl_x_min, (lbl_x_max - est_ref).max(lbl_x_min));
                     let below = node.dir[1] < -0.35;
                     if !mpn.is_empty() {
                         let est_mpn = (mpn.len() as f64) * 2.0 * 0.58;
-                        let mpn_x = (pt.x - bw * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_mpn - 4.0).max(margin + 4.0));
+                        let mpn_x = (pt.x - bw * 0.5).clamp(lbl_x_min, (lbl_x_max - est_mpn).max(lbl_x_min));
                         let (ref_y_pref, mpn_y_pref) =
-                            if below { (pt.y - bh * 0.5 - 5.2, pt.y - bh * 0.5 - 8.6) } else { (pt.y + bh * 0.5 + 6.2, pt.y + bh * 0.5 + 2.6) };
-                        let (rx, ry) = place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_y_min, lbl_y_max);
-                        let (mx, my) = place_label_no_overlap(&mut placed_labels, mpn_x, mpn_y_pref, est_mpn, 2.0, lbl_y_min, lbl_y_max);
+                            if below { (pt.y - bh * 0.5 - 5.2, pt.y - bh * 0.5 - 9.0) } else { (pt.y + bh * 0.5 + 6.5, pt.y + bh * 0.5 + 2.6) };
+                        let (rx, ry) =
+                            place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
+                        let (mx, my) =
+                            place_label_no_overlap(&mut placed_labels, mpn_x, mpn_y_pref, est_mpn, 2.0, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                         add_text(&mut node_items, &ref_lbl, Vec2::new(rx, ry), 2.8, 0.0);
                         add_text(&mut node_items, mpn, Vec2::new(mx, my), 2.0, 0.0);
                     } else {
                         let ref_y_pref = if below { pt.y - bh * 0.5 - 5.2 } else { pt.y + bh * 0.5 + 3.0 };
-                        let (rx, ry) = place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_y_min, lbl_y_max);
+                        let (rx, ry) =
+                            place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                         add_text(&mut node_items, &ref_lbl, Vec2::new(rx, ry), 2.8, 0.0);
                     }
                 }
@@ -315,8 +386,9 @@ pub fn build_nailboard_scene(
                     }
                     let b_lbl = format!("BREAKOUT {}", node.id);
                     let est_b = (b_lbl.len() as f64) * 2.1 * 0.58;
-                    let bx = (pt.x - est_b * 0.5).clamp(margin + 4.0, (sheet_w - margin - est_b - 4.0).max(margin + 4.0));
-                    let (lx, ly) = place_label_no_overlap(&mut placed_labels, bx, pt.y - 12.0, est_b, 2.1, lbl_y_min, lbl_y_max);
+                    let bx = (pt.x + 8.0).clamp(lbl_x_min, (lbl_x_max - est_b).max(lbl_x_min));
+                    let (lx, ly) =
+                        place_label_no_overlap(&mut placed_labels, bx, pt.y + 10.0, est_b, 2.1, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                     add_text(&mut node_items, &b_lbl, Vec2::new(lx, ly), 2.1, 0.0);
                 }
                 FlatNodeKind::LoopClosure { marker } => {
@@ -324,7 +396,8 @@ pub fn build_nailboard_scene(
                         node_items.push(c);
                     }
                     let est_m = (marker.len() as f64) * 2.3 * 0.58;
-                    let (lx, ly) = place_label_no_overlap(&mut placed_labels, pt.x + 4.0, pt.y - 1.0, est_m, 2.3, lbl_y_min, lbl_y_max);
+                    let (lx, ly) =
+                        place_label_no_overlap(&mut placed_labels, pt.x + 4.0, pt.y - 1.0, est_m, 2.3, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                     add_text(&mut node_items, marker, Vec2::new(lx, ly), 2.3, 0.0);
                 }
                 FlatNodeKind::Guide { label } => {
@@ -332,7 +405,8 @@ pub fn build_nailboard_scene(
                         node_items.push(c);
                     }
                     let est_g = (label.len() as f64) * 2.1 * 0.58;
-                    let (lx, ly) = place_label_no_overlap(&mut placed_labels, pt.x + 3.5, pt.y + 2.0, est_g, 2.1, lbl_y_min, lbl_y_max);
+                    let (lx, ly) =
+                        place_label_no_overlap(&mut placed_labels, pt.x + 3.5, pt.y + 2.0, est_g, 2.1, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                     add_text(&mut node_items, label, Vec2::new(lx, ly), 2.1, 0.0);
                 }
             }
@@ -435,11 +509,15 @@ pub fn build_nailboard_scene(
                 }
                 let lbl = format!("{} ({:.0} mm){}", tick.tag, tick.station_mm, if tick.is_strain_relief { " [SR]" } else { "" });
                 let est_w = (lbl.len() as f64) * 2.2 * 0.58;
-                // Place clip labels BELOW the bundle (opposite side from segment callouts above) so they never overlap!
-                let raw_x = pt.x - nx * (tick_h + 4.5) - est_w * 0.5;
-                let clamped_x = raw_x.clamp(margin + 4.0, (sheet_w - margin - est_w - 4.0).max(margin + 4.0));
-                let lbl_y = pt.y - ny * (tick_h + 5.5) - 2.0;
-                let (lx, ly) = place_label_no_overlap(&mut placed_labels, clamped_x, lbl_y, est_w, 2.2, lbl_y_min, lbl_y_max);
+                // Place clip labels cleanly clear of both horizontal AND vertical bundle walls!
+                let (raw_x, lbl_y) = if ty.abs() > 0.6 {
+                    (pt.x + tick_h + 4.5, pt.y - 1.0)
+                } else {
+                    (pt.x - est_w * 0.5, pt.y - (tick_h + 6.5))
+                };
+                let clamped_x = raw_x.clamp(lbl_x_min, (lbl_x_max - est_w).max(lbl_x_min));
+                let (lx, ly) =
+                    place_label_no_overlap(&mut placed_labels, clamped_x, lbl_y, est_w, 2.2, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                 add_text(&mut dim_items, &lbl, Vec2::new(lx, ly), 2.2, 0.0);
             }
 
@@ -462,16 +540,17 @@ pub fn build_nailboard_scene(
             let est_w = (callout.len() as f64) * font_h * 0.58;
             let (raw_x, text_y) = if ty.abs() > 0.25 {
                 // Diagonal / vertical branch: place cleanly to the right (or left if pointing left) of the bundle wall.
-                if tx < -0.25 { (mp.x - est_w - half_w - 8.5, mp.y - 1.0) } else { (mp.x + half_w + 8.5, mp.y - 1.0) }
+                if tx < -0.25 { (mp.x - est_w - half_w - 10.0, mp.y - 1.0) } else { (mp.x + half_w + 10.0, mp.y - 1.0) }
             } else if seg.clip_ticks.is_empty() && seg.arc_length_mm * eff_scale < 120.0 {
-                // Short clip-free horizontal leg: place cleanly BELOW the bundle.
-                (mp.x - est_w * 0.5 + 10.0, mp.y - ny.abs() * (half_w + 7.5) - 6.5)
+                // Short clip-free horizontal leg: place cleanly ABOVE the bundle.
+                (mp.x - est_w * 0.5, mp.y + ny.abs() * (half_w + 8.0) + 2.0)
             } else {
                 // Horizontal trunk: center cleanly ABOVE the bundle walls + covering sheath.
-                (mp.x - est_w * 0.5, mp.y + ny.abs() * (half_w + 6.5) + 1.5)
+                (mp.x - est_w * 0.5, mp.y + ny.abs() * (half_w + 7.5) + 2.0)
             };
-            let clamped_x = raw_x.clamp(margin + 4.0, (sheet_w - margin - est_w - 4.0).max(margin + 4.0));
-            let (lx, ly) = place_label_no_overlap(&mut placed_labels, clamped_x, text_y, est_w, font_h, lbl_y_min, lbl_y_max);
+            let clamped_x = raw_x.clamp(lbl_x_min, (lbl_x_max - est_w).max(lbl_x_min));
+            let (lx, ly) =
+                place_label_no_overlap(&mut placed_labels, clamped_x, text_y, est_w, font_h, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
             add_text(&mut dim_items, &callout, Vec2::new(lx, ly), font_h, 0.0);
         }
 
@@ -565,8 +644,8 @@ pub fn build_nailboard_scene(
         if let Some(it) = line_item(Vec2::new(conn_x0, hdr_y), Vec2::new(conn_x0 + conn_w, hdr_y), 0.3, None) {
             items.push(it);
         }
-        let cols = [0.0_f64, 0.30, 0.70, 0.86];
-        let headers = ["REFDES", "MPN / TYPE", "PINS", "PLATE"];
+        let cols = [0.0_f64, 0.24, 0.50, 0.76, 0.87];
+        let headers = ["REFDES", "HOUSING MPN", "TERM MPN", "PINS", "PLATE"];
         for (i, h) in headers.iter().enumerate() {
             let cx = conn_x0 + conn_w * cols[i];
             if i > 0
@@ -587,10 +666,11 @@ pub fn build_nailboard_scene(
                 items.push(it);
             }
             let desc = if !c.mpn.is_empty() { c.mpn.clone() } else { c.connector_type.clone() };
-            let cells = [c.refdes.clone(), desc, format!("{}/{}", c.populated_pins, c.pincount), c.plating.clone()];
+            let term = if !c.terminal_mpn.is_empty() { c.terminal_mpn.clone() } else { "-".to_string() };
+            let cells = [c.refdes.clone(), desc, term, format!("{}/{}", c.populated_pins, c.pincount), c.plating.clone()];
             for (ci, text) in cells.iter().enumerate() {
                 let cx = conn_x0 + conn_w * cols[ci];
-                add_text(&mut items, text, Vec2::new(cx + 1.5, next_y + 1.5), 2.0, 0.0);
+                add_text(&mut items, text, Vec2::new(cx + 1.5, next_y + 1.5), 1.9, 0.0);
             }
         }
         groups.push(Group { object: alloc_obj(), kind: ObjectKind::PartsList, items });
@@ -611,7 +691,7 @@ pub fn build_nailboard_scene(
         let notes = [
             "1. WORKMANSHIP: Manufacture & inspect per IPC/WHMA-A-620 Class 2. RoHS/REACH compliant.",
             "2. TOLERANCES: Overall & branch lengths +/- 5.0 mm (+10/-0 mm on dynamic fold spans).",
-            "3. TESTING: 100% electrical continuity, pin-out, and hipotting/short check prior to shipment.",
+            "3. TESTING: 100% continuity (<1 ohm), pin-out, and adjacent-pin / power-to-GND isolation (OL).",
             "4. PLATING: Match contact plating across all mated pairs (NO Tin-to-Gold mixing).",
             "5. LABELS: Print heat-shrink markers at both ends of every wire/bundle per From-To table.",
             "6. SLEEVING: Install PET braid & heat-shrink boots BEFORE crimping second connector end.",
