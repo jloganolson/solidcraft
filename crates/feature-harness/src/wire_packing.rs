@@ -9,7 +9,7 @@
 //!   subdivision for clean fan-out retraction and peelable hollow sheathing sleeves.
 
 use std::collections::BTreeMap;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
@@ -737,15 +737,76 @@ fn resolve_lay_mode(
     WireLayMode::Parallel
 }
 
-/// Safe helical pitch (mm) that guarantees helix curvature never violates `req_bend_r_mm`.
-fn safe_helix_pitch_mm(nominal_pitch_mm: f64, radial_offset_mm: f64, req_bend_r_mm: f64) -> f64 {
-    let rho = radial_offset_mm.abs();
-    if !(rho > 1e-4) {
-        return nominal_pitch_mm;
+/// Safe helical/braid pitch (mm) that accounts for BOTH `n_half` over-under radial weave
+/// curvature (`k_weave^2 * amp`) AND underlying segment spine curvature (`1 / spine_min_r_mm`),
+/// returning `None` if the segment is already too tightly curved to safely twist/braid.
+#[allow(clippy::too_many_arguments)]
+fn safe_lay_pitch_mm(
+    lay: WireLayMode,
+    nominal_pitch_mm: f64,
+    base_rho_mm: f64,
+    r_pack_mm: f64,
+    wire_r_mm: f64,
+    total_in_seg: usize,
+    req_bend_r_mm: f64,
+    spine_min_r_mm: f64,
+) -> Option<f64> {
+    if lay == WireLayMode::Parallel || lay == WireLayMode::Auto || total_in_seg <= 1 {
+        return None;
     }
-    let r_target = (req_bend_r_mm * 1.25).max(rho * 4.5);
-    let min_pitch = TAU * (rho * (r_target - rho).max(rho)).sqrt();
-    nominal_pitch_mm.max(min_pitch)
+    let k_allow = 1.0 / (req_bend_r_mm * 1.45).max(1.0);
+    let k_spine = if spine_min_r_mm.is_finite() && spine_min_r_mm > 1e-3 { 1.0 / spine_min_r_mm } else { 0.0 };
+    let k_budget = k_allow - k_spine;
+    if !(k_budget > 1e-4) {
+        return None;
+    }
+    let a_eff = match lay {
+        WireLayMode::Twisted => base_rho_mm.max(0.25),
+        WireLayMode::Braided => {
+            let n_half = (total_in_seg.div_ceil(2)).max(1) as f64;
+            let k_weave = n_half.min(3.0);
+            let ring_rho = base_rho_mm.max(r_pack_mm * 0.55).max(wire_r_mm + 0.2);
+            let amp = (wire_r_mm * 0.65 + 0.08).min(r_pack_mm * 0.35);
+            let rho_max = ring_rho + amp;
+            rho_max + amp * (k_weave * k_weave + 2.0 * k_weave)
+        }
+        WireLayMode::Auto | WireLayMode::Parallel => return None,
+    };
+    let omega_max = (k_budget / a_eff.max(0.1)).sqrt();
+    if !(omega_max > 1e-6) {
+        return None;
+    }
+    let min_pitch = TAU / omega_max;
+    Some(nominal_pitch_mm.max(min_pitch))
+}
+
+/// 3-pass constant-radius box smoothing (`C^2` cubic B-spline low-pass filter) with clamped-edge
+/// padding over a 1D uniform sample grid `(u, v)`. Applied strictly to the trunk packed-slot profile
+/// BEFORE analytical `smoothstep` port fan-out so pin cavities retain exact zero entry slope while
+/// rapid 7–12 mm multi-breakout slot shifts glide smoothly at `R >= 4 * R_req`.
+fn smooth_uv_grid_c2(grid: &mut [(f64, f64)], half_radius_steps: usize) {
+    let n = grid.len();
+    if n < 3 || half_radius_steps == 0 {
+        return;
+    }
+    let mut tmp = vec![(0.0_f64, 0.0_f64); n];
+    let inv = 1.0 / ((2 * half_radius_steps + 1) as f64);
+    for _pass in 0..3 {
+        for (i, slot) in tmp.iter_mut().enumerate() {
+            let mut su = 0.0_f64;
+            let mut sv = 0.0_f64;
+            let i_isize = i as isize;
+            let r_isize = half_radius_steps as isize;
+            let max_idx = (n - 1) as isize;
+            for d in -r_isize..=r_isize {
+                let idx = (i_isize + d).clamp(0, max_idx) as usize;
+                su += grid[idx].0;
+                sv += grid[idx].1;
+            }
+            *slot = (su * inv, sv * inv);
+        }
+        grid.copy_from_slice(&tmp);
+    }
 }
 
 fn routed_wire_id(rw: &RoutedWire) -> String {
@@ -884,27 +945,25 @@ fn eval_slot_at_s(
         }
         WireLayMode::Braided => {
             // True over-under opposing-helix weave: alternating CW (+1) and CCW (-1) strands
-            // smoothly entering the weave with exact monotonic phase `alpha = omega * S(s)`!
+            // smoothly entering the weave from their natural packed azimuth `base_phi` (zero
+            // sudden azimuthal spin at `active_s0`/`active_s1`!) with exact monotonic phase.
             let dir_sign = if slot_idx.is_multiple_of(2) { 1.0 } else { -1.0 };
             let n_half = (total_wires.div_ceil(2)).max(1) as f64;
-            let base_phi = base_v.atan2(base_u);
-            let ring_phi = if total_wires >= 3 {
-                let ring_idx = (slot_idx / 2) as f64;
-                let base_ang = TAU * ring_idx / n_half;
-                if slot_idx.is_multiple_of(2) { base_ang } else { base_ang + PI / n_half }
-            } else {
-                base_phi
-            };
-            let phi0 = base_phi + (ring_phi - base_phi) * w_vel;
+            let k_weave = n_half.min(3.0);
             let base_rho = base_u.hypot(base_v);
-            let ring_rho = base_rho.max(r_pack_mm * 0.55).max(wire_r_mm + 0.2);
+            let phi0 = if base_rho > 0.15 {
+                base_v.atan2(base_u)
+            } else {
+                TAU * ((slot_idx as f64) / (total_wires.max(1) as f64))
+            };
+            let ring_rho = base_rho.max((r_pack_mm * 0.45).min(base_rho + 1.5)).max(wire_r_mm * 0.55 + 0.15);
             let rho_nom = base_rho + (ring_rho - base_rho) * w_vel;
-            let amp = (wire_r_mm + 0.12) * w_vel;
+            let amp = (wire_r_mm * 0.60 + 0.08).min(r_pack_mm * 0.32) * w_vel;
             let theta = phi0 + dir_sign * alpha;
             let dtheta = dir_sign * dalpha;
-            let weave_phase = n_half * alpha;
+            let weave_phase = k_weave * alpha;
             let rho = (rho_nom + dir_sign * amp * weave_phase.sin()).max(0.15);
-            let drho = dir_sign * amp * n_half * weave_phase.cos() * dalpha;
+            let drho = dir_sign * amp * k_weave * weave_phase.cos() * dalpha;
             let (st, ct) = theta.sin_cos();
             let u = rho * ct;
             let v = rho * st;
@@ -1018,11 +1077,17 @@ pub fn solve_individual_wire_paths(
         }
 
         // Effective bend multiplier & dominant lay mode for this wire.
-        let mut min_bend_factor = 4.0_f64;
+        // Respect explicit user `min_bend_factor` (e.g. `2.0–2.5` for flexible fine-strand silicone
+        // 8 AWG cables) instead of forcing a hardcoded 4.0× floor!
+        let mut min_bend_factor_opt: Option<f64> = None;
         let mut wire_lay = WireLayMode::Parallel;
         for &(seg, _) in &oriented_segs {
-            let f = if seg.sizing.bundle_od_mm > 1e-3 { (seg.required_bend_radius_mm / seg.sizing.bundle_od_mm).clamp(3.0, 10.0) } else { 5.0 };
-            min_bend_factor = min_bend_factor.max(f);
+            let f = if seg.sizing.bundle_od_mm > 1e-3 {
+                (seg.required_bend_radius_mm / seg.sizing.bundle_od_mm).clamp(1.5, 10.0)
+            } else {
+                4.0
+            };
+            min_bend_factor_opt = Some(min_bend_factor_opt.map_or(f, |cur| cur.max(f)));
             let sl = seg_lay.get(seg.id.as_str()).copied().unwrap_or(WireLayMode::Parallel);
             if sl == WireLayMode::Braided {
                 wire_lay = WireLayMode::Braided;
@@ -1030,6 +1095,7 @@ pub fn solve_individual_wire_paths(
                 wire_lay = WireLayMode::Twisted;
             }
         }
+        let min_bend_factor = min_bend_factor_opt.unwrap_or(4.0);
         let required_bend_radius_mm = (min_bend_factor * od_mm).max(od_mm * 0.5 + 0.5);
 
         // Fast exact path for single-wire direct segment centered at port (zero offset, zero twist).
@@ -1155,8 +1221,6 @@ pub fn solve_individual_wire_paths(
             pitch: f64,
             active_s0: f64,
             active_s1: f64,
-            half_blend_start: f64,
-            half_blend_end: f64,
         }
 
         let mut seg_infos: Vec<WireSegInfo<'_>> = Vec::with_capacity(oriented_segs.len());
@@ -1178,38 +1242,48 @@ pub fn solve_individual_wire_paths(
             let (slot_idx, base_u, base_v) = pk
                 .and_then(|p| p.slots.iter().enumerate().find(|(_, s)| s.wire_id == wid).map(|(i, s)| (i, s.u_mm, s.v_mm)))
                 .unwrap_or((0, 0.0, 0.0));
-            let lay = seg_lay.get(seg.id.as_str()).copied().unwrap_or(WireLayMode::Parallel);
+            let raw_lay = seg_lay.get(seg.id.as_str()).copied().unwrap_or(WireLayMode::Parallel);
 
-            let nominal_pitch = match lay {
+            let half_blend_start = if seg_idx > 0 { 14.0_f64.min(seg_len * 0.25) } else { 0.0 };
+            let half_blend_end = if seg_idx + 1 < n_segs { 14.0_f64.min(seg_len * 0.25) } else { 0.0 };
+            let win_g0 = global_s_min.max(g_start + half_blend_start);
+            let win_g1 = global_s_max.min(g_end - half_blend_end);
+            let active_s0 = (win_g0 - g_start).clamp(0.0, seg_len);
+            let active_s1 = (win_g1 - g_start).clamp(active_s0, seg_len);
+            let active_len = active_s1 - active_s0;
+
+            let nominal_pitch = match raw_lay {
                 WireLayMode::Twisted if total_in_seg <= 2 => 26.0,
                 WireLayMode::Twisted => 64.0,
                 WireLayMode::Braided => 54.0,
                 _ => 100.0,
             };
-            let rho_eff = if lay == WireLayMode::Braided {
-                base_u.hypot(base_v).max(r_pack * 0.65) + wire_r + 0.15
-            } else {
-                base_u.hypot(base_v)
+            let base_rho = base_u.hypot(base_v);
+            let (lay, pitch) = match safe_lay_pitch_mm(
+                raw_lay,
+                nominal_pitch,
+                base_rho,
+                r_pack,
+                wire_r,
+                total_in_seg,
+                required_bend_radius_mm,
+                seg.bend_cert.min_radius_mm,
+            ) {
+                Some(p_safe) if active_len > 20.0 => {
+                    let fade = 24.0_f64.min(active_len * 0.35);
+                    let s_eff_total = (active_len - fade).max(0.0);
+                    if s_eff_total >= p_safe {
+                        // Quantize strictly to integer full turns (`>= 1`) so twist/braid delta
+                        // returns to exact `(0, 0)` with zero derivative at BOTH ends of the span!
+                        let n_turns = (s_eff_total / p_safe).floor().max(1.0);
+                        let exact_pitch = s_eff_total / n_turns;
+                        (raw_lay, exact_pitch)
+                    } else {
+                        (WireLayMode::Parallel, 100.0)
+                    }
+                }
+                _ => (WireLayMode::Parallel, 100.0),
             };
-            let pitch = safe_helix_pitch_mm(nominal_pitch, rho_eff, required_bend_radius_mm * 1.35);
-
-            let half_blend_start = if seg_idx > 0 {
-                let prev_len = frame_tables.get(oriented_segs[seg_idx - 1].0.id.as_str()).map_or(0.0, |t| t.total_len);
-                14.0_f64.min(seg_len * 0.35).min(prev_len * 0.35)
-            } else {
-                0.0
-            };
-            let half_blend_end = if seg_idx + 1 < n_segs {
-                let next_len = frame_tables.get(oriented_segs[seg_idx + 1].0.id.as_str()).map_or(0.0, |t| t.total_len);
-                14.0_f64.min(seg_len * 0.35).min(next_len * 0.35)
-            } else {
-                0.0
-            };
-
-            let win_g0 = global_s_min.max(g_start + half_blend_start);
-            let win_g1 = global_s_max.min(g_end - half_blend_end);
-            let active_s0 = (win_g0 - g_start).clamp(0.0, seg_len);
-            let active_s1 = (win_g1 - g_start).clamp(active_s0, seg_len);
 
             let start_tangent_travel = if forward { seg.start_tangent } else { seg.end_tangent * -1.0 };
             let end_tangent_travel = if forward { seg.end_tangent } else { seg.start_tangent * -1.0 };
@@ -1230,76 +1304,108 @@ pub fn solve_individual_wire_paths(
                 pitch,
                 active_s0,
                 active_s1,
-                half_blend_start,
-                half_blend_end,
             });
         }
 
-        let eval_seg_slot_vec = |info: &WireSegInfo<'_>, s_travel: f64| -> Vec3 {
-            let st = s_travel.clamp(0.0, info.seg_len);
-            let s_raw = if info.forward { st } else { info.seg_len - st };
-            let fr = info.table.eval(s_raw);
+        // Build globally C^2-smoothed base lateral offset `(u_glob(s), v_glob(s))` in `global_frames`
+        // across `[eff_start_stub, total_spine_len - eff_end_stub]`. This eliminates straight-trunk
+        // slot-teleport S-jogs across rapid 7–12 mm breakout combs while keeping pin cavities 100%
+        // exact at both ends and exact zero-overlap packed slots inside long trunks!
+        let s_lo = eff_start_stub;
+        let s_hi = (total_spine_len - eff_end_stub).max(s_lo);
+        let mid_span = (s_hi - s_lo).max(0.0);
+        let grid_step_mm = 1.0_f64;
+        let n_grid = ((mid_span / grid_step_mm).ceil() as usize).clamp(2, 4096);
+        let actual_step = if n_grid > 0 { mid_span / (n_grid as f64) } else { 1.0 };
+
+        let mut base_uv_grid: Vec<(f64, f64)> = Vec::with_capacity(n_grid + 1);
+        for k in 0..=n_grid {
+            let s = s_lo + actual_step * (k as f64);
+            let fg = global_frames.eval(s);
+            let idx = seg_infos.partition_point(|si| si.g_end < s).min(seg_infos.len().saturating_sub(1));
+            let sv = if let Some(cur) = seg_infos.get(idx) {
+                let st = (s - cur.g_start).clamp(0.0, cur.seg_len);
+                let s_raw = if cur.forward { st } else { cur.seg_len - st };
+                let fr = cur.table.eval(s_raw);
+                fr.n * cur.base_u + fr.b * cur.base_v
+            } else {
+                Vec3::ZERO
+            };
+            base_uv_grid.push((sv.dot(fg.n), sv.dot(fg.b)));
+        }
+
+        let max_r_pack = seg_infos.iter().map(|si| si.r_pack).fold(wire_r, f64::max);
+        let delta_slot = (2.0 * max_r_pack).max(2.0);
+        let l_smooth = (6.0 * delta_slot * required_bend_radius_mm * 1.6).sqrt().clamp(20.0, 72.0);
+        let half_rad_steps = if actual_step > 1e-4 { ((l_smooth / 3.0) / actual_step).round() as usize } else { 0 };
+        smooth_uv_grid_c2(&mut base_uv_grid, half_rad_steps);
+
+        let eval_slot_uv_smooth = |s: f64| -> (f64, f64) {
+            if !(mid_span > 1e-4) {
+                return (start_pin_u, start_pin_v);
+            }
+            let fidx = ((s - s_lo) / actual_step).clamp(0.0, n_grid as f64);
+            let i0 = (fidx.floor() as usize).min(n_grid.saturating_sub(1));
+            let i1 = (i0 + 1).min(n_grid);
+            let frac = (fidx - (i0 as f64)).clamp(0.0, 1.0);
+            let (u0, v0) = base_uv_grid[i0];
+            let (u1, v1) = base_uv_grid[i1];
+            (u0 + (u1 - u0) * frac, v0 + (v1 - v0) * frac)
+        };
+
+        // Evaluate pure twist/braid delta vector relative to the segment's untwisted base slot.
+        // Guaranteed `(0, 0)` with zero derivative at both ends of `[active_s0, active_s1]`.
+        let eval_lay_delta_vec = |s: f64| -> Vec3 {
+            let idx = seg_infos.partition_point(|si| si.g_end < s).min(seg_infos.len().saturating_sub(1));
+            let Some(cur) = seg_infos.get(idx) else { return Vec3::ZERO };
+            if cur.lay == WireLayMode::Parallel || cur.total_in_seg <= 1 {
+                return Vec3::ZERO;
+            }
+            let st = (s - cur.g_start).clamp(0.0, cur.seg_len);
+            if st <= cur.active_s0 || st >= cur.active_s1 {
+                return Vec3::ZERO;
+            }
+            let s_raw = if cur.forward { st } else { cur.seg_len - st };
+            let fr = cur.table.eval(s_raw);
             let (u, v, _, _) = eval_slot_at_s(
-                info.base_u,
-                info.base_v,
-                info.slot_idx,
-                info.total_in_seg,
-                info.lay,
-                info.pitch,
+                cur.base_u,
+                cur.base_v,
+                cur.slot_idx,
+                cur.total_in_seg,
+                cur.lay,
+                cur.pitch,
                 st,
-                info.active_s0,
-                info.active_s1,
+                cur.active_s0,
+                cur.active_s1,
                 wire_r,
-                info.r_pack,
+                cur.r_pack,
             );
-            fr.n * u + fr.b * v
+            fr.n * (u - cur.base_u) + fr.b * (v - cur.base_v)
         };
 
         let eval_wire_pos = |s_glob: f64| -> Vec3 {
             let s = s_glob.clamp(0.0, total_spine_len);
             let fg = global_frames.eval(s);
-            let pin_start_off = fg.n * start_pin_u + fg.b * start_pin_v + fg.t * start_pin_ax;
-            let pin_end_off = fg.n * end_pin_u + fg.b * end_pin_v + fg.t * end_pin_ax;
-
             if s <= eff_start_stub {
-                return fg.pos + pin_start_off;
+                return fg.pos + fg.n * start_pin_u + fg.b * start_pin_v + fg.t * start_pin_ax;
             }
             if s >= total_spine_len - eff_end_stub {
-                return fg.pos + pin_end_off;
+                return fg.pos + fg.n * end_pin_u + fg.b * end_pin_v + fg.t * end_pin_ax;
             }
 
-            // Locate active segment & smoothly cross-fade slot vectors across segment boundaries.
-            let idx = seg_infos.partition_point(|si| si.g_end < s).min(seg_infos.len().saturating_sub(1));
-            let mut slot_vec = if let Some(cur) = seg_infos.get(idx) {
-                let mut sv = eval_seg_slot_vec(cur, s - cur.g_start);
-                if cur.half_blend_start > 1e-4 && s - cur.g_start < cur.half_blend_start && idx > 0 {
-                    let prev = &seg_infos[idx - 1];
-                    let prev_sv = eval_seg_slot_vec(prev, prev.seg_len);
-                    let alpha = smoothstep((s - (cur.g_start - cur.half_blend_start)) / (2.0 * cur.half_blend_start));
-                    sv = prev_sv * (1.0 - alpha) + sv * alpha;
-                } else if cur.half_blend_end > 1e-4 && cur.g_end - s < cur.half_blend_end && idx + 1 < seg_infos.len() {
-                    let next = &seg_infos[idx + 1];
-                    let next_sv = eval_seg_slot_vec(next, 0.0);
-                    let alpha = smoothstep((s - (cur.g_end - cur.half_blend_end)) / (2.0 * cur.half_blend_end));
-                    sv = sv * (1.0 - alpha) + next_sv * alpha;
-                }
-                sv
-            } else {
-                Vec3::ZERO
-            };
-            // Keep slot offset strictly orthogonal to global spine tangent.
-            slot_vec -= fg.t * slot_vec.dot(fg.t);
-
-            let off = if s < global_s_min && fan_start_mm > 1e-4 {
+            let (su, sv) = eval_slot_uv_smooth(s);
+            let (bu, bv, ax) = if s < global_s_min && fan_start_mm > 1e-4 {
                 let w = smoothstep((s - eff_start_stub) / fan_start_mm);
-                pin_start_off * (1.0 - w) + slot_vec * w
+                (start_pin_u * (1.0 - w) + su * w, start_pin_v * (1.0 - w) + sv * w, start_pin_ax * (1.0 - w))
             } else if s > global_s_max && fan_end_mm > 1e-4 {
                 let w = smoothstep((total_spine_len - eff_end_stub - s) / fan_end_mm);
-                pin_end_off * (1.0 - w) + slot_vec * w
+                (end_pin_u * (1.0 - w) + su * w, end_pin_v * (1.0 - w) + sv * w, end_pin_ax * (1.0 - w))
             } else {
-                slot_vec
+                (su, sv, 0.0)
             };
-            fg.pos + off
+            let mut lay_vec = eval_lay_delta_vec(s);
+            lay_vec -= fg.t * lay_vec.dot(fg.t);
+            fg.pos + fg.n * bu + fg.b * bv + fg.t * ax + lay_vec
         };
 
         // Detect any unblended C0 segment-to-segment corners (`t_in · t_out < 0.85`, e.g. a straight
@@ -1324,13 +1430,16 @@ pub fn solve_individual_wire_paths(
             let r_arc = (required_bend_radius_mm * 1.45).min(b.seg_len * 0.35);
             let cut_back = r_arc.min(a.seg_len * 0.55).min((s_corner - eff_start_stub).max(0.0));
             let s_a = (s_corner - cut_back).max(eff_start_stub);
-            if dot < 0.0
-                && let Some(n_turn) = (t_out - t_in * dot).normalized()
-            {
-                // Acute / overhead arch (> 90° turn): insert a smooth 90° quarter-circle crown
+            if dot < 0.0 {
+                // Acute / overhead arch / 180° reversal (`dot ≈ -1.0`): insert a smooth 90° crown
                 // leaving `(p_a, t_in)` to `(p_a + (t_in + n_turn)*r_arc, n_turn)` and rejoin `b`
-                // once downstream along `n_turn`.
+                // downstream along `n_turn` (with deterministic fallback when `t_out ≈ -t_in`).
                 let p_a = if s_a <= eff_start_stub + 1e-4 { p_start_stub } else { eval_wire_pos(s_a) };
+                let chord_fwd = eval_wire_pos((s_corner + 12.0).min(b.g_end)) - p_a;
+                let n_turn = (t_out - t_in * dot)
+                    .normalized()
+                    .or_else(|| (chord_fwd - t_in * chord_fwd.dot(t_in)).normalized())
+                    .unwrap_or_else(|| canonical_normal_frame(t_in).0);
                 let p_apex = p_a + (t_in + n_turn) * r_arc;
                 let mut s_b = (s_corner + r_arc * 2.5).min(b.g_end - eff_end_stub.min(b.seg_len * 0.25));
                 let mut probe = s_corner + 4.0;
@@ -1350,8 +1459,6 @@ pub fn solve_individual_wire_paths(
         }
 
         // Build adaptive station grid covering `[eff_start_stub, total_spine_len - eff_end_stub]`.
-        let s_lo = eff_start_stub;
-        let s_hi = (total_spine_len - eff_end_stub).max(s_lo);
         let mut s_stations: Vec<f64> = Vec::new();
         s_stations.push(s_lo);
         for info in &seg_infos {
@@ -1839,5 +1946,360 @@ mod tests {
         assert_eq!(eval_wires.len(), 4);
         let viols = check_individual_wire_bends(&eval_wires, None);
         assert!(viols.is_empty(), "overhead arch wires must clear bend DRC: {viols:#?}");
+    }
+
+    #[test]
+    fn collinear_multi_breakout_comb_has_zero_slot_teleport_jogs() {
+        // 12 mixed-gauge wires entering a straight trunk with 7 breakouts spaced 8-10 mm apart
+        // (matching V2 Base `BRK_POSY_1..7`), dropping 1 wire at each breakout.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "P_SRC".into(),
+            ResolvedNode {
+                id: "P_SRC".into(),
+                position: Vec3::new(0.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_SRC".into(),
+                    exit_dir: Vec3::X,
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 0.0,
+                    connector_id: Some("molex_minifit_bmi_12p".into()),
+                    pad_normal: None,
+                },
+            },
+        );
+        let brk_xs = [45.0, 53.0, 62.0, 70.0, 79.0, 88.0, 97.0];
+        for (i, &x) in brk_xs.iter().enumerate() {
+            nodes.insert(
+                format!("BRK_{}", i + 1),
+                ResolvedNode {
+                    id: format!("BRK_{}", i + 1),
+                    position: Vec3::new(x, 0.0, 0.0),
+                    kind: ResolvedNodeKind::Branch { tangent: Some(Vec3::X) },
+                },
+            );
+            nodes.insert(
+                format!("P_TAP_{}", i + 1),
+                ResolvedNode {
+                    id: format!("P_TAP_{}", i + 1),
+                    position: Vec3::new(x + 36.0, 42.0, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: format!("J_TAP_{}", i + 1),
+                        exit_dir: Vec3::new(0.0, -1.0, 0.0),
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 0.0,
+                        connector_id: Some("kf301_2p_5mm".into()),
+                        pad_normal: None,
+                    },
+                },
+            );
+        }
+        nodes.insert(
+            "P_END".into(),
+            ResolvedNode {
+                id: "P_END".into(),
+                position: Vec3::new(165.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_END".into(),
+                    exit_dir: Vec3::new(-1.0, 0.0, 0.0),
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 0.0,
+                    connector_id: Some("molex_microfit_3_0_8p".into()),
+                    pad_normal: None,
+                },
+            },
+        );
+
+        let mut net = HarnessNetlist::default();
+        net.connectors.insert(
+            "J_SRC".into(),
+            LogicalConnector {
+                refdes: "J_SRC".into(),
+                meta: ConnectorMeta { connector_type: "Molex Mini-Fit BMI 12P".into(), pincount: 12, ..Default::default() },
+            },
+        );
+        net.connectors.insert(
+            "J_END".into(),
+            LogicalConnector {
+                refdes: "J_END".into(),
+                meta: ConnectorMeta { connector_type: "Molex Micro-Fit 8P".into(), pincount: 8, ..Default::default() },
+            },
+        );
+        for i in 1..=7 {
+            let rd = format!("J_TAP_{i}");
+            net.connectors.insert(
+                rd.clone(),
+                LogicalConnector { refdes: rd, meta: ConnectorMeta { connector_type: "KF301 2P".into(), pincount: 2, ..Default::default() } },
+            );
+        }
+
+        let mut seg_edges: Vec<(String, String, String)> = Vec::new();
+        let mut seg_inputs: Vec<SegmentInput> = Vec::new();
+        let mut lay_modes = BTreeMap::new();
+        let mut prev_node = "P_SRC".to_string();
+        for i in 1..=7 {
+            let brk = format!("BRK_{i}");
+            let sid = format!("seg_trunk_{i}");
+            seg_edges.push((sid.clone(), prev_node.clone(), brk.clone()));
+            lay_modes.insert(sid.clone(), WireLayMode::Parallel);
+            seg_inputs.push(SegmentInput {
+                id: sid,
+                from_node: prev_node,
+                to_node: brk.clone(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(9.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            });
+            let tap_sid = format!("seg_tap_{i}");
+            let tap_node = format!("P_TAP_{i}");
+            seg_edges.push((tap_sid.clone(), brk.clone(), tap_node.clone()));
+            lay_modes.insert(tap_sid.clone(), WireLayMode::Parallel);
+            seg_inputs.push(SegmentInput {
+                id: tap_sid,
+                from_node: brk.clone(),
+                to_node: tap_node,
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(3.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            });
+            prev_node = brk;
+        }
+        seg_edges.push(("seg_trunk_end".into(), prev_node.clone(), "P_END".into()));
+        lay_modes.insert("seg_trunk_end".into(), WireLayMode::Parallel);
+        seg_inputs.push(SegmentInput {
+            id: "seg_trunk_end".into(),
+            from_node: prev_node,
+            to_node: "P_END".into(),
+            clips: vec![],
+            waypoints: vec![],
+            wires: vec![],
+            fallback_od_mm: Some(7.0),
+            covering: None,
+            slack_fraction: 0.05,
+            extra_length_mm: 0.0,
+            is_dynamic: false,
+            min_bend_factor: 4.0,
+            min_bend_radius_floor_mm: None,
+            packing_factor_override: None,
+        });
+
+        for i in 1..=12_u32 {
+            let cid = format!("W_{i}");
+            let gauge = if i <= 4 { WireGauge::Awg(14) } else if i <= 8 { WireGauge::Awg(18) } else { WireGauge::Awg(22) };
+            net.cables.insert(
+                cid.clone(),
+                LogicalCable {
+                    id: cid.clone(),
+                    gauge,
+                    insulation: InsulationType::Silicone,
+                    declared_length_m: None,
+                    wirecount: 1,
+                    wires: vec![LogicalWire { index: 1, color: "RD".into(), gauge, insulation: InsulationType::Silicone, od_override_mm: None, shielded: false }],
+                    shield: false,
+                    cable_type: String::new(),
+                    mpn: String::new(),
+                    notes: String::new(),
+                },
+            );
+            let (to_rd, to_pin) = if i <= 7 { (format!("J_TAP_{i}"), 1) } else { ("J_END".into(), i - 7) };
+            net.connections.push(NetConnection { from_refdes: "J_SRC".into(), from_pin: i, cable_id: cid, wire_index: 1, to_refdes: to_rd, to_pin });
+        }
+
+        let mut port_nodes = BTreeMap::new();
+        port_nodes.insert("J_SRC".into(), "P_SRC".into());
+        port_nodes.insert("J_END".into(), "P_END".into());
+        for i in 1..=7 {
+            port_nodes.insert(format!("J_TAP_{i}"), format!("P_TAP_{i}"));
+        }
+        let (routed, _) = assign_wires_to_segments(&net, &port_nodes, &seg_edges, None);
+        let segs = evaluate_harness_segments(&seg_inputs, &nodes).unwrap();
+        let (eval_wires, _) = solve_individual_wire_paths(&segs, &nodes, &net, &routed, &lay_modes);
+        assert_eq!(eval_wires.len(), 12);
+        let viols = check_individual_wire_bends(&eval_wires, None);
+        assert!(viols.is_empty(), "rapid 8-10 mm collinear breakout comb must have zero slot-teleport bend violations: {viols:#?}");
+    }
+
+    #[test]
+    fn twelve_wire_braided_trunk_and_flexible_min_bend_factor_pass_drc() {
+        // 1. 12-wire braided trunk (`n_half = 6`) must pass individual bend DRC cleanly.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "A".into(),
+            ResolvedNode {
+                id: "A".into(),
+                position: Vec3::new(0.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J1".into(),
+                    exit_dir: Vec3::X,
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 0.0,
+                    connector_id: Some("molex_minifit_bmi_12p".into()),
+                    pad_normal: None,
+                },
+            },
+        );
+        nodes.insert(
+            "B".into(),
+            ResolvedNode {
+                id: "B".into(),
+                position: Vec3::new(260.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J2".into(),
+                    exit_dir: Vec3::new(-1.0, 0.0, 0.0),
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 0.0,
+                    connector_id: Some("molex_minifit_bmi_12p".into()),
+                    pad_normal: None,
+                },
+            },
+        );
+        let mut net = HarnessNetlist::default();
+        for rd in ["J1", "J2"] {
+            net.connectors.insert(
+                rd.into(),
+                LogicalConnector {
+                    refdes: rd.into(),
+                    meta: ConnectorMeta { connector_type: "Molex Mini-Fit BMI 12P".into(), pincount: 12, ..Default::default() },
+                },
+            );
+        }
+        net.cables.insert(
+            "W_TRUNK".into(),
+            LogicalCable {
+                id: "W_TRUNK".into(),
+                gauge: WireGauge::Awg(18),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 12,
+                wires: (1..=12)
+                    .map(|idx| LogicalWire {
+                        index: idx,
+                        color: "RD".into(),
+                        gauge: WireGauge::Awg(18),
+                        insulation: InsulationType::Silicone,
+                        od_override_mm: None,
+                        shielded: false,
+                    })
+                    .collect(),
+                shield: false,
+                cable_type: String::new(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        for pin in 1..=12 {
+            net.connections.push(NetConnection {
+                from_refdes: "J1".into(),
+                from_pin: pin,
+                cable_id: "W_TRUNK".into(),
+                wire_index: pin,
+                to_refdes: "J2".into(),
+                to_pin: pin,
+            });
+        }
+        let mut port_nodes = BTreeMap::new();
+        port_nodes.insert("J1".into(), "A".into());
+        port_nodes.insert("J2".into(), "B".into());
+        let (routed, _) = assign_wires_to_segments(&net, &port_nodes, &[("seg_braid".into(), "A".into(), "B".into())], None);
+        let mut lay = BTreeMap::new();
+        lay.insert("seg_braid".into(), WireLayMode::Braided);
+        let segs = evaluate_harness_segments(
+            &[SegmentInput {
+                id: "seg_braid".into(),
+                from_node: "A".into(),
+                to_node: "B".into(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(10.0),
+                covering: Some(CoveringSpec { kind: CoveringKind::PetBraid, wall_mm: Some(0.5), color: None, mpn: None }),
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            }],
+            &nodes,
+        )
+        .unwrap();
+        let (eval_wires, _) = solve_individual_wire_paths(&segs, &nodes, &net, &routed, &lay);
+        assert_eq!(eval_wires.len(), 12);
+        let viols = check_individual_wire_bends(&eval_wires, None);
+        assert!(viols.is_empty(), "12-wire braided trunk must respect n_half weave curvature: {viols:#?}");
+        assert!(eval_wires.iter().any(|w| w.arc_length_mm > 260.4), "braided weave must add measurable physical arc length");
+
+        // 2. Flexible fine-strand 8 AWG silicone cable with `min_bend_factor: 2.5` must NOT be forced to 4.0×!
+        let mut flex_net = HarnessNetlist::default();
+        flex_net.connectors.insert("J1".into(), LogicalConnector { refdes: "J1".into(), meta: ConnectorMeta { pincount: 1, ..Default::default() } });
+        flex_net.connectors.insert("J2".into(), LogicalConnector { refdes: "J2".into(), meta: ConnectorMeta { pincount: 1, ..Default::default() } });
+        flex_net.cables.insert(
+            "W_8AWG".into(),
+            LogicalCable {
+                id: "W_8AWG".into(),
+                gauge: WireGauge::Awg(8),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 1,
+                wires: vec![LogicalWire {
+                    index: 1,
+                    color: "RD".into(),
+                    gauge: WireGauge::Awg(8),
+                    insulation: InsulationType::Silicone,
+                    od_override_mm: Some(6.0),
+                    shielded: false,
+                }],
+                shield: false,
+                cable_type: String::new(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        flex_net.connections.push(NetConnection { from_refdes: "J1".into(), from_pin: 1, cable_id: "W_8AWG".into(), wire_index: 1, to_refdes: "J2".into(), to_pin: 1 });
+        let (routed_flex, _) = assign_wires_to_segments(&flex_net, &port_nodes, &[("seg_8awg".into(), "A".into(), "B".into())], None);
+        let segs_flex = evaluate_harness_segments(
+            &[SegmentInput {
+                id: "seg_8awg".into(),
+                from_node: "A".into(),
+                to_node: "B".into(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(6.0),
+                covering: Some(CoveringSpec { kind: CoveringKind::PetBraid, wall_mm: Some(0.5), color: None, mpn: None }),
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 2.5,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            }],
+            &nodes,
+        )
+        .unwrap();
+        let (flex_wires, _) = solve_individual_wire_paths(&segs_flex, &nodes, &flex_net, &routed_flex, &BTreeMap::new());
+        assert_eq!(flex_wires.len(), 1);
+        assert!(
+            (flex_wires[0].min_bend_factor - 2.5).abs() < 0.05 && (flex_wires[0].required_bend_radius_mm - 15.0).abs() < 0.2,
+            "expected user min_bend_factor=2.5 (R_req=15.0 mm), got factor={} R_req={}",
+            flex_wires[0].min_bend_factor,
+            flex_wires[0].required_bend_radius_mm
+        );
     }
 }

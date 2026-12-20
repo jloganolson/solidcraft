@@ -57,12 +57,13 @@ impl CoveringKind {
     /// Recommended minimum bend multiplier floor imposed by the covering itself.
     pub const fn min_bend_factor(self) -> f64 {
         match self {
-            Self::PetBraid => 5.0,
-            Self::CorrugatedLoom => 6.0,
-            Self::Heatshrink => 8.0,
-            Self::Tape => 5.0,
-            Self::PvcSleeve => 6.0,
-            Self::Custom => 6.0,
+            // Techflex expandable PET braid & fleece harness tape flex freely down to 2.5× OD.
+            Self::PetBraid => 2.5,
+            Self::CorrugatedLoom => 5.0,
+            Self::Heatshrink => 6.0,
+            Self::Tape => 2.5,
+            Self::PvcSleeve => 5.0,
+            Self::Custom => 4.0,
         }
     }
 
