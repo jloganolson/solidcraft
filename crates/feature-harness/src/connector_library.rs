@@ -180,6 +180,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         crimp_contacts: &[
             CrimpContactSpec { mpn: "39-00-0038", awg_min: 18, awg_max: 24, max_od_mm: 3.10, plating: ContactPlating::Tin },
             CrimpContactSpec { mpn: "39-00-0077", awg_min: 16, awg_max: 16, max_od_mm: 3.10, plating: ContactPlating::Tin },
+            CrimpContactSpec { mpn: "39-00-0046", awg_min: 22, awg_max: 28, max_od_mm: 1.80, plating: ContactPlating::Tin },
         ],
     },
     ConnectorLibraryEntry {
@@ -195,6 +196,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         crimp_contacts: &[
             CrimpContactSpec { mpn: "39-00-0040", awg_min: 18, awg_max: 24, max_od_mm: 3.10, plating: ContactPlating::Tin },
             CrimpContactSpec { mpn: "39-00-0079", awg_min: 16, awg_max: 16, max_od_mm: 3.10, plating: ContactPlating::Tin },
+            CrimpContactSpec { mpn: "39-00-0047", awg_min: 22, awg_max: 28, max_od_mm: 1.80, plating: ContactPlating::Tin },
         ],
     },
     ConnectorLibraryEntry {
@@ -256,6 +258,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         mating_clearance_mm: 0.0,
         wrench_clearance_mm: 22.0,
         crimp_contacts: &[
+            CrimpContactSpec { mpn: "0191930200", awg_min: 8, awg_max: 8, max_od_mm: 6.80, plating: ContactPlating::Tin },
             CrimpContactSpec { mpn: "RING-M4-10-12", awg_min: 10, awg_max: 12, max_od_mm: 5.80, plating: ContactPlating::Tin },
             CrimpContactSpec { mpn: "RING-M4-14-16", awg_min: 14, awg_max: 16, max_od_mm: 4.30, plating: ContactPlating::Tin },
             CrimpContactSpec { mpn: "RING-M4-18-22", awg_min: 18, awg_max: 22, max_od_mm: 3.30, plating: ContactPlating::Tin },
@@ -358,7 +361,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         min_stub_mm: 10.0,
         mating_clearance_mm: 20.0,
         wrench_clearance_mm: 0.0,
-        crimp_contacts: &[CrimpContactSpec { mpn: "BARREL-5525-16-22", awg_min: 16, awg_max: 22, max_od_mm: 3.60, plating: ContactPlating::Nickel }],
+        crimp_contacts: &[CrimpContactSpec { mpn: "BARREL-5525-16-22", awg_min: 16, awg_max: 22, max_od_mm: 4.20, plating: ContactPlating::Nickel }],
     },
     ConnectorLibraryEntry {
         id: "din46228_ferrule",
@@ -382,7 +385,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         min_stub_mm: 10.0,
         mating_clearance_mm: 0.0,
         wrench_clearance_mm: 0.0,
-        crimp_contacts: &[CrimpContactSpec { mpn: "FLYING-LEAD-14-26", awg_min: 14, awg_max: 26, max_od_mm: 4.60, plating: ContactPlating::Tin }],
+        crimp_contacts: &[CrimpContactSpec { mpn: "FLYING-LEAD-12-28", awg_min: 12, awg_max: 28, max_od_mm: 9.00, plating: ContactPlating::Tin }],
     },
     ConnectorLibraryEntry {
         id: "bullet_4mm",
@@ -478,7 +481,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         min_stub_mm: 14.0,
         mating_clearance_mm: 24.0,
         wrench_clearance_mm: 16.0,
-        crimp_contacts: &[CrimpContactSpec { mpn: "SMA-RG174-LMR100", awg_min: 22, awg_max: 30, max_od_mm: 3.60, plating: ContactPlating::Gold }],
+        crimp_contacts: &[CrimpContactSpec { mpn: "SMA-RG174-LMR100", awg_min: 22, awg_max: 30, max_od_mm: 5.00, plating: ContactPlating::Gold }],
     },
     ConnectorLibraryEntry {
         id: "rp_sma",
@@ -490,7 +493,7 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
         min_stub_mm: 14.0,
         mating_clearance_mm: 24.0,
         wrench_clearance_mm: 16.0,
-        crimp_contacts: &[CrimpContactSpec { mpn: "RPSMA-LMR100", awg_min: 22, awg_max: 30, max_od_mm: 3.60, plating: ContactPlating::Gold }],
+        crimp_contacts: &[CrimpContactSpec { mpn: "RPSMA-LMR100", awg_min: 22, awg_max: 30, max_od_mm: 5.00, plating: ContactPlating::Gold }],
     },
     ConnectorLibraryEntry {
         id: "fakra_z",
