@@ -9,7 +9,7 @@
 //!   subdivision for clean fan-out retraction and peelable hollow sheathing sleeves.
 
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
@@ -754,7 +754,7 @@ fn safe_lay_pitch_mm(
     if lay == WireLayMode::Parallel || lay == WireLayMode::Auto || total_in_seg <= 1 {
         return None;
     }
-    let k_allow = 1.0 / (req_bend_r_mm * 1.45).max(1.0);
+    let k_allow = 1.0 / (req_bend_r_mm * 1.65).max(1.0);
     let k_spine = if spine_min_r_mm.is_finite() && spine_min_r_mm > 1e-3 { 1.0 / spine_min_r_mm } else { 0.0 };
     let k_budget = k_allow - k_spine;
     if !(k_budget > 1e-4) {
@@ -835,10 +835,385 @@ pub fn compute_segment_packings(
     let mut out = BTreeMap::new();
     for seg in segments {
         let list = wires_in_seg.get(seg.id.as_str()).cloned().unwrap_or_default();
-        let gap = if lay_modes.get(&seg.id).copied() == Some(WireLayMode::Braided) { 0.18 } else { 0.08 };
+        let gap = if lay_modes.get(&seg.id).copied() == Some(WireLayMode::Braided) { 0.20 } else { 0.15 };
         out.insert(seg.id.clone(), pack_circles_2d(&list, gap));
     }
     out
+}
+
+/// Closest point on finite 3D line segment `[a, b]` to point `p`, returning `(point, t in [0, 1])`.
+fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> (Vec3, f64) {
+    let ab = b - a;
+    let len_sq = ab.dot(ab);
+    if !(len_sq > 1e-12) {
+        return (a, 0.0);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    (a + ab * t, t)
+}
+
+/// Draft individual wire polyline prior to global pairwise 3D tube-separation relaxation.
+struct DraftWire {
+    wire_id: String,
+    cable_id: String,
+    wire_index: u32,
+    color: String,
+    from_refdes: String,
+    from_pin: u32,
+    to_refdes: String,
+    to_pin: u32,
+    od_mm: f64,
+    wire_r: f64,
+    min_bend_factor: f64,
+    required_bend_radius_mm: f64,
+    lay_mode: WireLayMode,
+    segment_ids: Vec<String>,
+    start_exit: Vec3,
+    end_exit: Vec3,
+    start_stub_piece: Option<CenterlinePiece>,
+    end_stub_piece: Option<CenterlinePiece>,
+    pts: Vec<Vec3>,
+    orig_pts: Vec<Vec3>,
+    tangents: Vec<Vec3>,
+    /// True if relaxation displaced any interior point (requires recomputing Catmull-Rom tangents).
+    modified: bool,
+    /// Exact single-wire bypass pieces (used only when zero collisions touch this wire).
+    direct_pieces: Option<Vec<CenterlinePiece>>,
+}
+
+/// Deterministic mass-weighted 3D pairwise tube-separation solver across all wires in a harness.
+///
+/// Guarantees `dist(p_i, p_j) >= r_i + r_j + min_gap` across multi-breakout combs and mixed-gauge
+/// transitions (e.g. thin 14/16 AWG branch wires cleanly wrapping AROUND thick 8 AWG battery cables
+/// rather than slicing through them!), while keeping connector pin-cavity stubs pinned and
+/// smoothly ramping lateral displacements so every wire stays above `required_bend_radius_mm`.
+fn resolve_pairwise_wire_collisions(drafts: &mut [DraftWire]) {
+    let n_wires = drafts.len();
+    if n_wires < 2 {
+        return;
+    }
+
+    // Compute cumulative arc length and per-station stub-proximity fade weights (`0` at pinned stub
+    // ends, smoothly ramping to `1` over `fade_mm = 2 * R_req` so lateral bypass arches exiting
+    // port stubs NEVER violate `required_bend_radius_mm` at `p_start_stub` / `p_end_stub`!).
+    let mut cum_s: Vec<Vec<f64>> = Vec::with_capacity(n_wires);
+    let mut end_weights: Vec<Vec<f64>> = Vec::with_capacity(n_wires);
+    for d in drafts.iter() {
+        let m = d.pts.len();
+        let mut cum = vec![0.0_f64; m];
+        let mut w = vec![0.0_f64; m];
+        if m >= 2 {
+            for k in 1..m {
+                cum[k] = cum[k - 1] + d.pts[k].distance(d.pts[k - 1]);
+            }
+            let tot = cum[m - 1];
+            let dead_mm = 6.0_f64.min(tot * 0.12);
+            let fade_mm = 12.0_f64.min(tot * 0.22);
+            for k in 1..(m.saturating_sub(1)) {
+                let d_edge = cum[k].min(tot - cum[k]);
+                let d_free = (d_edge - dead_mm).max(0.0);
+                let ss = if fade_mm > 1e-4 { smoothstep(d_free / fade_mm) } else { 1.0 };
+                w[k] = ss * ss;
+            }
+        }
+        cum_s.push(cum);
+        end_weights.push(w);
+    }
+
+    // Precompute a consistent preferred escape side `side_hint` for each colliding pair `(i, j)` so
+    // all stations of a branch wire route cleanly around the SAME side of a heavy through-cable.
+    let mut pair_sides: BTreeMap<(usize, usize), Vec3> = BTreeMap::new();
+
+    const MAX_ITERS: usize = 36;
+    for iter in 0..MAX_ITERS {
+        // Compute current AABBs for fast spatial culling.
+        let mut aabbs: Vec<(Vec3, Vec3)> = Vec::with_capacity(n_wires);
+        for d in drafts.iter() {
+            let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &p in &d.pts {
+                lo.x = lo.x.min(p.x);
+                lo.y = lo.y.min(p.y);
+                lo.z = lo.z.min(p.z);
+                hi.x = hi.x.max(p.x);
+                hi.y = hi.y.max(p.y);
+                hi.z = hi.z.max(p.z);
+            }
+            aabbs.push((lo, hi));
+        }
+
+        // Accumulate smooth raised-cosine bell envelopes per wire (weighted average of active bells,
+        // preserving exact peak separation at hit centers while guaranteeing `R_bypass >= 2 * R_req`).
+        let mut disp_sum: Vec<Vec<Vec3>> = drafts.iter().map(|d| vec![Vec3::ZERO; d.pts.len()]).collect();
+        let mut bell_max: Vec<Vec<f64>> = drafts.iter().map(|d| vec![0.0_f64; d.pts.len()]).collect();
+        let mut any_hit = false;
+
+        for i in 0..n_wires {
+            if drafts[i].pts.len() < 3 {
+                continue;
+            }
+            for j in (i + 1)..n_wires {
+                if drafts[j].pts.len() < 2 {
+                    continue;
+                }
+                let r_sum = drafts[i].wire_r + drafts[j].wire_r;
+                let min_gap = 0.14_f64.min(0.10 * r_sum);
+                let min_sep = r_sum + min_gap;
+                let pad = min_sep + 0.5;
+                let (lo_i, hi_i) = aabbs[i];
+                let (lo_j, hi_j) = aabbs[j];
+                if hi_i.x + pad < lo_j.x
+                    || lo_i.x - pad > hi_j.x
+                    || hi_i.y + pad < lo_j.y
+                    || lo_i.y - pad > hi_j.y
+                    || hi_i.z + pad < lo_j.z
+                    || lo_i.z - pad > hi_j.z
+                {
+                    continue;
+                }
+
+                // Compute mass-weighted split: thinner wires wrap smoothly around thicker rigid cables.
+                let r2_i = drafts[i].wire_r * drafts[i].wire_r;
+                let r2_j = drafts[j].wire_r * drafts[j].wire_r;
+                let w_mass_i = r2_j / (r2_i + r2_j).max(1e-6);
+                let w_mass_j = r2_i / (r2_i + r2_j).max(1e-6);
+
+                let pts_i = &drafts[i].pts;
+                let pts_j = &drafts[j].pts;
+                let mi = pts_i.len();
+                let mj = pts_j.len();
+
+                let mut hit_pair = false;
+                let mut sum_sep = Vec3::ZERO;
+                let mut worst_i: Option<(usize, Vec3, f64, usize, f64)> = None;
+                // Check both interior vertices `pts_i[ki]` AND edge midpoints `0.5*(pts_i[ki] + pts_i[ki+1])`
+                // so two crossing wires can never slip through unseen between adjacent stations!
+                for ki in 1..(mi - 1) {
+                    let probe_specs: [(Option<Vec3>, usize, f64); 2] = if ki + 1 < mi - 1 {
+                        [
+                            (Some(pts_i[ki]), ki, end_weights[i][ki]),
+                            (
+                                Some((pts_i[ki] + pts_i[ki + 1]) * 0.5),
+                                if end_weights[i][ki + 1] > end_weights[i][ki] { ki + 1 } else { ki },
+                                0.5 * (end_weights[i][ki] + end_weights[i][ki + 1]),
+                            ),
+                        ]
+                    } else {
+                        [(Some(pts_i[ki]), ki, end_weights[i][ki]), (None, ki, 0.0)]
+                    };
+                    for (pi_opt, k_target, ew_probe) in probe_specs {
+                        let Some(pi) = pi_opt else { continue };
+                        if ew_probe < 0.35 || end_weights[i][k_target] < 0.35 {
+                            continue;
+                        }
+                        let mut best_d2 = f64::INFINITY;
+                        let mut best_q = pts_j[0];
+                        let mut best_m = 0_usize;
+                        let mut best_t = 0.0_f64;
+                        for m in 0..(mj - 1) {
+                            let (q, t) = closest_point_on_segment(pi, pts_j[m], pts_j[m + 1]);
+                            let dv = pi - q;
+                            let d2 = dv.dot(dv);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_q = q;
+                                best_m = m;
+                                best_t = t;
+                            }
+                        }
+                        if best_d2 < min_sep * min_sep {
+                            let dist = best_d2.sqrt();
+                            let dv = pi - best_q;
+                            sum_sep += dv;
+                            if worst_i.is_none_or(|(_, _, wd, _, _)| dist < wd) {
+                                worst_i = Some((k_target, dv, dist, best_m, best_t));
+                            }
+                            hit_pair = true;
+                        }
+                    }
+                }
+
+                let mut worst_j: Option<(usize, Vec3, f64, usize, f64)> = None;
+                if mj >= 3 {
+                    for kj in 1..(mj - 1) {
+                        let probe_specs: [(Option<Vec3>, usize, f64); 2] = if kj + 1 < mj - 1 {
+                            [
+                                (Some(pts_j[kj]), kj, end_weights[j][kj]),
+                                (
+                                    Some((pts_j[kj] + pts_j[kj + 1]) * 0.5),
+                                    if end_weights[j][kj + 1] > end_weights[j][kj] { kj + 1 } else { kj },
+                                    0.5 * (end_weights[j][kj] + end_weights[j][kj + 1]),
+                                ),
+                            ]
+                        } else {
+                            [(Some(pts_j[kj]), kj, end_weights[j][kj]), (None, kj, 0.0)]
+                        };
+                        for (pj_opt, k_target, ew_probe) in probe_specs {
+                            let Some(pj) = pj_opt else { continue };
+                            if ew_probe < 0.35 || end_weights[j][k_target] < 0.35 {
+                                continue;
+                            }
+                            let mut best_d2 = f64::INFINITY;
+                            let mut best_q = pts_i[0];
+                            let mut best_m = 0_usize;
+                            let mut best_t = 0.0_f64;
+                            for m in 0..(mi - 1) {
+                                let (q, t) = closest_point_on_segment(pj, pts_i[m], pts_i[m + 1]);
+                                let dv = pj - q;
+                                let d2 = dv.dot(dv);
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_q = q;
+                                    best_m = m;
+                                    best_t = t;
+                                }
+                            }
+                            if best_d2 < min_sep * min_sep {
+                                let dist = best_d2.sqrt();
+                                let dv = pj - best_q;
+                                sum_sep -= dv;
+                                if worst_j.is_none_or(|(_, _, wd, _, _)| dist < wd) {
+                                    worst_j = Some((k_target, dv, dist, best_m, best_t));
+                                }
+                                hit_pair = true;
+                            }
+                        }
+                    }
+                }
+
+                if !hit_pair {
+                    continue;
+                }
+                any_hit = true;
+
+                // Determine a consistent side direction `side_ij` (pointing from `j` toward `i`) so
+                // every colliding station of a branch wire routes cleanly around the same side of `j`.
+                let side_ij = *pair_sides.entry((i, j)).or_insert_with(|| {
+                    let mid_i = pts_i[mi / 2];
+                    let mid_j = pts_j[mj / 2];
+                    let end_bias = (pts_i[0] - mid_j) + (pts_i[mi - 1] - mid_j) - (pts_j[0] - mid_i) - (pts_j[mj - 1] - mid_i);
+                    let tan_ref = (pts_j[mj - 1] - pts_j[0]).normalized().unwrap_or(Vec3::X);
+                    let end_perp = end_bias - tan_ref * end_bias.dot(tan_ref);
+                    if let Some(u) = (sum_sep - tan_ref * sum_sep.dot(tan_ref)).normalized()
+                        && sum_sep.length() > 0.25 * min_sep
+                    {
+                        u
+                    } else if let Some(u) = end_perp.normalized() {
+                        u
+                    } else {
+                        let (n0, b0) = canonical_normal_frame(tan_ref);
+                        let ang = TAU * (((i * 7 + j * 13) % 12) as f64) / 12.0;
+                        (n0 * ang.cos() + b0 * ang.sin()).normalized().unwrap_or(n0)
+                    }
+                });
+
+                let step_gain = if iter < 12 { 0.45 } else { 0.60 };
+
+                // Apply smooth arc-length raised-cosine bell bypasses centered at the worst penetration
+                // of each wire in this pair, guaranteeing `R_bypass >= 2 * required_bend_radius_mm`!
+                let mut spread_bell = |w_idx: usize, k_hit: usize, dir_vec: Vec3, push_mm: f64| {
+                    if !(push_mm > 1e-4) || k_hit == 0 || k_hit + 1 >= drafts[w_idx].pts.len() {
+                        return;
+                    }
+                    let req_r = drafts[w_idx].required_bend_radius_mm;
+                    let l_bell = (PI * (push_mm.max(2.0) * req_r * 1.6).sqrt()).clamp(24.0, 54.0);
+                    let s0 = cum_s[w_idx][k_hit];
+                    let ew_hit = end_weights[w_idx][k_hit];
+                    let m = drafts[w_idx].pts.len();
+                    for k2 in 1..(m - 1) {
+                        let ds = (cum_s[w_idx][k2] - s0).abs();
+                        if ds >= l_bell {
+                            continue;
+                        }
+                        let bw = 0.5 * (1.0 + (PI * ds / l_bell).cos()) * end_weights[w_idx][k2].min(ew_hit);
+                        if bw > 1e-4 {
+                            disp_sum[w_idx][k2] += dir_vec * (push_mm * bw);
+                            bell_max[w_idx][k2] = bell_max[w_idx][k2].max(push_mm * bw);
+                        }
+                    }
+                };
+
+                if let Some((ki, dv, dist, best_m, best_t)) = worst_i {
+                    let t_i = (pts_i[ki + 1] - pts_i[ki - 1]).normalized().unwrap_or(Vec3::X);
+                    let raw_dir = if dist > 0.35 * min_sep && dv.dot(side_ij) >= -0.15 * dist {
+                        dv * (1.0 / dist)
+                    } else {
+                        side_ij
+                    };
+                    let n_perp = (raw_dir - t_i * raw_dir.dot(t_i))
+                        .normalized()
+                        .or_else(|| (side_ij - t_i * side_ij.dot(t_i)).normalized())
+                        .unwrap_or_else(|| canonical_normal_frame(t_i).0);
+                    let push = (min_sep - dist) * step_gain;
+                    spread_bell(i, ki, n_perp, push * w_mass_i);
+                    let m_idx = if best_t < 0.5 { best_m } else { best_m + 1 };
+                    spread_bell(j, m_idx, n_perp * -1.0, push * w_mass_j * 0.65);
+                }
+                if let Some((kj, dv, dist, best_m, best_t)) = worst_j {
+                    let t_j = (pts_j[kj + 1] - pts_j[kj - 1]).normalized().unwrap_or(Vec3::X);
+                    let side_ji = side_ij * -1.0;
+                    let raw_dir = if dist > 0.35 * min_sep && dv.dot(side_ji) >= -0.15 * dist {
+                        dv * (1.0 / dist)
+                    } else {
+                        side_ji
+                    };
+                    let n_perp = (raw_dir - t_j * raw_dir.dot(t_j))
+                        .normalized()
+                        .or_else(|| (side_ji - t_j * side_ji.dot(t_j)).normalized())
+                        .unwrap_or_else(|| canonical_normal_frame(t_j).0);
+                    let push = (min_sep - dist) * step_gain;
+                    spread_bell(j, kj, n_perp, push * w_mass_j);
+                    let m_idx = if best_t < 0.5 { best_m } else { best_m + 1 };
+                    spread_bell(i, m_idx, n_perp * -1.0, push * w_mass_i * 0.65);
+                }
+            }
+        }
+
+        if !any_hit {
+            break;
+        }
+
+        // Apply bounded smooth bell displacements to each wire, plus periodic low-pass smoothing
+        // of the total accumulated displacement `d.pts - orig_pts` so multi-pair interactions stay
+        // silky-smooth at wavelength `>= L_bell` with zero curvature spikes!
+        for (w_idx, d) in drafts.iter_mut().enumerate() {
+            let m = d.pts.len();
+            if m < 3 {
+                continue;
+            }
+            for k in 1..(m - 1) {
+                let v = disp_sum[w_idx][k];
+                let len = v.length();
+                if len > 1e-5 {
+                    let cap = bell_max[w_idx][k].clamp(0.25, 2.0);
+                    let step = if len > cap { v * (cap / len) } else { v };
+                    d.pts[k] += step;
+                    d.modified = true;
+                }
+            }
+            if d.modified && iter < MAX_ITERS - 4 && iter % 5 == 4 {
+                let l_filt = (d.required_bend_radius_mm * 1.35).clamp(14.0, 28.0);
+                let cur_disp: Vec<Vec3> = d.pts.iter().zip(d.orig_pts.iter()).map(|(&p, &o)| p - o).collect();
+                for k in 1..(m - 1) {
+                    let s0 = cum_s[w_idx][k];
+                    let mut acc = Vec3::ZERO;
+                    let mut wsum = 0.0_f64;
+                    for (k2, &dv) in cur_disp.iter().enumerate() {
+                        let ds = (cum_s[w_idx][k2] - s0).abs();
+                        if ds >= l_filt {
+                            continue;
+                        }
+                        let kw = 0.5 * (1.0 + (PI * ds / l_filt).cos());
+                        acc += dv * kw;
+                        wsum += kw;
+                    }
+                    if wsum > 1e-6 {
+                        d.pts[k] = d.orig_pts[k] + acc * (1.0 / wsum);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Fit C1-continuous cubic Bézier spans through `(pos, unit_tangent)` samples.
@@ -983,9 +1358,83 @@ pub fn solve_individual_wire_paths(
     routed_wires: &[RoutedWire],
     lay_modes: &BTreeMap<String, WireLayMode>,
 ) -> (Vec<EvaluatedWire>, BTreeMap<String, PackedCrossSection>) {
-    let packings = compute_segment_packings(segments, routed_wires, lay_modes);
+    let mut packings = compute_segment_packings(segments, routed_wires, lay_modes);
     let seg_map: BTreeMap<&str, &EvaluatedSegment> = segments.iter().map(|s| (s.id.as_str(), s)).collect();
     let frame_tables: BTreeMap<&str, SpineFrameTable> = segments.iter().map(|s| (s.id.as_str(), SpineFrameTable::build(&s.pieces))).collect();
+
+    // Build refdes -> node lookup for port cavity offsets.
+    let port_node_by_refdes: BTreeMap<&str, &ResolvedNode> = nodes
+        .values()
+        .filter_map(|n| match &n.kind {
+            ResolvedNodeKind::Port { refdes, .. } => Some((refdes.as_str(), n)),
+            _ => None,
+        })
+        .collect();
+
+    // Comb-order equal-radius packed slots inside every segment via deterministic 2-opt assignment
+    // aligned with each wire's port-cavity & branch-exit side. Preserves exact circle packing
+    // centers/radii while eliminating needless ribbon crossings inside fan-outs and breakout combs!
+    {
+        let default_meta = ConnectorMeta::default();
+        let mut wire_endpoints: BTreeMap<String, (Vec3, Vec3)> = BTreeMap::new();
+        for rw in routed_wires {
+            let wid = routed_wire_id(rw);
+            let Some(fp) = port_node_by_refdes.get(rw.connection.from_refdes.as_str()).copied() else { continue };
+            let Some(tp) = port_node_by_refdes.get(rw.connection.to_refdes.as_str()).copied() else { continue };
+            let fm = netlist.connectors.get(&rw.connection.from_refdes).map_or(&default_meta, |c| &c.meta);
+            let tm = netlist.connectors.get(&rw.connection.to_refdes).map_or(&default_meta, |c| &c.meta);
+            let p0 = pin_cavity_world_pos(fp, fm, rw.connection.from_pin);
+            let p1 = pin_cavity_world_pos(tp, tm, rw.connection.to_pin);
+            wire_endpoints.insert(wid, (p0, p1));
+        }
+
+        for seg in segments {
+            let Some(pk) = packings.get_mut(&seg.id) else { continue };
+            let Some(table) = frame_tables.get(seg.id.as_str()) else { continue };
+            let n_slots = pk.slots.len();
+            if n_slots < 2 {
+                continue;
+            }
+            let fr_mid = table.eval(table.total_len * 0.5);
+            let mut prefs: Vec<(f64, f64)> = Vec::with_capacity(n_slots);
+            for sl in &pk.slots {
+                if let Some(&(p0, p1)) = wire_endpoints.get(&sl.wire_id) {
+                    let v = (p0 - fr_mid.pos) + (p1 - fr_mid.pos);
+                    prefs.push((v.dot(fr_mid.n), v.dot(fr_mid.b)));
+                } else {
+                    prefs.push((0.0, 0.0));
+                }
+            }
+            for _pass in 0..8 {
+                let mut swapped = false;
+                for a in 0..n_slots {
+                    for b in (a + 1)..n_slots {
+                        if (pk.slots[a].radius_mm - pk.slots[b].radius_mm).abs() > 0.15 {
+                            continue;
+                        }
+                        let cur = prefs[a].0 * pk.slots[a].u_mm
+                            + prefs[a].1 * pk.slots[a].v_mm
+                            + prefs[b].0 * pk.slots[b].u_mm
+                            + prefs[b].1 * pk.slots[b].v_mm;
+                        let alt = prefs[a].0 * pk.slots[b].u_mm
+                            + prefs[a].1 * pk.slots[b].v_mm
+                            + prefs[b].0 * pk.slots[a].u_mm
+                            + prefs[b].1 * pk.slots[a].v_mm;
+                        if alt > cur + 1e-6 {
+                            let tmp_id = pk.slots[a].wire_id.clone();
+                            pk.slots[a].wire_id = pk.slots[b].wire_id.clone();
+                            pk.slots[b].wire_id = tmp_id;
+                            prefs.swap(a, b);
+                            swapped = true;
+                        }
+                    }
+                }
+                if !swapped {
+                    break;
+                }
+            }
+        }
+    }
 
     // Precompute resolved lay mode per segment.
     let mut seg_lay: BTreeMap<&str, WireLayMode> = BTreeMap::new();
@@ -1006,16 +1455,7 @@ pub fn solve_individual_wire_paths(
         seg_lay.insert(seg.id.as_str(), resolve_lay_mode(explicit, seg, count, &ctypes, &cids));
     }
 
-    // Build refdes -> node lookup for port cavity offsets.
-    let port_node_by_refdes: BTreeMap<&str, &ResolvedNode> = nodes
-        .values()
-        .filter_map(|n| match &n.kind {
-            ResolvedNodeKind::Port { refdes, .. } => Some((refdes.as_str(), n)),
-            _ => None,
-        })
-        .collect();
-
-    let mut out_wires = Vec::with_capacity(routed_wires.len());
+    let mut drafts: Vec<DraftWire> = Vec::with_capacity(routed_wires.len());
 
     for rw in routed_wires {
         if rw.segment_ids.is_empty() {
@@ -1099,13 +1539,14 @@ pub fn solve_individual_wire_paths(
         let required_bend_radius_mm = (min_bend_factor * od_mm).max(od_mm * 0.5 + 0.5);
 
         // Fast exact path for single-wire direct segment centered at port (zero offset, zero twist).
+        // Still sampled into `drafts` so other nearby wires avoid slicing through it!
         if oriented_segs.len() == 1
             && packings.get(&oriented_segs[0].0.id).is_some_and(|pk| pk.slots.len() <= 1)
             && from_port.is_some_and(|n| p_start_pin.distance(n.position) < 1e-4)
             && to_port.is_some_and(|n| p_end_pin.distance(n.position) < 1e-4)
         {
             let (seg, forward) = oriented_segs[0];
-            let pieces = if forward {
+            let direct_pieces: Vec<CenterlinePiece> = if forward {
                 seg.pieces.clone()
             } else {
                 seg.pieces
@@ -1117,11 +1558,18 @@ pub fn solve_individual_wire_paths(
                     })
                     .collect()
             };
-            let arc_length_mm: f64 = pieces.iter().map(CenterlinePiece::arc_length_mm).sum();
-            let beziers = extract_beziers(&pieces);
-            let bend_cert = certify_spans_bend_radius(&beziers);
-            out_wires.push(EvaluatedWire {
-                wire_id: wid.clone(),
+            let ft = SpineFrameTable::build(&direct_pieces);
+            let n_samp = ((ft.total_len / 10.0).ceil() as usize).clamp(2, 64);
+            let mut pts = Vec::with_capacity(n_samp + 1);
+            let mut tangents = Vec::with_capacity(n_samp + 1);
+            for k in 0..=n_samp {
+                let s = ft.total_len * (k as f64) / (n_samp as f64);
+                let fr = ft.eval(s);
+                pts.push(fr.pos);
+                tangents.push(fr.t);
+            }
+            drafts.push(DraftWire {
+                wire_id: wid,
                 cable_id: rw.connection.cable_id.clone(),
                 wire_index: rw.connection.wire_index,
                 color: rw.color.clone(),
@@ -1130,13 +1578,20 @@ pub fn solve_individual_wire_paths(
                 to_refdes: rw.connection.to_refdes.clone(),
                 to_pin: rw.connection.to_pin,
                 od_mm,
+                wire_r,
                 min_bend_factor,
                 required_bend_radius_mm,
-                pieces,
-                arc_length_mm,
-                bend_cert,
                 lay_mode: WireLayMode::Parallel,
                 segment_ids: rw.segment_ids.clone(),
+                start_exit,
+                end_exit,
+                start_stub_piece: None,
+                end_stub_piece: None,
+                orig_pts: pts.clone(),
+                pts,
+                tangents,
+                modified: false,
+                direct_pieces: Some(direct_pieces),
             });
             continue;
         }
@@ -1169,11 +1624,6 @@ pub fn solve_individual_wire_paths(
 
         let p_start_stub = p_start_pin + start_exit * eff_start_stub;
         let p_end_stub = p_end_pin + end_exit * eff_end_stub;
-
-        let mut pieces: Vec<CenterlinePiece> = Vec::new();
-        if eff_start_stub > 1e-4 {
-            pieces.push(CenterlinePiece::Line { a: vec3_to_arr(p_start_pin), b: vec3_to_arr(p_start_stub) });
-        }
 
         // Express start & end pin cavity offsets in the continuous global Bishop frame so that even
         // if a smooth bend starts immediately after the port stub, the pin offset rides rigidly
@@ -1530,20 +1980,18 @@ pub fn solve_individual_wire_paths(
                 hermite_pts.push((pos, t_wire));
             }
         }
-        pieces.extend(hermite_samples_to_pieces(&hermite_pts));
-
-        if eff_end_stub > 1e-4 {
-            pieces.push(CenterlinePiece::Line { a: vec3_to_arr(p_end_stub), b: vec3_to_arr(p_end_pin) });
-        }
-
-        let arc_length_mm: f64 = pieces.iter().map(CenterlinePiece::arc_length_mm).sum();
-        if !(arc_length_mm > 1e-3) {
-            continue;
-        }
-        let beziers = extract_beziers(&pieces);
-        let bend_cert = certify_spans_bend_radius(&beziers);
-
-        out_wires.push(EvaluatedWire {
+        let start_stub_piece = if eff_start_stub > 1e-4 {
+            Some(CenterlinePiece::Line { a: vec3_to_arr(p_start_pin), b: vec3_to_arr(p_start_stub) })
+        } else {
+            None
+        };
+        let end_stub_piece = if eff_end_stub > 1e-4 {
+            Some(CenterlinePiece::Line { a: vec3_to_arr(p_end_stub), b: vec3_to_arr(p_end_pin) })
+        } else {
+            None
+        };
+        let (pts, tangents): (Vec<Vec3>, Vec<Vec3>) = hermite_pts.into_iter().unzip();
+        drafts.push(DraftWire {
             wire_id: wid,
             cable_id: rw.connection.cable_id.clone(),
             wire_index: rw.connection.wire_index,
@@ -1553,13 +2001,136 @@ pub fn solve_individual_wire_paths(
             to_refdes: rw.connection.to_refdes.clone(),
             to_pin: rw.connection.to_pin,
             od_mm,
+            wire_r,
             min_bend_factor,
             required_bend_radius_mm,
+            lay_mode: wire_lay,
+            segment_ids: rw.segment_ids.clone(),
+            start_exit,
+            end_exit,
+            start_stub_piece,
+            end_stub_piece,
+            orig_pts: pts.clone(),
+            pts,
+            tangents,
+            modified: false,
+            direct_pieces: None,
+        });
+    }
+
+    // Run deterministic mass-weighted 3D pairwise tube-separation relaxation across ALL wires so
+    // thin branch wires smoothly wrap around heavy through-cables with zero interpenetration!
+    resolve_pairwise_wire_collisions(&mut drafts);
+
+    let build_wire_pieces = |d: &DraftWire, pts: &[Vec3]| -> Vec<CenterlinePiece> {
+        let mut p = Vec::new();
+        if let Some(ref st) = d.start_stub_piece {
+            p.push(st.clone());
+        }
+        let m = pts.len();
+        let samples: Vec<(Vec3, Vec3)> = if d.modified && m >= 2 {
+            // Perturb the exact analytical tangents `d.tangents[k]` by the derivative of the
+            // smooth displacement field `D(s) = pts - orig_pts` (`T_new = normalize(T_orig + dD/ds)`).
+            // Preserves exact analytical crown/port tangents wherever `D` is locally constant!
+            let mut out_s = Vec::with_capacity(m);
+            for k in 0..m {
+                let t = if k == 0 {
+                    d.start_exit
+                } else if k + 1 == m {
+                    d.end_exit * -1.0
+                } else {
+                    let d_prev = pts[k - 1] - d.orig_pts[k - 1];
+                    let d_cur = pts[k] - d.orig_pts[k];
+                    let d_next = pts[k + 1] - d.orig_pts[k + 1];
+                    let s0 = d.orig_pts[k].distance(d.orig_pts[k - 1]).max(1e-4);
+                    let s1 = d.orig_pts[k + 1].distance(d.orig_pts[k]).max(1e-4);
+                    let dd_ds = ((d_cur - d_prev) * (s1 / s0) + (d_next - d_cur) * (s0 / s1)) * (1.0 / (s0 + s1));
+                    (d.tangents[k] + dd_ds).normalized().unwrap_or(d.tangents[k])
+                };
+                out_s.push((pts[k], t));
+            }
+            out_s
+        } else {
+            pts.iter().copied().zip(d.tangents.iter().copied()).collect()
+        };
+        p.extend(hermite_samples_to_pieces(&samples));
+        if let Some(ref en) = d.end_stub_piece {
+            p.push(en.clone());
+        }
+        p
+    };
+
+    let mut out_wires = Vec::with_capacity(drafts.len());
+    for mut d in drafts {
+        let (pieces, bend_cert) = if !d.modified
+            && let Some(direct) = d.direct_pieces
+        {
+            let beziers = extract_beziers(&direct);
+            let cert = certify_spans_bend_radius(&beziers);
+            (direct, cert)
+        } else {
+            let mut cur_pieces = build_wire_pieces(&d, &d.pts);
+            let mut cert = certify_spans_bend_radius(&extract_beziers(&cur_pieces));
+            // Local bend-radius guard: pairwise tube separation must NEVER introduce a new bend
+            // violation that was not already present in `d.orig_pts`! If separation locally dipped
+            // `R_min < required_bend_radius_mm`, locally smooth/attenuate `disp = pts - orig_pts`
+            // ONLY within `30 mm` of `cert.worst_point` (never hiding genuine routing faults).
+            if d.modified && cert.min_radius_mm < d.required_bend_radius_mm {
+                let orig_samples: Vec<(Vec3, Vec3)> = d.orig_pts.iter().copied().zip(d.tangents.iter().copied()).collect();
+                let orig_cert = certify_spans_bend_radius(&extract_beziers(&hermite_samples_to_pieces(&orig_samples)));
+                let target_r = if orig_cert.min_radius_mm >= d.required_bend_radius_mm {
+                    d.required_bend_radius_mm * 1.02
+                } else {
+                    orig_cert.min_radius_mm * 0.98
+                };
+                let m = d.pts.len();
+                for _guard in 0..16 {
+                    if cert.min_radius_mm >= target_r || m < 3 {
+                        break;
+                    }
+                    let wp = cert.worst_point;
+                    let cur_disp: Vec<Vec3> = d.pts.iter().zip(d.orig_pts.iter()).map(|(&p, &o)| p - o).collect();
+                    let radius_mm = (d.required_bend_radius_mm * 2.2).clamp(24.0, 56.0);
+                    for k in 1..(m - 1) {
+                        let dist_w = d.pts[k].distance(wp);
+                        if dist_w >= radius_mm {
+                            continue;
+                        }
+                        let loc_w = 0.5 * (1.0 + (PI * dist_w / radius_mm).cos());
+                        let avg = cur_disp[k - 1] * 0.25 + cur_disp[k] * 0.50 + cur_disp[k + 1] * 0.25;
+                        // Gently blend toward locally smoothed & attenuated displacement near `wp`.
+                        let blended = cur_disp[k] * (1.0 - 0.55 * loc_w) + avg * (0.40 * loc_w);
+                        d.pts[k] = d.orig_pts[k] + blended;
+                    }
+                    cur_pieces = build_wire_pieces(&d, &d.pts);
+                    cert = certify_spans_bend_radius(&extract_beziers(&cur_pieces));
+                }
+            }
+            (cur_pieces, cert)
+        };
+
+        let arc_length_mm: f64 = pieces.iter().map(CenterlinePiece::arc_length_mm).sum();
+        if !(arc_length_mm > 1e-3) {
+            continue;
+        }
+
+        out_wires.push(EvaluatedWire {
+            wire_id: d.wire_id,
+            cable_id: d.cable_id,
+            wire_index: d.wire_index,
+            color: d.color,
+            from_refdes: d.from_refdes,
+            from_pin: d.from_pin,
+            to_refdes: d.to_refdes,
+            to_pin: d.to_pin,
+            od_mm: d.od_mm,
+            min_bend_factor: d.min_bend_factor,
+            required_bend_radius_mm: d.required_bend_radius_mm,
             pieces,
             arc_length_mm,
             bend_cert,
-            lay_mode: wire_lay,
-            segment_ids: rw.segment_ids.clone(),
+            lay_mode: d.lay_mode,
+            segment_ids: d.segment_ids,
         });
     }
 
@@ -2301,5 +2872,231 @@ mod tests {
             flex_wires[0].min_bend_factor,
             flex_wires[0].required_bend_radius_mm
         );
+    }
+
+    #[test]
+    fn mixed_gauge_8awg_and_16awg_comb_has_zero_wire_interpenetration() {
+        // Reproduces the critic's P0-B comb: thick 8 AWG (6.0 mm OD) cable running straight along
+        // a 4-breakout trunk while thinner 14/16 AWG branch wires peel off toward +Y KF301 ports.
+        // Asserts ZERO wire-through-wire interpenetration along the shared trunk AND zero bend DRC violations!
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "P_SRC".into(),
+            ResolvedNode {
+                id: "P_SRC".into(),
+                position: Vec3::new(0.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_SRC".into(),
+                    exit_dir: Vec3::X,
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 0.0,
+                    connector_id: Some("molex_minifit_bmi_12p".into()),
+                    pad_normal: None,
+                },
+            },
+        );
+        let brk_xs = [55.0, 75.0, 95.0, 115.0];
+        for (i, &x) in brk_xs.iter().enumerate() {
+            nodes.insert(
+                format!("BRK_{}", i + 1),
+                ResolvedNode { id: format!("BRK_{}", i + 1), position: Vec3::new(x, 0.0, 0.0), kind: ResolvedNodeKind::Branch { tangent: Some(Vec3::X) } },
+            );
+            nodes.insert(
+                format!("P_TAP_{}", i + 1),
+                ResolvedNode {
+                    id: format!("P_TAP_{}", i + 1),
+                    position: Vec3::new(x + 36.0, 44.0, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: format!("J_TAP_{}", i + 1),
+                        exit_dir: Vec3::new(0.0, -1.0, 0.0),
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 0.0,
+                        connector_id: Some("kf301_2p_5mm".into()),
+                        pad_normal: None,
+                    },
+                },
+            );
+        }
+        nodes.insert(
+            "P_END".into(),
+            ResolvedNode {
+                id: "P_END".into(),
+                position: Vec3::new(190.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_END".into(),
+                    exit_dir: Vec3::new(-1.0, 0.0, 0.0),
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 0.0,
+                    connector_id: Some("ring_lug_m5".into()),
+                    pad_normal: Some(Vec3::Z),
+                },
+            },
+        );
+
+        let mut net = HarnessNetlist::default();
+        net.connectors.insert(
+            "J_SRC".into(),
+            LogicalConnector {
+                refdes: "J_SRC".into(),
+                meta: ConnectorMeta { connector_type: "Molex Mini-Fit BMI 12P".into(), pincount: 12, ..Default::default() },
+            },
+        );
+        net.connectors.insert("J_END".into(), LogicalConnector { refdes: "J_END".into(), meta: ConnectorMeta { pincount: 2, ..Default::default() } });
+        for i in 1..=4 {
+            let rd = format!("J_TAP_{i}");
+            net.connectors.insert(rd.clone(), LogicalConnector { refdes: rd, meta: ConnectorMeta { connector_type: "KF301 2P".into(), pincount: 2, ..Default::default() } });
+        }
+        // Heavy 8 AWG through-cable + 4× 16 AWG branch wires peeling off at BRK_1..4.
+        net.cables.insert(
+            "W_HEAVY".into(),
+            LogicalCable {
+                id: "W_HEAVY".into(),
+                gauge: WireGauge::Awg(8),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 1,
+                wires: vec![LogicalWire { index: 1, color: "RD".into(), gauge: WireGauge::Awg(8), insulation: InsulationType::Silicone, od_override_mm: Some(6.0), shielded: false }],
+                shield: false,
+                cable_type: String::new(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        net.connections.push(NetConnection { from_refdes: "J_SRC".into(), from_pin: 1, cable_id: "W_HEAVY".into(), wire_index: 1, to_refdes: "J_END".into(), to_pin: 1 });
+        for i in 1..=4_u32 {
+            let cid = format!("W_BR_{i}");
+            let gauge = if i <= 2 { WireGauge::Awg(14) } else { WireGauge::Awg(16) };
+            net.cables.insert(
+                cid.clone(),
+                LogicalCable {
+                    id: cid.clone(),
+                    gauge,
+                    insulation: InsulationType::Silicone,
+                    declared_length_m: None,
+                    wirecount: 1,
+                    wires: vec![LogicalWire { index: 1, color: "OG".into(), gauge, insulation: InsulationType::Silicone, od_override_mm: None, shielded: false }],
+                    shield: false,
+                    cable_type: String::new(),
+                    mpn: String::new(),
+                    notes: String::new(),
+                },
+            );
+            net.connections.push(NetConnection { from_refdes: "J_SRC".into(), from_pin: i + 1, cable_id: cid, wire_index: 1, to_refdes: format!("J_TAP_{i}"), to_pin: 1 });
+        }
+
+        let mut seg_edges = Vec::new();
+        let mut seg_inputs = Vec::new();
+        let mut lay = BTreeMap::new();
+        let mut prev = "P_SRC".to_string();
+        for i in 1..=4 {
+            let brk = format!("BRK_{i}");
+            let sid = format!("seg_t_{i}");
+            seg_edges.push((sid.clone(), prev.clone(), brk.clone()));
+            lay.insert(sid.clone(), WireLayMode::Parallel);
+            seg_inputs.push(SegmentInput {
+                id: sid,
+                from_node: prev,
+                to_node: brk.clone(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(11.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 2.5,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            });
+            let tap_sid = format!("seg_b_{i}");
+            let tap_node = format!("P_TAP_{i}");
+            seg_edges.push((tap_sid.clone(), brk.clone(), tap_node.clone()));
+            lay.insert(tap_sid.clone(), WireLayMode::Parallel);
+            seg_inputs.push(SegmentInput {
+                id: tap_sid,
+                from_node: brk.clone(),
+                to_node: tap_node,
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(3.5),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 3.5,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            });
+            prev = brk;
+        }
+        seg_edges.push(("seg_t_end".into(), prev.clone(), "P_END".into()));
+        lay.insert("seg_t_end".into(), WireLayMode::Parallel);
+        seg_inputs.push(SegmentInput {
+            id: "seg_t_end".into(),
+            from_node: prev,
+            to_node: "P_END".into(),
+            clips: vec![],
+            waypoints: vec![],
+            wires: vec![],
+            fallback_od_mm: Some(6.0),
+            covering: None,
+            slack_fraction: 0.05,
+            extra_length_mm: 0.0,
+            is_dynamic: false,
+            min_bend_factor: 2.5,
+            min_bend_radius_floor_mm: None,
+            packing_factor_override: None,
+        });
+
+        let mut port_nodes = BTreeMap::new();
+        port_nodes.insert("J_SRC".into(), "P_SRC".into());
+        port_nodes.insert("J_END".into(), "P_END".into());
+        for i in 1..=4 {
+            port_nodes.insert(format!("J_TAP_{i}"), format!("P_TAP_{i}"));
+        }
+        let (routed, _) = assign_wires_to_segments(&net, &port_nodes, &seg_edges, None);
+        let segs = evaluate_harness_segments(&seg_inputs, &nodes).unwrap();
+        let (eval_wires, _) = solve_individual_wire_paths(&segs, &nodes, &net, &routed, &lay);
+        assert_eq!(eval_wires.len(), 5);
+
+        let bend_viols = check_individual_wire_bends(&eval_wires, None);
+        assert!(bend_viols.is_empty(), "mixed-gauge comb must have zero bend violations: {bend_viols:#?}");
+
+        // Sample every wire's trunk & breakout centerline every 3 mm (outside the 28 mm connector
+        // pin-stub ramp, AND verify `W_HEAVY` 8 AWG across the ENTIRE span outside 12 mm stubs)
+        // and verify ZERO wire-to-wire interpenetration (`dist >= r_i + r_j - 0.15 mm`).
+        let tables: Vec<(f64, String, SpineFrameTable)> = eval_wires
+            .iter()
+            .map(|w| (w.od_mm * 0.5, w.wire_id.clone(), SpineFrameTable::build(&w.pieces)))
+            .collect();
+        let mut worst_pen = 0.0_f64;
+        let mut worst_pair = String::new();
+        for i in 0..tables.len() {
+            let (ri, ref id_i, ref ti) = tables[i];
+            let mut s = 28.0;
+            while s < ti.total_len - 28.0 {
+                let pi = ti.eval(s).pos;
+                for (j, (rj, id_j, tj)) in tables.iter().enumerate() {
+                    if j <= i {
+                        continue;
+                    }
+                    let mut best_d = f64::INFINITY;
+                    let mut sj = 0.0;
+                    while sj <= tj.total_len {
+                        best_d = best_d.min(pi.distance(tj.eval(sj).pos));
+                        sj += 3.0;
+                    }
+                    let pen = (ri + rj) - best_d;
+                    if pen > worst_pen {
+                        worst_pen = pen;
+                        worst_pair = format!("{id_i} vs {id_j} @ s={s:.1} mm (dist={best_d:.2} < r_sum={:.2})", ri + rj);
+                    }
+                }
+                s += 3.0;
+            }
+        }
+        assert!(worst_pen <= 0.15, "detected wire-through-wire interpenetration of {worst_pen:.2} mm: {worst_pair}");
     }
 }

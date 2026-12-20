@@ -1021,3 +1021,59 @@ fn harness_individual_wires_braided_peelable_translucent_sheathing_and_wire_bend
         "per-wire bend DRC must report individual wire violation: {drc_kink}"
     );
 }
+
+#[test]
+fn ring_lug_stud_size_governs_hex_nut_independent_of_wire_awg() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "BF1_80A": {"type": "Ring Lug 8 AWG", "pincount": 1, "plating": "tin"},
+                "BF1_40A": {"type": "Ring Lug 10 AWG", "pincount": 1, "plating": "tin"},
+                "J_END_8": {"type": "Ring Lug M5", "pincount": 1, "plating": "tin"},
+                "J_END_10": {"type": "Ring Lug M5", "pincount": 1, "plating": "tin"}
+            },
+            "cables": {
+                "W_8AWG":  {"gauge": "8 AWG",  "colors": ["RD"]},
+                "W_10AWG": {"gauge": "10 AWG", "colors": ["RD"]}
+            },
+            "connections": [
+                {"from": "BF1_80A:1", "cable": "W_8AWG:1",  "to": "J_END_8:1"},
+                {"from": "BF1_40A:1", "cable": "W_10AWG:1", "to": "J_END_10:1"}
+            ]
+        }),
+    );
+    run(&mut s, "harness.port.create", json!({"refdes": "BF1_80A",  "connector_id": "ring_lug_m5", "anchor": [0.0,   0.0, 20.0], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "12 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "BF1_40A",  "connector_id": "ring_lug_m5", "anchor": [0.0,  40.0, 20.0], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "12 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_END_8",  "connector_id": "ring_lug_m5", "anchor": [120.0, 0.0, 20.0], "exit_dir": [-1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "12 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_END_10", "connector_id": "ring_lug_m5", "anchor": [120.0, 40.0, 20.0], "exit_dir": [-1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "12 mm"}));
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_LUGS",
+            "nodes": [
+                {"id": "p8a", "kind": "port", "refdes": "BF1_80A"},
+                {"id": "p8b", "kind": "port", "refdes": "J_END_8"},
+                {"id": "p10a", "kind": "port", "refdes": "BF1_40A"},
+                {"id": "p10b", "kind": "port", "refdes": "J_END_10"}
+            ],
+            "segments": [
+                {"id": "seg_8",  "from": "p8a",  "to": "p8b",  "min_bend_factor": 2.5},
+                {"id": "seg_10", "from": "p10a", "to": "p10b", "min_bend_factor": 2.5}
+            ]
+        }),
+    );
+
+    let st = s.model.state();
+    let bb8 = st.body("H_LUGS:port_BF1_80A_nut").expect("M5 nut on 8 AWG lug").body.exact_bounds().unwrap();
+    let bb10 = st.body("H_LUGS:port_BF1_40A_nut").expect("M5 nut on 10 AWG lug").body.exact_bounds().unwrap();
+    let w8 = bb8.max.x - bb8.min.x;
+    let w10 = bb10.max.x - bb10.min.x;
+    let h8 = bb8.max.z - bb8.min.z;
+    let h10 = bb10.max.z - bb10.min.z;
+    assert!((w8 - w10).abs() < 0.05 && (h8 - h10).abs() < 0.05, "identical M5 studs must produce identical nut sizes: 8AWG=({w8:.2}x{h8:.2}) vs 10AWG=({w10:.2}x{h10:.2})");
+    assert!(w8 <= 10.5 && h8 <= 5.5, "M5 nut+washer must stay ISO M5 compact (<=10.5 mm OD x <=5.5 mm H), got {w8:.2}x{h8:.2}");
+}
