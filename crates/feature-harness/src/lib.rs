@@ -19,6 +19,7 @@ pub mod nailboard;
 pub mod nailboard_scene;
 pub mod netlist;
 pub mod spline_graph;
+pub mod wire_packing;
 pub mod wire_table;
 
 /// Why a harness operation refuses its input.

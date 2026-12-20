@@ -287,6 +287,15 @@ pub struct HarnessRouteCreateParams {
     /// Optional large-bundle packing factor override.
     #[serde(default)]
     pub packing_factor: Option<Value>,
+    /// Wire simulation mode (`"individual"` default when netlist has wires, or `"bundle"`).
+    #[serde(default)]
+    pub wire_mode: Option<String>,
+    /// Outer sheathing display mode (`"solid"`, `"translucent"`, `"peeled"`, `"hidden"`).
+    #[serde(default)]
+    pub sheath_mode: Option<String>,
+    /// Sheathing end-retraction distance in mm when `sheath_mode == "peeled"` (default `50 mm`).
+    #[serde(default)]
+    pub sheath_peel_mm: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -318,6 +327,18 @@ pub struct HarnessRouteEditParams {
     /// Update min bend factor on a segment (`{segment, min_bend_factor}`).
     #[serde(default)]
     pub set_min_bend_factor: Option<Value>,
+    /// Update conductor lay mode on a segment (`{segment, lay_mode: "auto"|"parallel"|"twisted"|"braided"}`).
+    #[serde(default)]
+    pub set_lay_mode: Option<Value>,
+    /// Switch wire simulation mode (`"individual"` | `"bundle"`).
+    #[serde(default)]
+    pub wire_mode: Option<String>,
+    /// Switch outer sheathing display mode (`"solid"` | `"translucent"` | `"peeled"` | `"hidden"`).
+    #[serde(default)]
+    pub sheath_mode: Option<String>,
+    /// Update sheathing end-retraction distance in mm when `sheath_mode == "peeled"`.
+    #[serde(default)]
+    pub sheath_peel_mm: Option<Value>,
     /// Replace full node list.
     #[serde(default)]
     pub nodes: Option<Vec<Value>>,
@@ -429,9 +450,13 @@ pub struct SegmentSummary {
 pub struct HarnessRouteResult {
     pub feature_id: u64,
     pub name: String,
+    pub wire_mode: String,
+    pub sheath_mode: String,
     pub bodies: Vec<String>,
+    pub sheath_bodies: Vec<String>,
     pub total_bundle_length_mm: f64,
     pub routed_wires: usize,
+    pub swept_wires: usize,
     pub segments: Vec<SegmentSummary>,
 }
 

@@ -14,6 +14,7 @@ pub use solidcraft_feature_harness::netlist::{
     RoutedWire,
 };
 pub use solidcraft_feature_harness::spline_graph::{EvaluatedSegment, ResolvedNode, ResolvedNodeKind};
+pub use solidcraft_feature_harness::wire_packing::{EvaluatedWire, PackedCrossSection, SheathDisplayMode, WireLayMode, WireRenderMode};
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::construct::GeoRef;
@@ -415,6 +416,9 @@ pub struct RouteSegmentSpec {
     /// True if segment crosses a dynamic / moving joint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_dynamic: bool,
+    /// Optional conductor lay / twist mode (`auto`, `parallel`, `twisted`, `braided`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lay_mode: Option<WireLayMode>,
 }
 
 impl Walk for RouteSegmentSpec {
@@ -488,6 +492,15 @@ pub struct HarnessRouteSpec {
     /// Optional override for large-bundle packing factor (`n >= 4`, default `1.25`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packing_factor: Option<Expr>,
+    /// Wire rendering mode (`individual` sweeps every physical wire + separate sheathing; `bundle` sweeps 1 tube per segment).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_mode: Option<WireRenderMode>,
+    /// Outer sheathing display mode (`solid`, `translucent`, `peeled`, `hidden`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheath_mode: Option<SheathDisplayMode>,
+    /// Sheathing end-retraction distance (mm) when `sheath_mode == peeled` (defaults to `50 mm` when unset or `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheath_peel_mm: Option<Expr>,
 }
 
 impl Walk for HarnessRouteSpec {
@@ -501,6 +514,9 @@ impl Walk for HarnessRouteSpec {
         if let Some(pf) = &self.packing_factor {
             f(("Packing factor", pf, Kind::Unitless, ExprRole::Input));
         }
+        if let Some(peel) = &self.sheath_peel_mm {
+            f(("Sheath peel", peel, Kind::Length, ExprRole::Input));
+        }
     }
 
     fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
@@ -512,6 +528,9 @@ impl Walk for HarnessRouteSpec {
         }
         if let Some(pf) = &mut self.packing_factor {
             f(("Packing factor", pf, Kind::Unitless, ExprRole::Input));
+        }
+        if let Some(peel) = &mut self.sheath_peel_mm {
+            f(("Sheath peel", peel, Kind::Length, ExprRole::Input));
         }
     }
 
@@ -623,10 +642,18 @@ pub struct EvaluatedHarnessRoute {
     pub segments: Vec<EvaluatedSegment>,
     /// Routed logical wires assigned to this harness.
     pub routed_wires: Vec<RoutedWire>,
-    /// All named B-Rep bodies created for this harness (segments + clips/boots/collars).
+    /// Evaluated individual physical wire paths (populated in `WireRenderMode::Individual` when netlist has wires).
+    pub wires: Vec<EvaluatedWire>,
+    /// Effective wire render mode used during evaluation.
+    pub wire_mode: WireRenderMode,
+    /// Effective outer sheathing display mode.
+    pub sheath_mode: SheathDisplayMode,
+    /// All named B-Rep bodies created for this harness (wires/segments + sheaths + clips/boots/collars).
     pub bodies: Vec<String>,
-    /// Swept cable/bundle segment solid bodies only (checked by `harness.check` clearance DRC).
+    /// Swept wire/bundle solid bodies (checked by `harness.check` clearance DRC).
     pub segment_bodies: Vec<String>,
+    /// Swept outer sheathing sleeve bodies (`<harness>:sheath_<seg_id>`).
+    pub sheath_bodies: Vec<String>,
     /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
     pub hardware_bodies: Vec<String>,
     /// Localized termination/pass-through contact zones `(world_center, radius_mm)` where shallow

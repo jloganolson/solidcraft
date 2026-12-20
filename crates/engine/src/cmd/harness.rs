@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::construct::GeoRef;
 use solidcraft_doc::harness::{
     ConnectorMeta, ContactPlating, CoveringKind, CoveringSpec, EvaluatedHarnessRoute, HarnessClipSpec, HarnessPortSpec, HarnessRouteSpec,
-    RouteNodeKind, RouteNodeSpec, RoutePoint, RouteSegmentSpec,
+    RouteNodeKind, RouteNodeSpec, RoutePoint, RouteSegmentSpec, SheathDisplayMode, WireLayMode, WireRenderMode,
 };
 use solidcraft_doc::{Dir, Expr, FeatureKind, Position};
 use solidcraft_feature_harness::auto_route::{AutoRouteRequest, ObstacleField, auto_route_segment};
@@ -27,6 +27,7 @@ use solidcraft_feature_harness::drc::{
     ring_lug_expected_stud_axis, run_drc,
 };
 use solidcraft_feature_harness::spline_graph::{ResolvedNodeKind, project_point_onto_plane, unit_dir};
+use solidcraft_feature_harness::wire_packing::check_individual_wire_bends;
 use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
 use solidcraft_feature_harness::nailboard_scene::{NailboardSceneOptions, SheetPreset, build_nailboard_scene};
 use solidcraft_feature_harness::netlist::{
@@ -121,12 +122,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("pipe")
         .contract(&ROUTE_CREATE_CONTRACT)
         .output(output_schema_for::<HarnessRouteResult>)
-        .params("name: string; nodes: [{id, kind: port|clip|branch|waypoint, refdes?, tag?, position?, tangent?, occurrence_path?}]; segments: [{id, from, to, clips?, waypoints?, covering?, slack_percent?, extra_length?, is_dynamic?, min_bend_factor?, min_bend_radius_floor?, fallback_od?}]; netlist_filter?: [cable_id]; packing_factor?: expr → {feature_id, name, bodies, total_bundle_length_mm, routed_wires, segments}"),
+        .params("name: string; nodes: [{id, kind: port|clip|branch|waypoint, refdes?, tag?, position?, tangent?, occurrence_path?}]; segments: [{id, from, to, clips?, waypoints?, covering?, lay_mode?: auto|parallel|twisted|braided, slack_percent?, extra_length?, is_dynamic?, min_bend_factor?, min_bend_radius_floor?, fallback_od?}]; wire_mode?: individual|bundle; sheath_mode?: solid|translucent|peeled|hidden; sheath_peel_mm?: expr; netlist_filter?: [cable_id]; packing_factor?: expr → {feature_id, name, wire_mode, sheath_mode, bodies, sheath_bodies, total_bundle_length_mm, routed_wires, swept_wires, segments}"),
     CommandSpec::new("harness.route.edit", "Edit Harness Route", crate::checked!("harness.route.edit", route_edit))
         .icon("spline")
         .contract(&ROUTE_EDIT_CONTRACT)
         .output(output_schema_for::<HarnessRouteResult>)
-        .params("harness: name|feature_id; move_node?: {id, position}; set_covering?: {segment, covering}; set_slack?: {segment, slack_percent}; set_dynamic?: {segment, is_dynamic}; set_clips?: {segment, clips}; set_waypoints?: {segment, waypoints}; set_min_bend_factor?: {segment, min_bend_factor} → updated route"),
+        .params("harness: name|feature_id; wire_mode?: individual|bundle; sheath_mode?: solid|translucent|peeled|hidden; sheath_peel_mm?: expr; set_lay_mode?: {segment, lay_mode}; move_node?: {id, position}; set_covering?: {segment, covering}; set_slack?: {segment, slack_percent}; set_dynamic?: {segment, is_dynamic}; set_clips?: {segment, clips}; set_waypoints?: {segment, waypoints}; set_min_bend_factor?: {segment, min_bend_factor} → updated route"),
     CommandSpec::new("harness.route.delete", "Delete Harness Route", crate::checked!("harness.route.delete", route_delete))
         .icon("delete")
         .contract(&ROUTE_DELETE_CONTRACT)
@@ -418,6 +419,34 @@ fn parse_route_nodes(cmd: &str, raw_nodes: &[Value]) -> Result<Vec<RouteNodeSpec
     Ok(out)
 }
 
+fn parse_wire_mode(cmd: &str, raw: &str) -> Result<WireRenderMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "individual" | "wires" | "physical" => Ok(WireRenderMode::Individual),
+        "bundle" | "legacy" | "tube" => Ok(WireRenderMode::Bundle),
+        other => Err(bad(cmd, format!("unknown `wire_mode` `{other}` (expected individual or bundle)"))),
+    }
+}
+
+fn parse_sheath_mode(cmd: &str, raw: &str) -> Result<SheathDisplayMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "solid" | "opaque" => Ok(SheathDisplayMode::Solid),
+        "translucent" | "xray" | "x-ray" | "transparent" => Ok(SheathDisplayMode::Translucent),
+        "peeled" | "retracted" | "cutaway" => Ok(SheathDisplayMode::Peeled),
+        "hidden" | "none" | "bare" => Ok(SheathDisplayMode::Hidden),
+        other => Err(bad(cmd, format!("unknown `sheath_mode` `{other}` (expected solid, translucent, peeled, or hidden)"))),
+    }
+}
+
+fn parse_lay_mode(cmd: &str, raw: &str) -> Result<WireLayMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(WireLayMode::Auto),
+        "parallel" | "straight" => Ok(WireLayMode::Parallel),
+        "twisted" | "helical" => Ok(WireLayMode::Twisted),
+        "braided" | "woven" | "braid" => Ok(WireLayMode::Braided),
+        other => Err(bad(cmd, format!("unknown `lay_mode` `{other}` (expected auto, parallel, twisted, or braided)"))),
+    }
+}
+
 fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmentSpec>> {
     if raw_segs.is_empty() || raw_segs.len() > 256 {
         return Err(bad(cmd, "`segments` must contain between 1 and 256 entries"));
@@ -472,6 +501,11 @@ fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmen
             None | Some(Value::Null) => None,
             Some(ov) => Some(parse_expr_val(cmd, "fallback_od", ov)?),
         };
+        let lay_mode = match obj.get("lay_mode") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(parse_lay_mode(cmd, s)?),
+            Some(_) => return Err(bad(cmd, "`lay_mode` must be a string (auto|parallel|twisted|braided)")),
+        };
         out.push(RouteSegmentSpec {
             id: id.to_string(),
             from: from.to_string(),
@@ -485,6 +519,7 @@ fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmen
             min_bend_radius_floor,
             fallback_od,
             is_dynamic,
+            lay_mode,
         });
     }
     Ok(out)
@@ -608,12 +643,27 @@ fn route_result_json(cmd: &str, route: &EvaluatedHarnessRoute) -> Result<Value> 
             is_dynamic: seg.is_dynamic,
         })
         .collect();
+    let wire_mode_str = match route.wire_mode {
+        WireRenderMode::Individual => "individual",
+        WireRenderMode::Bundle => "bundle",
+    };
+    let sheath_mode_str = match route.sheath_mode {
+        SheathDisplayMode::Solid => "solid",
+        SheathDisplayMode::Translucent => "translucent",
+        SheathDisplayMode::Peeled => "peeled",
+        SheathDisplayMode::Hidden => "hidden",
+    };
+    let swept_wires = route.bodies.iter().filter(|b| b.contains(":wire_")).count();
     let res = HarnessRouteResult {
         feature_id: route.feature_id,
         name: route.name.clone(),
+        wire_mode: wire_mode_str.to_string(),
+        sheath_mode: sheath_mode_str.to_string(),
         bodies: route.bodies.clone(),
+        sheath_bodies: route.sheath_bodies.clone(),
         total_bundle_length_mm: total_len,
         routed_wires: route.routed_wires.len(),
+        swept_wires,
         segments,
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
@@ -1127,7 +1177,28 @@ fn route_create(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_expr_val(cmd, "packing_factor", v)?),
     };
-    let spec = HarnessRouteSpec { name: name.clone(), nodes, segments, netlist_filter: req.netlist_filter, packing_factor };
+    let wire_mode = match req.wire_mode.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_wire_mode(cmd, raw)?),
+    };
+    let sheath_mode = match req.sheath_mode.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_sheath_mode(cmd, raw)?),
+    };
+    let sheath_peel_mm = match &req.sheath_peel_mm {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_expr_val(cmd, "sheath_peel_mm", v)?),
+    };
+    let spec = HarnessRouteSpec {
+        name: name.clone(),
+        nodes,
+        segments,
+        netlist_filter: req.netlist_filter,
+        packing_factor,
+        wire_mode,
+        sheath_mode,
+        sheath_peel_mm,
+    };
 
     let added = super::features::add_feature_local(s, p, FeatureKind::HarnessRoute { spec: Box::new(spec) })?;
     let fid = added.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "missing feature id".into()))?;
@@ -1224,6 +1295,22 @@ fn route_edit(s: &mut Session, p: &Value) -> Result<Value> {
             let expr = parse_expr_val(cmd, "min_bend_factor", val)?;
             let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
             seg.min_bend_factor = expr;
+        }
+        if let Some(ref lmv) = req.set_lay_mode {
+            let sid = lmv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_lay_mode.segment` is required"))?;
+            let val = lmv.get("lay_mode").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_lay_mode.lay_mode` is required"))?;
+            let lm = parse_lay_mode(cmd, val)?;
+            let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
+            seg.lay_mode = Some(lm);
+        }
+        if let Some(ref wm) = req.wire_mode {
+            spec.wire_mode = Some(parse_wire_mode(cmd, wm)?);
+        }
+        if let Some(ref sm) = req.sheath_mode {
+            spec.sheath_mode = Some(parse_sheath_mode(cmd, sm)?);
+        }
+        if let Some(ref sp) = req.sheath_peel_mm {
+            spec.sheath_peel_mm = if sp.is_null() { None } else { Some(parse_expr_val(cmd, "sheath_peel_mm", sp)?) };
         }
     }
 
@@ -2786,6 +2873,9 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     // 1. Static nominal pose check.
     for route in &nominal_routes {
         let mut rep = run_drc(&route.segments, &route.nodes, &s.doc.harness_netlist, opts, None);
+        if opts.check_bend_radius && !route.wires.is_empty() {
+            rep.bend_violations.extend(check_individual_wire_bends(&route.wires, None));
+        }
         if check_clearance {
             rep.clearance_hits.extend(check_route_clearance(s, route, clearance_mm, None)?);
         }
@@ -2835,6 +2925,9 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
                     pose_opts.check_plating_parity = false;
                     pose_opts.check_unsupported_spans = false;
                     let mut rep = run_drc(&posed.segments, &posed.nodes, &scratch.doc.harness_netlist, pose_opts, Some(&pose_label));
+                    if pose_opts.check_bend_radius && !posed.wires.is_empty() {
+                        rep.bend_violations.extend(check_individual_wire_bends(&posed.wires, Some(&pose_label)));
+                    }
                     rep.over_stretch_violations.extend(check_dynamic_overstretch(&nom.segments, &posed.segments, &pose_label));
                     if check_clearance {
                         rep.clearance_hits.extend(check_route_clearance(&mut scratch, posed, clearance_mm, Some(&pose_label))?);

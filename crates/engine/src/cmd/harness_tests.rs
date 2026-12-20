@@ -818,12 +818,13 @@ fn harness_breakout_collars_ring_lug_hardware_library_and_floating_breakout_drc(
         }),
     );
 
-    // Route with a midair floating breakout at Z=70 (64 mm above ChassisFloor, no P-clamp!).
+    // Route in `bundle` mode to verify tapered breakout collars + midair floating breakout DRC!
     run(
         &mut s,
         "harness.route.create",
         json!({
             "name": "H_VERIFY",
+            "wire_mode": "bundle",
             "nodes": [
                 {"id": "a", "kind": "port", "refdes": "LUG_A"},
                 {"id": "b", "kind": "port", "refdes": "LUG_B"},
@@ -873,4 +874,150 @@ fn harness_breakout_collars_ring_lug_hardware_library_and_floating_breakout_drc(
 
     let clean = run(&mut s, "harness.check", json!({"harness": "H_VERIFY", "check_clearance": false}));
     assert_eq!(clean["ok"], true, "fixed harness must pass all Layer 1 + Layer 2a checks cleanly: {clean}");
+}
+
+#[test]
+fn harness_individual_wires_braided_peelable_translucent_sheathing_and_wire_bend_drc() {
+    let mut s = Session::default();
+
+    // 5-cord multi-color harness between a 6-pin Micro-Fit 3.0 header and a 5-pin JST-EH connector
+    // (proving exact 5 cords = 5 real swept B-Rep conductors + separate peelable/translucent sheathing!).
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "merge_mode": "replace",
+            "connectors": {
+                "J_A": {"type": "Molex Micro-Fit 3.0", "pincount": 6, "plating": "tin"},
+                "J_B": {"type": "JST EH 5P", "pincount": 5, "plating": "tin"}
+            },
+            "cables": {
+                "W_5CORD": {
+                    "gauge": "22 AWG",
+                    "insulation": "ptfe",
+                    "wirecount": 5,
+                    "colors": ["RD", "BK", "YE", "GN", "BU"],
+                    "type": "5-Conductor Braided Signal Loom"
+                }
+            },
+            "connections": [
+                {"from": "J_A:1", "cable": "W_5CORD:1", "to": "J_B:1"},
+                {"from": "J_A:2", "cable": "W_5CORD:2", "to": "J_B:2"},
+                {"from": "J_A:3", "cable": "W_5CORD:3", "to": "J_B:3"},
+                {"from": "J_A:4", "cable": "W_5CORD:4", "to": "J_B:4"},
+                {"from": "J_A:5", "cable": "W_5CORD:5", "to": "J_B:5"}
+            ]
+        }),
+    );
+
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "J_A",
+            "anchor": [0.0, 0.0, 20.0],
+            "connector_id": "molex_microfit_3_0_rcpt",
+            "pad_normal": [1, 0, 0],
+            "exit_dir": [1, 0, 0],
+            "stub_length": "10 mm"
+        }),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "J_B",
+            "anchor": [180.0, 0.0, 20.0],
+            "connector_id": "jst_eh",
+            "pad_normal": [-1, 0, 0],
+            "exit_dir": [-1, 0, 0],
+            "stub_length": "10 mm"
+        }),
+    );
+
+    // 1. Default `wire_mode: "individual"` with `lay_mode: "braided"` and `sheath_mode: "solid"`.
+    let solid_route = run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_5CORD",
+            "wire_mode": "individual",
+            "sheath_mode": "solid",
+            "nodes": [
+                {"id": "a", "kind": "port", "refdes": "J_A"},
+                {"id": "b", "kind": "port", "refdes": "J_B"}
+            ],
+            "segments": [{
+                "id": "seg_braid",
+                "from": "a",
+                "to": "b",
+                "lay_mode": "braided",
+                "min_bend_factor": 5.0,
+                "covering": {"kind": "pet_braid", "wall_mm": 0.6}
+            }]
+        }),
+    );
+    assert_eq!(solid_route["wire_mode"], "individual");
+    assert_eq!(solid_route["sheath_mode"], "solid");
+    assert_eq!(solid_route["swept_wires"], 5, "5 cords MUST sweep as 5 distinct B-Rep wires: {solid_route}");
+    assert_eq!(solid_route["sheath_bodies"].as_array().unwrap().len(), 1, "must emit separate hollow sheath body");
+    let solid_sheath_len = {
+        let st = s.model.state();
+        for idx in 1..=5 {
+            assert!(st.body(&format!("H_5CORD:wire_W_5CORD_{idx}")).is_some(), "missing individual wire {idx}");
+        }
+        let sh = st.body("H_5CORD:sheath_seg_braid").expect("solid sheath body must exist");
+        let bb = sh.body.exact_bounds().unwrap();
+        bb.max.x - bb.min.x
+    };
+
+    let drc_ok = run(&mut s, "harness.check", json!({"harness": "H_5CORD", "check_clearance": false}));
+    assert_eq!(drc_ok["ok"], true, "clean braided 5-cord harness must pass DRC: {drc_ok}");
+
+    // 2. Toggle `sheath_mode: "translucent"` via `harness.route.edit` -> semi-transparent opacity ~0.28!
+    let trans_route = run(&mut s, "harness.route.edit", json!({"harness": "H_5CORD", "sheath_mode": "translucent"}));
+    assert_eq!(trans_route["sheath_mode"], "translucent");
+    {
+        let st = s.model.state();
+        let sh = st.body("H_5CORD:sheath_seg_braid").expect("translucent sheath body must exist");
+        let opacity = sh.body.paint().map(|p| p.opacity).unwrap_or(1.0);
+        assert!(opacity < 0.4, "translucent sheath must carry semi-transparent opacity, got {opacity}");
+    }
+
+    // 3. Toggle `sheath_mode: "peeled"` with `sheath_peel_mm: 55` -> strictly shorter retracted sleeve + cuffs!
+    let peeled_route = run(&mut s, "harness.route.edit", json!({"harness": "H_5CORD", "sheath_mode": "peeled", "sheath_peel_mm": 55}));
+    assert_eq!(peeled_route["sheath_mode"], "peeled");
+    {
+        let st = s.model.state();
+        let sh = st.body("H_5CORD:sheath_seg_braid").expect("peeled sheath body must exist");
+        let bb = sh.body.exact_bounds().unwrap();
+        let peeled_len = bb.max.x - bb.min.x;
+        assert!(
+            peeled_len < solid_sheath_len - 40.0,
+            "peeled sheath ({peeled_len:.1} mm) must retract substantially vs solid ({solid_sheath_len:.1} mm)"
+        );
+        assert!(st.body("H_5CORD:sheath_cuff_seg_braid_a").is_some(), "peeled cut edge must have start cuff");
+        assert!(st.body("H_5CORD:sheath_cuff_seg_braid_b").is_some(), "peeled cut edge must have end cuff");
+    }
+
+    // 4. Toggle `sheath_mode: "hidden"` -> sheath bodies removed cleanly while all 5 wires remain!
+    let hidden_route = run(&mut s, "harness.route.edit", json!({"harness": "H_5CORD", "sheath_mode": "hidden"}));
+    assert_eq!(hidden_route["sheath_mode"], "hidden");
+    assert_eq!(hidden_route["swept_wires"], 5);
+    assert!(hidden_route["sheath_bodies"].as_array().unwrap().is_empty());
+    {
+        let st = s.model.state();
+        assert!(st.body("H_5CORD:sheath_seg_braid").is_none(), "hidden mode must omit sheath body");
+        assert!(st.body("H_5CORD:wire_W_5CORD_1").is_some(), "bare wires must remain in hidden mode");
+    }
+
+    // 5. Kinked hairpin bend on individual wires -> per-wire bend DRC catches `wire:W_5CORD:*`!
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_B", "anchor": [8.0, 4.0, 20.0], "exit_dir": [1, 0, 0], "pad_normal": [1, 0, 0]}));
+    let drc_kink = run(&mut s, "harness.check", json!({"harness": "H_5CORD", "check_clearance": false, "check_port_exit": false}));
+    assert_eq!(drc_kink["ok"], false, "kinked individual wires must fail DRC: {drc_kink}");
+    let bv = drc_kink["bend_violations"].as_array().unwrap();
+    assert!(
+        bv.iter().any(|v| v["segment_id"].as_str().is_some_and(|s| s.starts_with("wire:W_5CORD:"))),
+        "per-wire bend DRC must report individual wire violation: {drc_kink}"
+    );
 }
