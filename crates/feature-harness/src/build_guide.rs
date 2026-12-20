@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+use crate::drc::ClipMountingHole;
 use crate::nailboard::FlattenedNailboard;
 use crate::netlist::{HarnessBom, HarnessMetadata, HarnessNetlist};
 use crate::spline_graph::EvaluatedSegment;
 use crate::wire_table::format_color_name;
 
-/// Optional robot-installation context (clips, dynamic joints, nailboard image path).
+/// Optional robot-installation context (clips, dynamic joints, nailboard image path, verified frame holes).
 #[derive(Clone, Debug, Default)]
 pub struct BuildGuideContext {
     /// Relative or display path to the companion 1:1 nailboard file (e.g. `"harness_nailboard.pdf"`).
@@ -20,6 +21,8 @@ pub struct BuildGuideContext {
     pub moving_joints: Vec<String>,
     /// Extra robot-specific installation notes.
     pub extra_notes: Vec<String>,
+    /// Verified frame-bolted P-clamp mounting holes (1:1 link to sheet metal DXF / frame CAD).
+    pub mounting_holes: Vec<ClipMountingHole>,
 }
 
 /// Termination hardware family inferred from connector type/MPN.
@@ -461,14 +464,46 @@ pub fn generate_build_guide_markdown(
                 } else {
                     " (route cleanly through guide without pinching insulation)"
                 };
+                let frame_hint = ctx
+                    .mounting_holes
+                    .iter()
+                    .find(|h| h.clip_tag == cs.tag)
+                    .map(|h| {
+                        format!(
+                            " bolted flush onto **`{}`** at `[{:.1}, {:.1}, {:.1}] mm` (Ø{:.1} mm hole)",
+                            h.frame_body, h.hole_xyz_mm[0], h.hole_xyz_mm[1], h.hole_xyz_mm[2], h.hole_diameter_mm
+                        )
+                    })
+                    .unwrap_or_default();
                 let _ = writeln!(
                     md,
-                    "{step_num}. Secure bundle **`{}`** at clip **`{}`** (station **{:.0} mm** from `{}`){sr}.",
+                    "{step_num}. Secure bundle **`{}`** at clip **`{}`** (station **{:.0} mm** from `{}`){frame_hint}{sr}.",
                     seg.id, cs.tag, cs.arc_length_mm, seg.from_node
                 );
                 step_num += 1;
             }
         }
+    }
+    if !ctx.mounting_holes.is_empty() {
+        let _ = writeln!(md, "\n### Frame P-Clamp Mounting Holes (1:1 Sheet-Metal / Chassis Link)\n");
+        let _ = writeln!(md, "| Clip Tag | Frame / Sheet-Metal Body | Hole Center (X, Y, Z mm) | Surface Normal | Hole Ø |");
+        let _ = writeln!(md, "| --- | --- | --- | --- | ---: |");
+        for h in &ctx.mounting_holes {
+            let _ = writeln!(
+                md,
+                "| `{}` | `{}` | `[{:.1}, {:.1}, {:.1}]` | `[{:.2}, {:.2}, {:.2}]` | Ø{:.1} mm |",
+                h.clip_tag,
+                h.frame_body,
+                h.hole_xyz_mm[0],
+                h.hole_xyz_mm[1],
+                h.hole_xyz_mm[2],
+                h.surface_normal[0],
+                h.surface_normal[1],
+                h.surface_normal[2],
+                h.hole_diameter_mm
+            );
+        }
+        let _ = writeln!(md);
     }
     if !ctx.moving_joints.is_empty() {
         for j in &ctx.moving_joints {

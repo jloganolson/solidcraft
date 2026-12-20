@@ -13,7 +13,7 @@ use solidcraft_feature_harness::spline_graph::{
     CenterlinePiece, ResolvedNode, ResolvedNodeKind, SegmentClipPass, SegmentInput, evaluate_harness_segments, project_point_onto_line,
     project_point_onto_plane, radial_dir, unit_dir, unit_dir_or,
 };
-use solidcraft_geom::PlaneGeom;
+use solidcraft_geom::{PlaneGeom, Vec3Geom};
 use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body, FaceSurface, PathPiece, PathSeg, PointPath, SpaceBezier, SweepControl};
 
@@ -171,6 +171,10 @@ pub(crate) fn eval_harness_port(
     }
     let stub_length_mm = eval_length(vals, &spec.stub_length)?.max(0.0);
     let internal_length_mm = eval_length(vals, &spec.internal_length)?.max(0.0);
+    let mating_clearance_mm = match &spec.mating_clearance {
+        Some(mc) => Some(eval_length(vals, mc)?.max(0.0)),
+        None => None,
+    };
 
     let xform = path_world_transform(doc, &spec.occurrence_path, f.component);
     let world_origin = apply_point(&xform, local_origin);
@@ -212,6 +216,7 @@ pub(crate) fn eval_harness_port(
             world_exit_dir,
             stub_length_mm,
             internal_length_mm,
+            mating_clearance_mm,
             owner_body,
             meta,
         },
@@ -270,6 +275,27 @@ fn circle_region(radius: f64) -> Region2 {
             segs: vec![
                 Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: pi },
                 Seg2::Arc { center: Vec2::ZERO, radius, start: pi, sweep: pi },
+            ],
+        },
+        holes: Vec::new(),
+    }
+}
+
+/// Build a rectangular `Region2` centered at `(0, 0)` of width `w` and height `h`.
+fn rect_region(w: f64, h: f64) -> Region2 {
+    let hw = (w * 0.5).max(0.5);
+    let hh = (h * 0.5).max(0.5);
+    let p0 = Vec2::new(-hw, -hh);
+    let p1 = Vec2::new(hw, -hh);
+    let p2 = Vec2::new(hw, hh);
+    let p3 = Vec2::new(-hw, hh);
+    Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line { a: p0, b: p1 },
+                Seg2::Line { a: p1, b: p2 },
+                Seg2::Line { a: p2, b: p3 },
+                Seg2::Line { a: p3, b: p0 },
             ],
         },
         holes: Vec::new(),
@@ -559,18 +585,64 @@ pub(crate) fn eval_harness_route(
         }
     }
 
-    // Emit visible 3D connector backshell / strain-relief collars at every routed Port node
-    // and register each port's localized termination contact zone.
+    // Snapshot existing non-harness chassis bodies before emitting route hardware so clip tabs can seat flush on frame faces.
+    let mut existing_harness_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for r in st.harness_routes.values() {
+        for b in &r.bodies {
+            existing_harness_names.insert(b.clone());
+        }
+    }
+    let frame_refs: Vec<(String, Body)> = st
+        .bodies
+        .iter()
+        .filter(|mb| !existing_harness_names.contains(&mb.name) && !mb.name.starts_with(&format!("{}:", spec.name)) && !mb.body.is_mesh())
+        .map(|mb| (mb.name.clone(), mb.body.clone()))
+        .collect();
+
+    // Emit realistic 3D connector housing silhouettes (rectangular Molex/JST plug, ring lug, barrel plug,
+    // or strain-relief collar) at every routed Port node and register each port's localized contact zone.
     for (nid, max_r) in port_max_radius {
         if let Some(node) = resolved_nodes.get(&nid)
             && let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, .. } = &node.kind
         {
             contact_zones.push((node.position, stub_length_mm.max(6.0) + max_r + 3.0));
-            let boot_len = (stub_length_mm * 0.48).clamp(4.5, 10.0);
-            if let Some(plane) = Plane::from_normal(node.position, *exit_dir)
-                && let Ok(mut bodies) = kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len)
-                && let Some(collar) = bodies.pop()
-            {
+            let meta = st
+                .harness_ports
+                .values()
+                .find(|p| p.refdes == *refdes)
+                .map(|p| p.meta.clone())
+                .or_else(|| doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
+                .unwrap_or_default();
+            let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
+            let is_ring = low.contains("ring") || low.contains("stud") || low.contains("lug");
+            let is_barrel = low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12");
+            let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
+
+            let solid_opt = if let Some(plane) = Plane::from_normal(node.position, *exit_dir) {
+                if is_rect {
+                    let pins = meta.pincount.max(2);
+                    let (cols, rows) = if pins >= 6 { (pins.div_ceil(2), 2) } else { (pins, 1) };
+                    let pitch = if low.contains("jst") || low.contains("ph") { 2.2 } else { 4.2 };
+                    let w = (f64::from(cols) * pitch + 2.6).clamp(max_r * 2.1, 34.0);
+                    let h = (f64::from(rows) * pitch + 2.4).clamp(max_r * 1.9, 14.0);
+                    let depth = (stub_length_mm * 0.55).clamp(6.0, 11.0);
+                    kernel::extrude(&plane, &[rect_region(w, h)], -depth * 0.45, depth * 0.55).ok().and_then(|mut v| v.pop())
+                } else if is_barrel {
+                    let len = (stub_length_mm * 0.75).clamp(8.0, 15.0);
+                    kernel::extrude(&plane, &[circle_region((max_r + 2.0).clamp(4.5, 6.5))], -2.0, len).ok().and_then(|mut v| v.pop())
+                } else if is_ring {
+                    let w = (max_r * 2.4).clamp(7.0, 12.0);
+                    let h = (max_r * 1.4).clamp(3.0, 5.0);
+                    kernel::extrude(&plane, &[rect_region(w, h)], -4.0, 4.0).ok().and_then(|mut v| v.pop())
+                } else {
+                    let boot_len = (stub_length_mm * 0.48).clamp(4.5, 10.0);
+                    kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len).ok().and_then(|mut v| v.pop())
+                }
+            } else {
+                None
+            };
+
+            if let Some(collar) = solid_opt {
                 let body_name = format!("{}:port_{refdes}", spec.name);
                 st.bodies.retain(|b| b.name != body_name);
                 let mut mb = ModelBody::new(body_name.clone(), collar, f.id);
@@ -582,7 +654,7 @@ pub(crate) fn eval_harness_route(
         }
     }
 
-    // Emit visible 3D P-clamp / bulkhead grommet collars at every referenced Clip station.
+    // Emit visible 3D P-clamp collars + flush mounting tabs anchored to real frame faces at every Clip station.
     for (tag, (pos, axis, max_r, len)) in clip_collar_specs {
         if let Some(plane) = Plane::from_normal(pos, axis)
             && let Ok(mut bodies) = kernel::extrude(&plane, &[annulus_region(max_r + 2.5, max_r + 0.15)], -len * 0.5, len * 0.5)
@@ -595,6 +667,65 @@ pub(crate) fn eval_harness_route(
             st.bodies.push(mb);
             created_bodies.push(body_name.clone());
             hardware_bodies.push(body_name);
+        }
+
+        // If a real frame planar face sits within flush P-clamp reach, emit the bolted mounting tang right on that face!
+        let reach = max_r + 12.0;
+        let mut nearest_plane: Option<(Vec3, Vec3, f64, usize)> = None;
+        for (idx, (_, fb)) in frame_refs.iter().enumerate() {
+            let cap = nearest_plane.map_or(reach, |np| np.2);
+            if let Some((d, fi)) = fb.face_and_dist_at(pos, cap)
+                && let Some(FaceSurface::Plane { point, normal, .. }) = kernel::face_surface(fb, fi)
+            {
+                let mut n = unit_dir_or(Vec3::from(normal), Vec3::Z);
+                let sp = project_point_onto_plane(pos, point, n);
+                if (pos - sp).dot(n) < 0.0 {
+                    n = n * -1.0;
+                }
+                nearest_plane = Some((sp, n, d, idx));
+            }
+        }
+        if let Some((sp, n, _d, fb_idx)) = nearest_plane
+            && let Some(axis_u) = unit_dir(axis)
+            && n.dot(axis_u).abs() < 0.85
+            && let Some(side_u) = unit_dir(n.cross(axis_u))
+        {
+            let fb = &frame_refs[fb_idx].1;
+            let bolt_off = (max_r + 4.5).clamp(7.0, 12.0);
+            let chosen_side = [side_u, side_u * -1.0]
+                .into_iter()
+                .find(|&s| {
+                    let q = sp + s * bolt_off;
+                    fb.contains(q - n * 0.4) || fb.contains(q + n * 0.4)
+                })
+                .unwrap_or(side_u);
+            let tab_ctr = sp + chosen_side * (bolt_off * 0.55);
+            let tab_y = unit_dir_or(n.cross(chosen_side), axis_u);
+            let tab_plane = Plane { origin: tab_ctr, x: chosen_side, y: tab_y };
+            if let Ok(mut bodies) = kernel::extrude(&tab_plane, &[rect_region(bolt_off + 7.0, len.clamp(8.0, 12.0))], 0.0, 2.4)
+                && let Some(tab) = bodies.pop()
+            {
+                let tab_name = format!("{}:clip_tab_{tag}", spec.name);
+                st.bodies.retain(|b| b.name != tab_name);
+                let mut mb = ModelBody::new(tab_name.clone(), tab, f.id);
+                mb.component = f.component;
+                st.bodies.push(mb);
+                created_bodies.push(tab_name.clone());
+                hardware_bodies.push(tab_name);
+            }
+            let bolt_ctr = sp + chosen_side * bolt_off + n * 2.4;
+            let bolt_plane = Plane { origin: bolt_ctr, x: chosen_side, y: tab_y };
+            if let Ok(mut bodies) = kernel::extrude(&bolt_plane, &[circle_region(3.4)], 0.0, 3.2)
+                && let Some(bolt) = bodies.pop()
+            {
+                let bolt_name = format!("{}:clip_bolt_{tag}", spec.name);
+                st.bodies.retain(|b| b.name != bolt_name);
+                let mut mb = ModelBody::new(bolt_name.clone(), bolt, f.id);
+                mb.component = f.component;
+                st.bodies.push(mb);
+                created_bodies.push(bolt_name.clone());
+                hardware_bodies.push(bolt_name);
+            }
         }
     }
 

@@ -4,8 +4,12 @@
 //! 3. Dynamic segment strain-relief bracketing (moving spans must be clamped by `is_strain_relief`
 //!    clips on both sides so flex never reaches connector crimps).
 //! 4. Contact plating parity (forbids Tin↔Gold mating across `ConnectorMate` or paired ports).
-//! 5. Connector mate co-location & opposing-axis alignment (`[A, ===, B]`).
-//! 6. Dynamic joint-sweep over-stretch check (posed arc length must not exceed nominal cut length).
+//! 5. Connector mate co-location & opposing-axis alignment (`[A, ===, B]`) + double-crimp cavity check.
+//! 6. Port straight-exit / breakout turn clearance (forbids cramped 90° T-bone turns right behind plugs).
+//! 7. Maximum unsupported static cable span spacing (catches free-floating / unclamped runs).
+//! 8. Dynamic joint-sweep over-stretch check (posed arc length must not exceed nominal cut length).
+//! 9. Engine-level exact B-Rep clearance, clip-to-frame anchoring (catches floating clips & sheet-metal
+//!    edge/cutout overhangs), and automatic frame mounting-hole reporting.
 
 use std::collections::BTreeMap;
 
@@ -133,6 +137,90 @@ pub struct ClearanceHit {
     pub overlap: bool,
 }
 
+/// Port wire-exit strain-relief, cramped branch-turn, or unplug-clearance violation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PortExitViolation {
+    /// Connector refdes.
+    pub refdes: String,
+    /// Segment ID attached to this port.
+    pub segment_id: String,
+    /// Optional pose description for kinematic sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<String>,
+    /// Violation kind (`"short_breakout_turn"`, `"short_stub"`, or `"unplug_blocked"`).
+    pub kind: String,
+    /// Measured straight exit run or unplug clearance (mm).
+    pub actual_mm: f64,
+    /// Required straight exit run or clearance (mm).
+    pub required_mm: f64,
+    /// Breakout turn angle at the adjacent branch node (degrees), if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_angle_deg: Option<f64>,
+    /// 3D world point of the violation (mm).
+    pub point: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Free-floating / unsupported cable run exceeding maximum clip spacing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnsupportedSpanViolation {
+    /// Segment ID (or longest segment in an unclamped harness).
+    pub segment_id: String,
+    /// Measured unsupported span length between consecutive clips/ports (mm).
+    pub span_length_mm: f64,
+    /// Maximum allowed unsupported span (mm).
+    pub max_span_mm: f64,
+    /// 3D midpoint where a frame-bolted P-clamp should be added (mm).
+    pub midpoint: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// P-clamp / clip anchoring failure against real frame/chassis B-Rep solids.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipAnchorViolation {
+    /// Clip tag.
+    pub clip_tag: String,
+    /// Failure kind (`"floating"` or `"edge_overhang"`).
+    pub kind: String,
+    /// Measured distance from clip center to nearest frame solid (mm).
+    pub distance_to_frame_mm: f64,
+    /// Maximum allowed structural reach (mm).
+    pub max_reach_mm: f64,
+    /// Nearest frame body name, if any solid was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_body: Option<String>,
+    /// Clip 3D centerline position (mm).
+    pub clip_point: [f64; 3],
+    /// Attempted fastener hole 3D position (mm), if evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bolt_point: Option<[f64; 3]>,
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Verified frame-bolted P-clamp mounting hole coordinate (1:1 link to sheet metal DXF / frame CAD).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipMountingHole {
+    /// Clip tag.
+    pub clip_tag: String,
+    /// Exact frame / sheet-metal body name the clamp bolts onto.
+    pub frame_body: String,
+    /// Closest point on the frame face directly beneath the bundle centerline (mm).
+    pub surface_point_mm: [f64; 3],
+    /// Verified M4 fastener hole center on the frame face (mm).
+    pub hole_xyz_mm: [f64; 3],
+    /// Unit outward normal of the frame mounting face.
+    pub surface_normal: [f64; 3],
+    /// Perpendicular offset from frame face to bundle centerline (mm).
+    pub clip_offset_mm: f64,
+    /// Recommended laser-cut / drilled clearance hole diameter (mm, default `4.5` for M4).
+    pub hole_diameter_mm: f64,
+    /// True when solid frame material backs the full `4.0 mm` edge-margin ring around the hole.
+    pub edge_margin_ok: bool,
+}
+
 /// Options controlling which DRC checks run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrcOptions {
@@ -146,12 +234,20 @@ pub struct DrcOptions {
     pub check_plating_parity: bool,
     /// Check physical co-location of mated connectors (`===`).
     pub check_mates: bool,
+    /// Check straight exit / breakout turn clearance at every connector port.
+    pub check_port_exit: bool,
+    /// Check maximum unsupported cable span between clamps.
+    pub check_unsupported_spans: bool,
     /// Maximum allowed center separation for mated connectors (mm).
     pub max_mate_distance_mm: f64,
     /// Maximum allowed axis angular mismatch for mated connectors (deg).
     pub max_mate_axis_deg: f64,
     /// Clip fill limit ratio (default `1.0` against `max_bundle_od`).
     pub max_clip_fill_ratio: f64,
+    /// Maximum allowed unsupported static span without a clamp (mm, default `300.0`).
+    pub max_unsupported_span_mm: f64,
+    /// Maximum allowed branch turn angle (deg) immediately behind a port when run < required exit (default `45.0`).
+    pub max_short_port_turn_deg: f64,
 }
 
 impl Default for DrcOptions {
@@ -162,9 +258,13 @@ impl Default for DrcOptions {
             check_strain_relief: true,
             check_plating_parity: true,
             check_mates: true,
+            check_port_exit: true,
+            check_unsupported_spans: true,
             max_mate_distance_mm: 25.0,
             max_mate_axis_deg: 15.0,
             max_clip_fill_ratio: 1.0,
+            max_unsupported_span_mm: 300.0,
+            max_short_port_turn_deg: 45.0,
         }
     }
 }
@@ -188,6 +288,18 @@ pub struct DrcReport {
     pub over_stretch_violations: Vec<OverStretchViolation>,
     /// 3D B-Rep clearance / interference hits (populated by engine `inspect.clearance`).
     pub clearance_hits: Vec<ClearanceHit>,
+    /// Port wire-exit, cramped branch turn, and unplug-clearance violations.
+    #[serde(default)]
+    pub port_exit_violations: Vec<PortExitViolation>,
+    /// Unsupported free-floating cable span violations.
+    #[serde(default)]
+    pub unsupported_span_violations: Vec<UnsupportedSpanViolation>,
+    /// Floating or edge-overhanging clip anchoring violations (populated by engine B-Rep check).
+    #[serde(default)]
+    pub clip_anchor_violations: Vec<ClipAnchorViolation>,
+    /// Verified frame-bolted P-clamp mounting holes (1:1 link to sheet metal DXF / frame CAD).
+    #[serde(default)]
+    pub mounting_holes: Vec<ClipMountingHole>,
 }
 
 impl DrcReport {
@@ -199,7 +311,10 @@ impl DrcReport {
             && self.plating_mismatches.is_empty()
             && self.mate_violations.is_empty()
             && self.over_stretch_violations.is_empty()
-            && self.clearance_hits.is_empty();
+            && self.clearance_hits.is_empty()
+            && self.port_exit_violations.is_empty()
+            && self.unsupported_span_violations.is_empty()
+            && self.clip_anchor_violations.is_empty();
     }
 
     /// Merge violations from another report (e.g. a kinematic sweep pose).
@@ -211,6 +326,14 @@ impl DrcReport {
         self.mate_violations.extend(other.mate_violations);
         self.over_stretch_violations.extend(other.over_stretch_violations);
         self.clearance_hits.extend(other.clearance_hits);
+        self.port_exit_violations.extend(other.port_exit_violations);
+        self.unsupported_span_violations.extend(other.unsupported_span_violations);
+        self.clip_anchor_violations.extend(other.clip_anchor_violations);
+        for hole in other.mounting_holes {
+            if !self.mounting_holes.iter().any(|h| h.clip_tag == hole.clip_tag) {
+                self.mounting_holes.push(hole);
+            }
+        }
         self.recompute_ok();
     }
 }
@@ -420,8 +543,153 @@ pub fn run_drc(
         }
     }
 
+    // 6. Port straight-exit & cramped branch-turn check (prevents hard 90° turns right behind plugs).
+    if opts.check_port_exit {
+        for seg in segments {
+            let endpoints = [(&seg.from_node, &seg.to_node, true), (&seg.to_node, &seg.from_node, false)];
+            for &(port_nid, far_nid, port_is_from) in &endpoints {
+                let Some(port_node) = nodes.get(port_nid) else { continue };
+                let ResolvedNodeKind::Port { refdes, stub_length_mm, .. } = &port_node.kind else { continue };
+
+                let pincount = netlist.connectors.get(refdes).map_or(0, |c| c.meta.pincount);
+                let is_multipin = pincount >= 4 || seg.sizing.wire_count >= 4;
+                let od = seg.sizing.bundle_od_mm;
+
+                // 6a. Multi-pin plug must have enough straight strain-relief stub before spline curvature.
+                let min_stub_mm = if is_multipin { (0.5 * od).clamp(4.0, 10.0) } else { 0.0 };
+                if is_multipin && *stub_length_mm + 1e-6 < min_stub_mm {
+                    let p = port_node.position;
+                    report.port_exit_violations.push(PortExitViolation {
+                        refdes: refdes.clone(),
+                        segment_id: seg.id.clone(),
+                        pose: pose_label.map(str::to_string),
+                        kind: "short_stub".into(),
+                        actual_mm: *stub_length_mm,
+                        required_mm: min_stub_mm,
+                        turn_angle_deg: None,
+                        point: [p.x, p.y, p.z],
+                        message: format!(
+                            "port `{refdes}` straight exit stub {:.1} mm is too short for multi-pin bundle OD {:.1} mm (requires >= {:.1} mm straight exit before bending)",
+                            stub_length_mm, od, min_stub_mm
+                        ),
+                    });
+                }
+
+                // 6b. Catch hard T-bone / right-angle branch turns placed immediately behind a connector.
+                let Some(far_node) = nodes.get(far_nid) else { continue };
+                if !matches!(far_node.kind, ResolvedNodeKind::Branch { .. }) {
+                    continue;
+                }
+                let required_exit_mm = (1.5 * od).max(if is_multipin { 14.0 } else { 8.0 });
+                if seg.arc_length_mm + 1e-6 >= required_exit_mm {
+                    continue;
+                }
+                // Incoming tangent along `seg` arriving at `far_node`.
+                let in_dir = if port_is_from { seg.end_tangent } else { seg.start_tangent * -1.0 };
+                let Some(in_unit) = in_dir.normalized() else { continue };
+
+                let mut worst_turn_deg = 0.0_f64;
+                for sib in segments {
+                    if sib.id == seg.id {
+                        continue;
+                    }
+                    let out_dir = if sib.from_node == *far_nid {
+                        Some(sib.start_tangent)
+                    } else if sib.to_node == *far_nid {
+                        Some(sib.end_tangent * -1.0)
+                    } else {
+                        None
+                    };
+                    if let Some(ov) = out_dir.and_then(|v| v.normalized()) {
+                        let angle = in_unit.dot(ov).clamp(-1.0, 1.0).acos().to_degrees();
+                        if angle > worst_turn_deg {
+                            worst_turn_deg = angle;
+                        }
+                    }
+                }
+                if worst_turn_deg > opts.max_short_port_turn_deg {
+                    let bp = far_node.position;
+                    report.port_exit_violations.push(PortExitViolation {
+                        refdes: refdes.clone(),
+                        segment_id: seg.id.clone(),
+                        pose: pose_label.map(str::to_string),
+                        kind: "short_breakout_turn".into(),
+                        actual_mm: seg.arc_length_mm,
+                        required_mm: required_exit_mm,
+                        turn_angle_deg: Some(worst_turn_deg),
+                        point: [bp.x, bp.y, bp.z],
+                        message: format!(
+                            "port `{refdes}` hits a {:.1}° turn at branch `{}` after only {:.1} mm (requires >= {:.1} mm straight exit for OD {:.1} mm bundle — move branch back or use a vertical top-entry header)",
+                            worst_turn_deg, far_nid, seg.arc_length_mm, required_exit_mm, od
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 7. Maximum unsupported static cable span check (catches free-floating unclamped runs).
+    if opts.check_unsupported_spans && opts.max_unsupported_span_mm.is_finite() && opts.max_unsupported_span_mm > 0.0 {
+        for seg in segments {
+            let mut stations = Vec::with_capacity(seg.clip_stations.len() + 2);
+            stations.push(0.0_f64);
+            for cs in &seg.clip_stations {
+                if cs.arc_length_mm.is_finite() && cs.arc_length_mm > 0.0 && cs.arc_length_mm < seg.arc_length_mm {
+                    stations.push(cs.arc_length_mm);
+                }
+            }
+            stations.push(seg.arc_length_mm);
+            stations.sort_by(|a, b| a.total_cmp(b));
+
+            for w in stations.windows(2) {
+                let span = w[1] - w[0];
+                if span > opts.max_unsupported_span_mm + 1e-6 {
+                    let frac = ((w[0] + w[1]) * 0.5 / seg.arc_length_mm.max(1e-6)).clamp(0.0, 1.0);
+                    let mid = sample_segment_midpoint(seg, frac);
+                    report.unsupported_span_violations.push(UnsupportedSpanViolation {
+                        segment_id: seg.id.clone(),
+                        span_length_mm: span,
+                        max_span_mm: opts.max_unsupported_span_mm,
+                        midpoint: [mid.x, mid.y, mid.z],
+                        message: format!(
+                            "segment `{}` has an unsupported {:.1} mm cable span without a frame clamp (max {:.0} mm) — add a bolted P-clamp near [{:.1}, {:.1}, {:.1}]",
+                            seg.id, span, opts.max_unsupported_span_mm, mid.x, mid.y, mid.z
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     report.recompute_ok();
     report
+}
+
+/// Approximate 3D point along an evaluated segment at fractional position `frac in [0, 1]`.
+fn sample_segment_midpoint(seg: &EvaluatedSegment, frac: f64) -> Vec3 {
+    let n = seg.pieces.len();
+    if n == 0 {
+        return Vec3::ZERO;
+    }
+    let scaled = (frac * (n as f64)).clamp(0.0, n as f64);
+    let idx = (scaled.floor() as usize).min(n - 1);
+    let local_t = (scaled - (idx as f64)).clamp(0.0, 1.0);
+    match &seg.pieces[idx] {
+        crate::spline_graph::CenterlinePiece::Line { a, b } => Vec3::new(
+            a[0] + (b[0] - a[0]) * local_t,
+            a[1] + (b[1] - a[1]) * local_t,
+            a[2] + (b[2] - a[2]) * local_t,
+        ),
+        crate::spline_graph::CenterlinePiece::CubicBezier { ctrl } => {
+            let pts = [
+                Vec3::new(ctrl[0][0], ctrl[0][1], ctrl[0][2]),
+                Vec3::new(ctrl[1][0], ctrl[1][1], ctrl[1][2]),
+                Vec3::new(ctrl[2][0], ctrl[2][1], ctrl[2][2]),
+                Vec3::new(ctrl[3][0], ctrl[3][1], ctrl[3][2]),
+            ];
+            crate::bend_check::eval_cubic(&pts, local_t).0
+        }
+    }
 }
 
 /// Check whether posed segments over-stretch beyond their nominal built lengths.
@@ -520,5 +788,98 @@ mod tests {
         assert!(!rep.ok);
         assert_eq!(rep.dynamic_strain_violations.len(), 1);
         assert_eq!(rep.plating_mismatches.len(), 1);
+    }
+
+    #[test]
+    fn catches_cramped_molex_right_turn_and_unsupported_long_span() {
+        // Reproduce a 12-pin Molex plug hitting a 90° T-bone turn after only 6 mm.
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "p_pdb".into(),
+            ResolvedNode {
+                id: "p_pdb".into(),
+                position: Vec3::new(226.0, 152.0, 58.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_BASE_PDB".into(),
+                    exit_dir: Vec3::Y,
+                    stub_length_mm: 6.0,
+                    internal_length_mm: 10.0,
+                },
+            },
+        );
+        nodes.insert(
+            "b_hub".into(),
+            ResolvedNode { id: "b_hub".into(), position: Vec3::new(226.0, 158.0, 58.0), kind: ResolvedNodeKind::Branch { tangent: None } },
+        );
+        nodes.insert(
+            "p_far".into(),
+            ResolvedNode {
+                id: "p_far".into(),
+                position: Vec3::new(-180.0, 158.0, 58.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_FAR".into(),
+                    exit_dir: Vec3::X,
+                    stub_length_mm: 12.0,
+                    internal_length_mm: 10.0,
+                },
+            },
+        );
+        let seg_drop = evaluate_segment(
+            &SegmentInput {
+                id: "s_pdb_drop".into(),
+                from_node: "p_pdb".into(),
+                to_node: "b_hub".into(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(10.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            },
+            &nodes,
+        )
+        .unwrap();
+        let seg_long = evaluate_segment(
+            &SegmentInput {
+                id: "s_long_trunk".into(),
+                from_node: "b_hub".into(),
+                to_node: "p_far".into(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(8.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            },
+            &nodes,
+        )
+        .unwrap();
+
+        let mut net = HarnessNetlist::default();
+        net.connectors.insert(
+            "J_BASE_PDB".into(),
+            LogicalConnector { refdes: "J_BASE_PDB".into(), meta: ConnectorMeta { pincount: 12, ..Default::default() } },
+        );
+
+        let rep = run_drc(&[seg_drop, seg_long], &nodes, &net, DrcOptions::default(), None);
+        assert!(!rep.ok);
+        assert!(
+            rep.port_exit_violations.iter().any(|v| v.refdes == "J_BASE_PDB" && v.kind == "short_breakout_turn"),
+            "must catch 90° T-bone turn 6 mm behind Molex 12P: {rep:?}"
+        );
+        assert!(
+            rep.unsupported_span_violations.iter().any(|v| v.segment_id == "s_long_trunk" && v.span_length_mm > 300.0),
+            "must catch 406 mm unclamped trunk span: {rep:?}"
+        );
     }
 }

@@ -559,6 +559,8 @@ pub struct EvaluatedHarnessPort {
     pub stub_length_mm: f64,
     /// Internal engagement allowance (mm).
     pub internal_length_mm: f64,
+    /// Optional plug-in / finger-access withdrawal clearance along exit axis (mm).
+    pub mating_clearance_mm: Option<f64>,
     /// Optional owning body name (ignored during clearance checks near port).
     pub owner_body: Option<String>,
     /// Connector metadata.

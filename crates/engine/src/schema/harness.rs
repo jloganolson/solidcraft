@@ -534,6 +534,24 @@ pub struct HarnessCheckParams {
     /// Check exact B-Rep clearance against non-harness chassis bodies (default `true`).
     #[serde(default)]
     pub check_clearance: Option<bool>,
+    /// Check straight port exit run & cramped 90° branch turns behind connectors (default `true`).
+    #[serde(default)]
+    pub check_port_exit: Option<bool>,
+    /// Check maximum unsupported static cable span without a frame clamp (default `true`).
+    #[serde(default)]
+    pub check_unsupported_spans: Option<bool>,
+    /// Maximum allowed unsupported cable span without a clamp in mm (default `300.0`).
+    #[serde(default)]
+    pub max_unsupported_span_mm: Option<f64>,
+    /// Check exact B-Rep clip-to-frame anchoring (catches floating clips & sheet-metal edge/cutout overhangs; default `true`).
+    #[serde(default)]
+    pub check_clip_anchoring: Option<bool>,
+    /// Extra reach beyond `max_bundle_od / 2` allowed from clip centerline to frame face in mm (default `12.0`).
+    #[serde(default)]
+    pub clip_anchor_reach_mm: Option<f64>,
+    /// Minimum solid sheet-metal edge margin around M4 P-clamp bolt holes in mm (default `3.5`).
+    #[serde(default)]
+    pub min_hole_edge_margin_mm: Option<f64>,
 }
 
 /// Result of `harness.check`.
@@ -548,6 +566,10 @@ pub struct HarnessCheckResult {
     pub mate_violations: Vec<Value>,
     pub over_stretch_violations: Vec<Value>,
     pub clearance_hits: Vec<Value>,
+    pub port_exit_violations: Vec<Value>,
+    pub unsupported_span_violations: Vec<Value>,
+    pub clip_anchor_violations: Vec<Value>,
+    pub mounting_holes: Vec<Value>,
 }
 
 /// Parameters for `harness.bom`.

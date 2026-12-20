@@ -97,6 +97,11 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
     run(
         &mut s,
         "solid.box",
+        json!({"corner": [22, 10, 20], "length": 8, "width": 60, "height": 200, "operation": "new", "body_name": "SpineRail"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
         json!({"corner": [0, 0, "spine_z"], "length": 80, "width": 80, "height": 20, "operation": "new", "body_name": "SpinePlate"}),
     );
 
@@ -195,9 +200,10 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
     assert!(route["bodies"].as_array().unwrap().len() >= 3);
     let len_before = route["total_bundle_length_mm"].as_f64().unwrap();
 
-    // 4. Clean DRC pass!
+    // 4. Clean DRC pass + verified frame mounting holes on SpineRail!
     let check = run(&mut s, "harness.check", json!({"harness": "H_UMB", "clearance_mm": 1.0}));
     assert_eq!(check["ok"], true, "expected clean DRC: {check}");
+    assert_eq!(check["mounting_holes"].as_array().unwrap().len(), 2, "expected 2 verified SpineRail M4 holes: {check}");
 
     // 5. Parametric rebuild: shift `spine_z` from 220 mm to 250 mm (+30 mm) and verify exact +30 mm delta!
     run(&mut s, "parameters.change", json!({"name": "spine_z", "expression": "250 mm"}));
@@ -258,6 +264,7 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
     assert!(md_text.contains("BEFORE Crimping End #2"));
     assert!(md_text.contains("Bench Multimeter Check"));
     assert!(md_text.contains("Install & Clamp onto the Robot"));
+    assert!(md_text.contains("Frame P-Clamp Mounting Holes"));
     let html_text = std::fs::read_to_string(&html_path).unwrap();
     assert!(html_text.contains("<!DOCTYPE html>"));
 
@@ -624,4 +631,114 @@ fn harness_auto_route_avoids_battery_inside_outer_shell_e2e() {
         .filter(|h| h["other_body"] == "Battery_Block" || h["other_body"] == "Chassis_Floor")
         .collect();
     assert!(battery_or_floor_hits.is_empty(), "auto-routed cable must completely clear Battery_Block and Chassis_Floor: {clean_chk}");
+}
+
+#[test]
+fn harness_drc_catches_floating_overhanging_clips_molex_hard_turn_and_unplug_blocker() {
+    let mut s = Session::default();
+    // Real sheet-metal belly floor: X=0..220, Y=0..140, Z=0..4 (4 mm steel plate).
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 220, "width": 140, "height": 4, "operation": "new", "body_name": "BellyFloor"}));
+    // Blocking wall placed right in front of J_BLOCKED's exit axis!
+    run(&mut s, "solid.box", json!({"corner": [205, 50, 10], "length": 10, "width": 40, "height": 40, "operation": "new", "body_name": "BlockerWall"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "J_MOLEX_12P": {"type": "Molex Mini-Fit Jr 12P", "mpn": "39-01-2120", "pincount": 12, "plating": "tin"},
+                "J_FAR_END":   {"type": "JST PHR-4", "mpn": "PHR-4", "pincount": 4, "plating": "tin"}
+            },
+            "cables": {
+                "W_MAIN": {"gauge": "16 AWG", "colors": ["RD", "BK", "YE", "GN"]}
+            },
+            "connections": [
+                {"from": "J_MOLEX_12P:1", "cable": "W_MAIN:1", "to": "J_FAR_END:1"},
+                {"from": "J_MOLEX_12P:2", "cable": "W_MAIN:2", "to": "J_FAR_END:2"},
+                {"from": "J_MOLEX_12P:3", "cable": "W_MAIN:3", "to": "J_FAR_END:3"},
+                {"from": "J_MOLEX_12P:4", "cable": "W_MAIN:4", "to": "J_FAR_END:4"}
+            ]
+        }),
+    );
+
+    // 1. Intentional faults:
+    //    - J_MOLEX_12P hits a 90° T-bone turn after only 6 mm
+    //    - J_FAR_END has mating_clearance=25 mm blocked by BlockerWall at 15 mm
+    //    - CL_FLOAT floats 48 mm in mid-air above BellyFloor
+    //    - CL_OVERHANG sits flush at Z=12 but hangs right over the outer Y=139 edge of BellyFloor!
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "J_MOLEX_12P", "anchor": [40.0, 100.0, 14.0], "exit_dir": [0, 1, 0], "stub_length": "6 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "J_FAR_END", "anchor": [190.0, 70.0, 24.0], "exit_dir": [1, 0, 0], "stub_length": "8 mm", "mating_clearance": "25 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({"tag": "CL_FLOAT", "anchor": [110.0, 90.0, 52.0], "axis": [1, 0, 0], "max_bundle_od": "16 mm", "is_strain_relief": true}),
+    );
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({"tag": "CL_OVERHANG", "anchor": [150.0, 142.0, 12.0], "axis": [1, 0, 0], "max_bundle_od": "16 mm", "is_strain_relief": true}),
+    );
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_FAULTY",
+            "nodes": [
+                {"id": "P1", "kind": "port", "refdes": "J_MOLEX_12P"},
+                {"id": "P2", "kind": "port", "refdes": "J_FAR_END"},
+                {"id": "B_CRAMPED", "kind": "branch", "position": [40.0, 106.0, 14.0]}
+            ],
+            "segments": [
+                {"id": "s_stub", "from": "P1", "to": "B_CRAMPED", "min_bend_factor": 4.0},
+                {"id": "s_run", "from": "B_CRAMPED", "to": "P2", "clips": ["CL_FLOAT", "CL_OVERHANG"], "min_bend_factor": 4.0}
+            ]
+        }),
+    );
+
+    let bad_chk = run(&mut s, "harness.check", json!({"harness": "H_FAULTY", "check_clearance": false}));
+    assert_eq!(bad_chk["ok"], false, "faulty harness must fail DRC: {bad_chk}");
+    let port_v = bad_chk["port_exit_violations"].as_array().unwrap();
+    assert!(
+        port_v.iter().any(|v| v["refdes"] == "J_MOLEX_12P" && v["kind"] == "short_breakout_turn"),
+        "must catch cramped 90° Molex turn: {bad_chk}"
+    );
+    assert!(
+        port_v.iter().any(|v| v["refdes"] == "J_FAR_END" && v["kind"] == "unplug_blocked"),
+        "must catch BlockerWall blocking unplug clearance: {bad_chk}"
+    );
+    let anchor_v = bad_chk["clip_anchor_violations"].as_array().unwrap();
+    assert!(
+        anchor_v.iter().any(|v| v["clip_tag"] == "CL_FLOAT" && v["kind"] == "floating"),
+        "must catch floating clip CL_FLOAT: {bad_chk}"
+    );
+    assert!(
+        anchor_v.iter().any(|v| v["clip_tag"] == "CL_OVERHANG" && v["kind"] == "edge_overhang"),
+        "must catch edge-overhanging clip CL_OVERHANG: {bad_chk}"
+    );
+
+    // 2. Now fix EVERY issue: vertical top-entry Molex exit (28 mm straight up), flip J_FAR_END away from wall,
+    //    and bolt BOTH clips flush onto BellyFloor (Z=12, Y=70 — plenty of edge margin)!
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_MOLEX_12P", "anchor": [40.0, 70.0, 14.0], "exit_dir": [0, 0, 1], "stub_length": "14 mm"}));
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_FAR_END", "anchor": [190.0, 70.0, 14.0], "exit_dir": [-1, 0, 0], "stub_length": "10 mm", "mating_clearance": "25 mm"}));
+    run(&mut s, "harness.clip.edit", json!({"tag": "CL_FLOAT", "anchor": [95.0, 70.0, 12.0], "axis": [1, 0, 0]}));
+    run(&mut s, "harness.clip.edit", json!({"tag": "CL_OVERHANG", "anchor": [145.0, 70.0, 12.0], "axis": [1, 0, 0]}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_FAULTY", "move_node": {"id": "B_CRAMPED", "position": [40.0, 70.0, 42.0]}}));
+
+    let good_chk = run(&mut s, "harness.check", json!({"harness": "H_FAULTY", "check_clearance": true, "clearance_mm": 1.5}));
+    assert_eq!(good_chk["ok"], true, "fixed flush-bolted harness must pass 100% cleanly: {good_chk}");
+    let holes = good_chk["mounting_holes"].as_array().unwrap();
+    assert_eq!(holes.len(), 2, "must export exact 2 M4 mounting holes on BellyFloor: {good_chk}");
+    for h in holes {
+        assert_eq!(h["frame_body"], "BellyFloor");
+        assert_eq!(h["hole_diameter_mm"], 4.5);
+        assert_eq!(h["edge_margin_ok"], true);
+    }
 }

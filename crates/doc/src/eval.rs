@@ -1742,6 +1742,46 @@ impl ModelState {
         if !self.frame_members.is_empty() {
             serde_json::to_string(&self.frame_members).unwrap_or_default().hash(&mut h);
         }
+        // Harness ports & clips so far: editing an earlier port/clip must invalidate downstream
+        // harness feature cache hits so stale evaluated ports/clips are never restored.
+        if !self.harness_ports.is_empty() {
+            for (fid, p) in &self.harness_ports {
+                fid.hash(&mut h);
+                p.refdes.hash(&mut h);
+                [
+                    p.world_origin.x,
+                    p.world_origin.y,
+                    p.world_origin.z,
+                    p.world_exit_dir.x,
+                    p.world_exit_dir.y,
+                    p.world_exit_dir.z,
+                    p.stub_length_mm,
+                    p.internal_length_mm,
+                    p.mating_clearance_mm.unwrap_or(-1.0),
+                ]
+                .map(f64::to_bits)
+                .hash(&mut h);
+            }
+        }
+        if !self.harness_clips.is_empty() {
+            for (fid, c) in &self.harness_clips {
+                fid.hash(&mut h);
+                c.tag.hash(&mut h);
+                [
+                    c.world_origin.x,
+                    c.world_origin.y,
+                    c.world_origin.z,
+                    c.world_axis.map_or(0.0, |a| a.x),
+                    c.world_axis.map_or(0.0, |a| a.y),
+                    c.world_axis.map_or(0.0, |a| a.z),
+                    c.pass_length_mm,
+                    c.max_bundle_od_mm,
+                ]
+                .map(f64::to_bits)
+                .hash(&mut h);
+                c.is_strain_relief.hash(&mut h);
+            }
+        }
         h.finish()
     }
 

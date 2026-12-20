@@ -21,7 +21,10 @@ use solidcraft_doc::harness::{
 use solidcraft_doc::{Dir, Expr, FeatureKind, Position};
 use solidcraft_feature_harness::auto_route::{AutoRouteRequest, ObstacleField, auto_route_segment};
 use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_guide_html, generate_build_guide_markdown};
-use solidcraft_feature_harness::drc::{ClearanceHit, DrcOptions, DrcReport, check_dynamic_overstretch, run_drc};
+use solidcraft_feature_harness::drc::{
+    ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, PortExitViolation, check_dynamic_overstretch, run_drc,
+};
+use solidcraft_feature_harness::spline_graph::{ResolvedNodeKind, project_point_onto_plane, unit_dir};
 use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
 use solidcraft_feature_harness::nailboard_scene::{NailboardSceneOptions, SheetPreset, build_nailboard_scene};
 use solidcraft_feature_harness::netlist::{
@@ -1998,17 +2001,412 @@ fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearan
     Ok(hits)
 }
 
+/// Check whether a 3D point on a mounting surface is solidly backed by `body` (handles thin sheet metal).
+fn point_backed_by_body(body: &solidcraft_kernel::Body, q: Vec3, normal: Vec3) -> bool {
+    for depth in [0.35_f64, 0.9, 1.8] {
+        if body.contains(q - normal * depth) || body.contains(q + normal * depth) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Choose an orthonormal tangent pair `(u, v)` lying in the plane perpendicular to unit `normal`.
+fn plane_basis(normal: Vec3, hint: Option<Vec3>) -> (Vec3, Vec3) {
+    let u = hint
+        .and_then(|h| (h - normal * h.dot(normal)).normalized())
+        .or_else(|| {
+            let ref_v = if normal.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            normal.cross(ref_v).normalized()
+        })
+        .unwrap_or(Vec3::X);
+    let v = normal.cross(u).normalized().unwrap_or(Vec3::Y);
+    (u, v)
+}
+
+/// Exact B-Rep clip-to-frame anchoring check & automatic M4 mounting-hole extraction.
+///
+/// Catches both:
+/// - `"floating"` clips suspended in mid-air with no structural body within reach, and
+/// - `"edge_overhang"` clips whose P-clamp bolt ear overhangs a tapered sheet-metal edge or cutout
+///   or violates minimum hole-to-edge solid margin.
+fn check_clip_anchoring_and_holes(
+    s: &mut Session,
+    route: &EvaluatedHarnessRoute,
+    extra_reach_mm: f64,
+    min_edge_margin_mm: f64,
+) -> Result<(Vec<ClipAnchorViolation>, Vec<ClipMountingHole>)> {
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+
+    let frame_bodies: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+
+    if frame_bodies.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Collect every unique clip referenced by `route` along with the largest actual bundle OD passing through it.
+    let mut clips: BTreeMap<String, (Vec3, Option<Vec3>, f64, f64)> = BTreeMap::new();
+    for seg in &route.segments {
+        let seg_od = seg.sizing.bundle_od_mm.max(2.0);
+        for cs in &seg.clip_stations {
+            if let Some(eval_clip) = ws.harness_clips.values().find(|c| c.tag == cs.tag) {
+                clips
+                    .entry(cs.tag.clone())
+                    .and_modify(|e| e.3 = e.3.max(seg_od))
+                    .or_insert((eval_clip.world_origin, eval_clip.world_axis.or(Some(seg.start_tangent)), eval_clip.max_bundle_od_mm, seg_od));
+            }
+        }
+        for nid in [&seg.from_node, &seg.to_node] {
+            if let Some(node) = route.nodes.get(nid)
+                && let ResolvedNodeKind::Clip { tag, axis, max_bundle_od_mm, .. } = &node.kind
+            {
+                clips
+                    .entry(tag.clone())
+                    .and_modify(|e| e.3 = e.3.max(seg_od))
+                    .or_insert((node.position, axis.or(Some(seg.start_tangent)), *max_bundle_od_mm, seg_od));
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    let mut holes = Vec::new();
+
+    for (tag, (clip_pos, clip_axis, max_od, actual_od)) in clips {
+        let max_reach = (max_od * 0.5).max(actual_od * 0.5) + extra_reach_mm.max(2.0);
+        // Collect ALL candidate frame faces within `max_reach` (sorted nearest-first) so a nearby
+        // adjacent component wall/cutout never masks the real solid steel floor right beneath the clamp!
+        let mut candidates: Vec<(&str, &solidcraft_kernel::Body, f64, usize)> = Vec::new();
+        for &(name, body, bb) in &frame_bodies {
+            if clip_pos.x < bb.min.x - max_reach
+                || clip_pos.x > bb.max.x + max_reach
+                || clip_pos.y < bb.min.y - max_reach
+                || clip_pos.y > bb.max.y + max_reach
+                || clip_pos.z < bb.min.z - max_reach
+                || clip_pos.z > bb.max.z + max_reach
+            {
+                continue;
+            }
+            if let Some((d, fi)) = body.face_and_dist_at(clip_pos, max_reach) {
+                candidates.push((name, body, d, fi));
+            }
+        }
+        candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+        if candidates.is_empty() {
+            // Find closest body within 400 mm purely for diagnostic context.
+            let mut diag_body: Option<String> = None;
+            let mut diag_dist = f64::INFINITY;
+            for &(name, body, bb) in &frame_bodies {
+                let cap = diag_dist.min(400.0);
+                if clip_pos.x < bb.min.x - cap
+                    || clip_pos.x > bb.max.x + cap
+                    || clip_pos.y < bb.min.y - cap
+                    || clip_pos.y > bb.max.y + cap
+                    || clip_pos.z < bb.min.z - cap
+                    || clip_pos.z > bb.max.z + cap
+                {
+                    continue;
+                }
+                if let Some((d, _)) = body.face_and_dist_at(clip_pos, cap)
+                    && d < diag_dist
+                {
+                    diag_dist = d;
+                    diag_body = Some(name.to_string());
+                }
+            }
+            let reported_dist = if diag_dist.is_finite() { diag_dist } else { max_reach + 1.0 };
+            violations.push(ClipAnchorViolation {
+                clip_tag: tag.clone(),
+                kind: "floating".into(),
+                distance_to_frame_mm: reported_dist,
+                max_reach_mm: max_reach,
+                nearest_body: diag_body.clone(),
+                clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                bolt_point: None,
+                message: format!(
+                    "clip `{tag}` is floating {:.1} mm from nearest frame solid{} (max mounting reach {:.1} mm) — bolt clip flush onto a real structural frame/tray surface",
+                    reported_dist,
+                    diag_body.as_deref().map_or(String::new(), |b| format!(" `{b}`")),
+                    max_reach
+                ),
+            });
+            continue;
+        }
+
+        let axis_vec = clip_axis.and_then(unit_dir);
+        let primary_offset = (actual_od * 0.5 + 4.5).clamp(7.0, 13.0);
+        let compact_offset = (actual_od * 0.5 + 3.2).clamp(6.0, 10.5);
+
+        let mut verified_hole: Option<ClipMountingHole> = None;
+        let mut first_failure: Option<ClipAnchorViolation> = None;
+
+        for (frame_name, frame_body, dist, fi) in candidates {
+            // Resolve exact mounting face surface point & outward normal (toward clip).
+            let (surface_pt, normal) = match solidcraft_kernel::face_surface(frame_body, fi) {
+                Some(solidcraft_kernel::FaceSurface::Plane { point, normal, .. }) => {
+                    let mut n = unit_dir(Vec3::from(normal)).unwrap_or(Vec3::Z);
+                    let sp = project_point_onto_plane(clip_pos, point, n);
+                    if (clip_pos - sp).dot(n) < 0.0 {
+                        n = n * -1.0;
+                    }
+                    (sp, n)
+                }
+                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius, .. }) => {
+                    let a = unit_dir(Vec3::from(axis)).unwrap_or(Vec3::Z);
+                    let on_axis = origin + a * (clip_pos - origin).dot(a);
+                    let n = unit_dir(clip_pos - on_axis).unwrap_or(Vec3::X);
+                    (on_axis + n * radius, n)
+                }
+                _ => {
+                    let n = Vec3::Z;
+                    (clip_pos - n * dist, n)
+                }
+            };
+
+            // Pass-through bulkhead grommet (axis parallel to wall normal and clip sits in the bore).
+            let is_grommet = axis_vec.is_some_and(|a| a.dot(normal).abs() > 0.85) && dist <= actual_od * 0.5 + 3.5;
+            if is_grommet {
+                let (u, v) = plane_basis(normal, None);
+                let ring_r = (actual_od * 0.5 + 3.5).max(5.5);
+                let mut backed_sides = 0_usize;
+                for dir in [u, u * -1.0, v, v * -1.0] {
+                    if point_backed_by_body(frame_body, surface_pt + dir * ring_r, normal) {
+                        backed_sides += 1;
+                    }
+                }
+                if backed_sides >= 2 {
+                    verified_hole = Some(ClipMountingHole {
+                        clip_tag: tag.clone(),
+                        frame_body: frame_name.to_string(),
+                        surface_point_mm: [surface_pt.x, surface_pt.y, surface_pt.z],
+                        hole_xyz_mm: [surface_pt.x, surface_pt.y, surface_pt.z],
+                        surface_normal: [normal.x, normal.y, normal.z],
+                        clip_offset_mm: dist,
+                        hole_diameter_mm: (actual_od + 3.0).ceil(),
+                        edge_margin_ok: true,
+                    });
+                    break;
+                }
+            }
+
+            // Standard flush-bolted P-clamp: FIRST verify the clamp saddle itself sits over solid frame material
+            // (prevents clips hanging past tapered sheet-metal edges or hovering over bulkhead cutout windows!).
+            if !point_backed_by_body(frame_body, surface_pt, normal) {
+                if first_failure.is_none() {
+                    first_failure = Some(ClipAnchorViolation {
+                        clip_tag: tag.clone(),
+                        kind: "edge_overhang".into(),
+                        distance_to_frame_mm: dist,
+                        max_reach_mm: max_reach,
+                        nearest_body: Some(frame_name.to_string()),
+                        clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                        bolt_point: Some([surface_pt.x, surface_pt.y, surface_pt.z]),
+                        message: format!(
+                            "clip `{tag}` overhangs off the edge/cutout of `{frame_name}` (no solid frame material directly under clamp footprint [{:.1}, {:.1}, {:.1}]) — move clip strictly inside the solid frame face",
+                            surface_pt.x, surface_pt.y, surface_pt.z
+                        ),
+                    });
+                }
+                continue;
+            }
+
+            // Probe lateral mounting ears perpendicular to cable axis for a valid M4 bolt hole with edge margin.
+            let lateral_hint = axis_vec.and_then(|a| normal.cross(a).normalized());
+            let (u, v) = plane_basis(normal, lateral_hint);
+            let mut chosen: Option<(Vec3, bool)> = None;
+            let mut fallback_bolt = surface_pt + u * primary_offset;
+
+            for &off in &[primary_offset, compact_offset] {
+                for &side in &[u, u * -1.0, v, v * -1.0] {
+                    let candidate = surface_pt + side * off;
+                    if !point_backed_by_body(frame_body, candidate, normal) {
+                        continue;
+                    }
+                    let margin_ok = if min_edge_margin_mm > 0.0 {
+                        let (mu, mv) = plane_basis(normal, Some(side));
+                        [mu, mu * -1.0, mv, mv * -1.0]
+                            .iter()
+                            .all(|&d| point_backed_by_body(frame_body, candidate + d * min_edge_margin_mm, normal))
+                    } else {
+                        true
+                    };
+                    if margin_ok {
+                        chosen = Some((candidate, true));
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen = Some((candidate, false));
+                        fallback_bolt = candidate;
+                    }
+                }
+                if chosen.is_some_and(|(_, ok)| ok) {
+                    break;
+                }
+            }
+
+            match chosen {
+                Some((hole_pt, true)) => {
+                    verified_hole = Some(ClipMountingHole {
+                        clip_tag: tag.clone(),
+                        frame_body: frame_name.to_string(),
+                        surface_point_mm: [surface_pt.x, surface_pt.y, surface_pt.z],
+                        hole_xyz_mm: [hole_pt.x, hole_pt.y, hole_pt.z],
+                        surface_normal: [normal.x, normal.y, normal.z],
+                        clip_offset_mm: dist,
+                        hole_diameter_mm: 4.5,
+                        edge_margin_ok: true,
+                    });
+                    break;
+                }
+                Some((hole_pt, false)) if first_failure.is_none() => {
+                    first_failure = Some(ClipAnchorViolation {
+                        clip_tag: tag.clone(),
+                        kind: "edge_overhang".into(),
+                        distance_to_frame_mm: dist,
+                        max_reach_mm: max_reach,
+                        nearest_body: Some(frame_name.to_string()),
+                        clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                        bolt_point: Some([hole_pt.x, hole_pt.y, hole_pt.z]),
+                        message: format!(
+                            "clip `{tag}` M4 bolt hole on `{frame_name}` at [{:.1}, {:.1}, {:.1}] violates {:.1} mm sheet-metal edge/cutout margin — shift clip inboard onto solid frame material",
+                            hole_pt.x, hole_pt.y, hole_pt.z, min_edge_margin_mm
+                        ),
+                    });
+                }
+                None if first_failure.is_none() => {
+                    first_failure = Some(ClipAnchorViolation {
+                        clip_tag: tag.clone(),
+                        kind: "edge_overhang".into(),
+                        distance_to_frame_mm: dist,
+                        max_reach_mm: max_reach,
+                        nearest_body: Some(frame_name.to_string()),
+                        clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                        bolt_point: Some([fallback_bolt.x, fallback_bolt.y, fallback_bolt.z]),
+                        message: format!(
+                            "clip `{tag}` overhangs off the edge/cutout of `{frame_name}` (no solid sheet metal beneath P-clamp bolt ear near [{:.1}, {:.1}, {:.1}]) — move clip strictly inside the frame face",
+                            fallback_bolt.x, fallback_bolt.y, fallback_bolt.z
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(hole) = verified_hole {
+            holes.push(hole);
+        } else if let Some(fail) = first_failure {
+            violations.push(fail);
+        }
+    }
+
+    Ok((violations, holes))
+}
+
+/// Exact B-Rep port unplug/withdrawal clearance check for ports specifying `mating_clearance`.
+fn check_port_unplug_clearance(
+    s: &mut Session,
+    route: &EvaluatedHarnessRoute,
+    pose_label: Option<&str>,
+) -> Result<Vec<PortExitViolation>> {
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+    let solids: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+    if solids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut violations = Vec::new();
+    for node in route.nodes.values() {
+        let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, .. } = &node.kind else { continue };
+        let Some(port) = ws.harness_ports.values().find(|p| p.refdes == *refdes) else { continue };
+        let Some(req_clear) = port.mating_clearance_mm.filter(|&c| c > 0.5) else { continue };
+        let Some(dir) = unit_dir(*exit_dir) else { continue };
+        let seg_id = route
+            .segments
+            .iter()
+            .find(|seg| seg.from_node == node.id || seg.to_node == node.id)
+            .map_or_else(|| refdes.clone(), |seg| seg.id.clone());
+
+        let start_d = (stub_length_mm * 0.35).clamp(2.5, req_clear * 0.5);
+        let steps = ((req_clear - start_d) / 3.0).ceil().max(1.0) as usize;
+        'probe: for k in 0..=steps {
+            let d = start_d + (req_clear - start_d) * (k as f64) / (steps as f64);
+            let pt = node.position + dir * d;
+            for &(name, body, bb) in &solids {
+                if port.owner_body.as_deref() == Some(name) {
+                    continue;
+                }
+                if pt.x < bb.min.x || pt.x > bb.max.x || pt.y < bb.min.y || pt.y > bb.max.y || pt.z < bb.min.z || pt.z > bb.max.z {
+                    continue;
+                }
+                if body.contains(pt) {
+                    violations.push(PortExitViolation {
+                        refdes: refdes.clone(),
+                        segment_id: seg_id.clone(),
+                        pose: pose_label.map(str::to_string),
+                        kind: "unplug_blocked".into(),
+                        actual_mm: d,
+                        required_mm: req_clear,
+                        turn_angle_deg: None,
+                        point: [pt.x, pt.y, pt.z],
+                        message: format!(
+                            "port `{refdes}` unplug/service clearance blocked by `{name}` at {:.1} mm along exit axis (requires {:.1} mm straight withdrawal clearance)",
+                            d, req_clear
+                        ),
+                    });
+                    break 'probe;
+                }
+            }
+        }
+    }
+    Ok(violations)
+}
+
 fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "harness.check";
     let req: HarnessCheckParams = crate::schema::read(cmd, p)?;
     let clearance_mm = req.clearance_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(2.0);
     let check_clearance = req.check_clearance.unwrap_or(true);
+    let check_clip_anchoring = req.check_clip_anchoring.unwrap_or(true);
+    let clip_anchor_reach_mm = req.clip_anchor_reach_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(12.0);
+    let min_hole_edge_margin_mm = req.min_hole_edge_margin_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(3.5);
+    let max_unsupported_span_mm = req.max_unsupported_span_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(300.0);
     let opts = DrcOptions {
         check_bend_radius: req.check_bend_radius.unwrap_or(true),
         check_clip_fill: req.check_clip_fill.unwrap_or(true),
         check_strain_relief: req.check_strain_relief.unwrap_or(true),
         check_plating_parity: req.check_plating_parity.unwrap_or(true),
         check_mates: req.check_mates.unwrap_or(true),
+        check_port_exit: req.check_port_exit.unwrap_or(true),
+        check_unsupported_spans: req.check_unsupported_spans.unwrap_or(true),
+        max_unsupported_span_mm,
         ..Default::default()
     };
 
@@ -2021,8 +2419,16 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rep = run_drc(&route.segments, &route.nodes, &s.doc.harness_netlist, opts, None);
         if check_clearance {
             rep.clearance_hits.extend(check_route_clearance(s, route, clearance_mm, None)?);
-            rep.recompute_ok();
         }
+        if opts.check_port_exit {
+            rep.port_exit_violations.extend(check_port_unplug_clearance(s, route, None)?);
+        }
+        if check_clip_anchoring {
+            let (anchor_v, holes) = check_clip_anchoring_and_holes(s, route, clip_anchor_reach_mm, min_hole_edge_margin_mm)?;
+            rep.clip_anchor_violations.extend(anchor_v);
+            rep.mounting_holes.extend(holes);
+        }
+        rep.recompute_ok();
         aggregate.extend(rep);
     }
 
@@ -2053,13 +2459,17 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
                 let posed_routes: Vec<EvaluatedHarnessRoute> = find_route(&scratch, cmd, req.harness.as_ref())?;
                 for (nom, posed) in nominal_routes.iter().zip(posed_routes.iter()) {
                     let mut pose_opts = opts;
-                    // Static checks (strain relief, plating) already checked on nominal; avoid duplicate clutter.
+                    // Static checks (strain relief, plating, static spans) already checked on nominal; avoid duplicate clutter.
                     pose_opts.check_strain_relief = false;
                     pose_opts.check_plating_parity = false;
+                    pose_opts.check_unsupported_spans = false;
                     let mut rep = run_drc(&posed.segments, &posed.nodes, &scratch.doc.harness_netlist, pose_opts, Some(&pose_label));
                     rep.over_stretch_violations.extend(check_dynamic_overstretch(&nom.segments, &posed.segments, &pose_label));
                     if check_clearance {
                         rep.clearance_hits.extend(check_route_clearance(&mut scratch, posed, clearance_mm, Some(&pose_label))?);
+                    }
+                    if opts.check_port_exit {
+                        rep.port_exit_violations.extend(check_port_unplug_clearance(&mut scratch, posed, Some(&pose_label))?);
                     }
                     rep.recompute_ok();
                     aggregate.extend(rep);
@@ -2079,6 +2489,12 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         mate_violations: to_vals(aggregate.mate_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         over_stretch_violations: to_vals(aggregate.over_stretch_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         clearance_hits: to_vals(aggregate.clearance_hits.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        port_exit_violations: to_vals(aggregate.port_exit_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        unsupported_span_violations: to_vals(
+            aggregate.unsupported_span_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
+        ),
+        clip_anchor_violations: to_vals(aggregate.clip_anchor_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        mounting_holes: to_vals(aggregate.mounting_holes.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
 }
@@ -2246,10 +2662,12 @@ fn guide_export(s: &mut Session, p: &Value) -> Result<Value> {
     let bom = build_bom_for_route(s, route, round_inc, None);
 
     let flat = flatten_harness(&route.name, &route.segments, &route.nodes, &BTreeMap::new(), NailboardOptions::default()).ok();
+    let (_, mounting_holes) = check_clip_anchoring_and_holes(s, route, 12.0, 3.5).unwrap_or_default();
     let ctx = BuildGuideContext {
         nailboard_file: req.nailboard_file,
         moving_joints: req.moving_joints.unwrap_or_default(),
         extra_notes: req.extra_notes.unwrap_or_default(),
+        mounting_holes,
     };
 
     let content = match ext.as_str() {
