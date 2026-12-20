@@ -68,6 +68,14 @@ pub struct AutoRouteRequest {
     pub turn_penalty_mm: f64,
     /// Hard expansion budget to guarantee bounded runtime on impossible geometries.
     pub max_expansions: usize,
+    /// Optional 3D axis-aligned keepout boxes `(min, max)` the route must stay strictly outside
+    /// (e.g. PCB top service clearance, ESC heatsink thermal clearance).
+    pub keepout_zones: Vec<(Vec3, Vec3)>,
+    /// Optional stay-inside bounding envelope `(min, max)` (e.g. chassis floor perimeter).
+    pub keep_inside_bounds: Option<(Vec3, Vec3)>,
+    /// Apply Option-A contour-hugging natural sweep smoothing (skips artificial 90° staircase
+    /// corners whenever the direct chord stays obstacle-free AND within `wall_hug_band_mm`).
+    pub smooth_natural: bool,
 }
 
 impl Default for AutoRouteRequest {
@@ -90,6 +98,9 @@ impl Default for AutoRouteRequest {
             wall_hug_band_mm: 22.0,
             turn_penalty_mm: 16.0,
             max_expansions: 40_000,
+            keepout_zones: Vec::new(),
+            keep_inside_bounds: None,
+            smooth_natural: true,
         }
     }
 }
@@ -142,6 +153,33 @@ impl Ord for OpenItem {
     }
 }
 
+/// Adapter wrapping an [`ObstacleField`] with AABB keepout zones and stay-inside bounds.
+struct ConstrainedField<'a, F: ObstacleField> {
+    inner: &'a mut F,
+    keepout_zones: &'a [(Vec3, Vec3)],
+    keep_inside_bounds: Option<(Vec3, Vec3)>,
+}
+
+impl<F: ObstacleField> ObstacleField for ConstrainedField<'_, F> {
+    fn is_free(&mut self, pt: Vec3, r: f64) -> bool {
+        if let Some((lo, hi)) = self.keep_inside_bounds {
+            if pt.x < lo.x + r || pt.x > hi.x - r || pt.y < lo.y + r || pt.y > hi.y - r || pt.z < lo.z + r || pt.z > hi.z - r {
+                return false;
+            }
+        }
+        for &(lo, hi) in self.keepout_zones {
+            if pt.x >= lo.x - r && pt.x <= hi.x + r && pt.y >= lo.y - r && pt.y <= hi.y + r && pt.z >= lo.z - r && pt.z <= hi.z + r {
+                return false;
+            }
+        }
+        self.inner.is_free(pt, r)
+    }
+
+    fn wall_distance_mm(&mut self, pt: Vec3) -> f64 {
+        self.inner.wall_distance_mm(pt)
+    }
+}
+
 /// Check clearance along line segment `[a, b]` by sampling at `step_mm` spacing.
 fn segment_is_free<F: ObstacleField>(field: &mut F, a: Vec3, b: Vec3, required_r: f64, step_mm: f64) -> bool {
     let dist = a.distance(b);
@@ -150,6 +188,21 @@ fn segment_is_free<F: ObstacleField>(field: &mut F, a: Vec3, b: Vec3, required_r
         let t = (i as f64) / (n as f64);
         let p = Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
         if !field.is_free(p, required_r) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check whether every sample along line segment `[a, b]` stays within `max_standoff_mm` of structure.
+fn segment_hugs_wall<F: ObstacleField>(field: &mut F, a: Vec3, b: Vec3, max_standoff_mm: f64, step_mm: f64) -> bool {
+    let dist = a.distance(b);
+    let n = ((dist / step_mm.max(3.0)).ceil() as usize).clamp(1, 48);
+    for i in 1..n {
+        let t = (i as f64) / (n as f64);
+        let p = Vec3::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
+        let wd = field.wall_distance_mm(p);
+        if wd.is_finite() && wd > max_standoff_mm {
             return false;
         }
     }
@@ -220,6 +273,7 @@ fn route_leg_astar<F: ObstacleField>(
     wall_hug_band_mm: f64,
     turn_penalty_mm: f64,
     max_expansions: usize,
+    smooth_natural: bool,
 ) -> Result<(Vec<Vec3>, usize)> {
     let cell_pt =
         |c: (i32, i32, i32)| Vec3::new(origin.x + f64::from(c.0) * step, origin.y + f64::from(c.1) * step, origin.z + f64::from(c.2) * step);
@@ -393,6 +447,30 @@ fn route_leg_astar<F: ObstacleField>(
         pruned.push(last);
     }
 
+    // Option-A natural contour-hugging sweep smoothing: skip artificial 90° grid staircase corners
+    // whenever the direct chord stays strictly obstacle-free AND remains within `wall_hug_band_mm`
+    // of structural surfaces, eliminating jagged stair-steps on large-radius power/signal sweeps.
+    if smooth_natural && pruned.len() >= 3 {
+        let mut smoothed: Vec<Vec3> = Vec::with_capacity(pruned.len());
+        let mut anchor_idx = 0_usize;
+        smoothed.push(pruned[0]);
+        while anchor_idx + 1 < pruned.len() {
+            let mut next_idx = anchor_idx + 1;
+            // Greedily look ahead for the furthest vertex reachable along a wall-hugging free chord.
+            for cand in (anchor_idx + 2..pruned.len()).rev() {
+                if segment_is_free(field, pruned[anchor_idx], pruned[cand], required_r, step * 0.5)
+                    && segment_hugs_wall(field, pruned[anchor_idx], pruned[cand], wall_hug_band_mm + 4.0, step * 0.6)
+                {
+                    next_idx = cand;
+                    break;
+                }
+            }
+            smoothed.push(pruned[next_idx]);
+            anchor_idx = next_idx;
+        }
+        pruned = smoothed;
+    }
+
     Ok((pruned, expansions))
 }
 
@@ -401,6 +479,11 @@ pub fn auto_route_segment<F: ObstacleField>(req: &AutoRouteRequest, field: &mut 
     if !req.bundle_od_mm.is_finite() || req.bundle_od_mm <= 0.0 {
         return Err(HarnessError::new("harness.route.auto", "bundle_od_mm must be positive"));
     }
+    let mut wrapped = ConstrainedField {
+        inner: field,
+        keepout_zones: &req.keepout_zones,
+        keep_inside_bounds: req.keep_inside_bounds,
+    };
     let required_r = (req.bundle_od_mm * 0.5 + req.clearance_mm.max(0.0)).max(1.0);
     let span = req.start.distance(req.end).max(40.0);
     let step =
@@ -437,7 +520,7 @@ pub fn auto_route_segment<F: ObstacleField>(req: &AutoRouteRequest, field: &mut 
     let mut total_expansions = 0_usize;
     for win in stops.windows(2) {
         let (leg, exp) = route_leg_astar(
-            field,
+            &mut wrapped,
             win[0],
             win[1],
             required_r,
@@ -449,6 +532,7 @@ pub fn auto_route_segment<F: ObstacleField>(req: &AutoRouteRequest, field: &mut 
             req.wall_hug_band_mm.max(required_r + 2.0),
             req.turn_penalty_mm.max(0.0),
             req.max_expansions.clamp(1_000, 120_000),
+            req.smooth_natural,
         )?;
         total_expansions += exp;
         for pt in leg {
@@ -491,7 +575,7 @@ pub fn auto_route_segment<F: ObstacleField>(req: &AutoRouteRequest, field: &mut 
             let t = (k as f64) / (n as f64);
             let p = Vec3::new(w[0].x + (w[1].x - w[0].x) * t, w[0].y + (w[1].y - w[0].y) * t, w[0].z + (w[1].z - w[0].z) * t);
             total_samples += 1;
-            if field.wall_distance_mm(p) <= req.wall_hug_band_mm + 4.0 {
+            if wrapped.wall_distance_mm(p) <= req.wall_hug_band_mm + 4.0 {
                 hugged += 1;
             }
         }
@@ -572,6 +656,50 @@ mod tests {
         assert!(res.wall_hugged_fraction > 0.5, "should hug floor/walls rather than float, got {}", res.wall_hugged_fraction);
         for wp in &res.waypoints {
             assert!(world.is_free(*wp, 8.0), "waypoint {wp:?} violated obstacle or outer shell margin");
+        }
+    }
+
+    #[test]
+    fn avoids_keepout_zone_and_stays_within_bounds_with_natural_smoothing() {
+        let mut world = BoxWorld {
+            shell_min: Vec3::new(-140.0, -120.0, 0.0),
+            shell_max: Vec3::new(140.0, 120.0, 140.0),
+            obstacles: vec![],
+            floor_z: 0.0,
+        };
+        let keepout = (Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 80.0));
+        let bounds = (Vec3::new(-120.0, -100.0, 0.0), Vec3::new(120.0, 100.0, 100.0));
+        let req = AutoRouteRequest {
+            start: Vec3::new(-95.0, 0.0, 14.0),
+            start_exit_dir: Some(Vec3::X),
+            start_stub_mm: 8.0,
+            end: Vec3::new(95.0, 0.0, 14.0),
+            end_exit_dir: Some(Vec3::new(-1.0, 0.0, 0.0)),
+            end_stub_mm: 8.0,
+            bundle_od_mm: 8.0,
+            clearance_mm: 3.0,
+            grid_step_mm: 10.0,
+            bounds_min: world.shell_min,
+            bounds_max: world.shell_max,
+            keepout_zones: vec![keepout],
+            keep_inside_bounds: Some(bounds),
+            smooth_natural: true,
+            ..Default::default()
+        };
+        let res = auto_route_segment(&req, &mut world).expect("route around keepout should succeed");
+        assert!(!res.waypoints.is_empty(), "must detour around PCB/heatsink keepout");
+        for wp in &res.waypoints {
+            let inside_keepout = wp.x > keepout.0.x - 6.0
+                && wp.x < keepout.1.x + 6.0
+                && wp.y > keepout.0.y - 6.0
+                && wp.y < keepout.1.y + 6.0
+                && wp.z > keepout.0.z - 6.0
+                && wp.z < keepout.1.z + 6.0;
+            assert!(!inside_keepout, "waypoint {wp:?} intruded into keepout zone");
+            assert!(
+                wp.x >= bounds.0.x + 6.0 && wp.x <= bounds.1.x - 6.0 && wp.y >= bounds.0.y + 6.0 && wp.y <= bounds.1.y - 6.0,
+                "waypoint {wp:?} escaped keep_inside_bounds"
+            );
         }
     }
 }

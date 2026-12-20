@@ -10,6 +10,8 @@
 //! 8. Dynamic joint-sweep over-stretch check (posed arc length must not exceed nominal cut length).
 //! 9. Engine-level exact B-Rep clearance, clip-to-frame anchoring (catches floating clips & sheet-metal
 //!    edge/cutout overhangs), and automatic frame mounting-hole reporting.
+//! 10. Mid-span floating-wire standoff, keepout/envelope containment, sheet-metal cutout edge
+//!     protection, power-vs-signal EMI proximity, and netlist-to-3D completeness checks.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_math::prelude::*;
 
 use crate::connector_library::{PortExitMode, infer_connector_from_meta, lookup_connector};
-use crate::netlist::{ConnectorMeta, HarnessNetlist};
+use crate::netlist::{ConnectorMeta, HarnessNetlist, RoutedWire, assign_wires_to_segments};
 use crate::spline_graph::{EvaluatedSegment, ResolvedNode, ResolvedNodeKind};
 use crate::wire_table::jacket_od_mm;
 
@@ -261,6 +263,102 @@ pub struct ClipMountingHole {
     pub edge_margin_ok: bool,
 }
 
+/// Axis-aligned 3D keepout or stay-inside envelope zone (mm).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeepoutZone {
+    /// Human-readable label (e.g. `"PCB_PDB_TOP_SERVICE"`, `"DV6S_HEATSINK_THERMAL"`, `"CHASSIS_FLOOR"`).
+    pub name: String,
+    /// Minimum corner `[x, y, z]` (mm).
+    pub min: [f64; 3],
+    /// Maximum corner `[x, y, z]` (mm).
+    pub max: [f64; 3],
+    /// Optional rationale shown in violation messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Static cable mid-span floating too far off chassis/wall structure without clamping.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingWireViolation {
+    /// Segment ID.
+    pub segment_id: String,
+    /// Worst measured distance from wire centerline to nearest solid structure (mm).
+    pub max_standoff_mm: f64,
+    /// Continuous arc length spent floating beyond `max_allowed_standoff_mm` (mm).
+    pub floating_run_mm: f64,
+    /// Allowed standoff threshold (mm).
+    pub max_allowed_standoff_mm: f64,
+    /// Worst 3D point along the floating span (mm).
+    pub worst_point: [f64; 3],
+    /// Nearest solid structure body name, if found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_body: Option<String>,
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Keepout intrusion (e.g. over PCB/heatsink) or chassis envelope escape violation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeepoutViolation {
+    /// Segment ID.
+    pub segment_id: String,
+    /// Keepout or envelope name.
+    pub zone_name: String,
+    /// `"keepout_intrusion"` or `"outside_envelope"`.
+    pub kind: String,
+    /// Depth of intrusion or escape distance beyond boundary (mm).
+    pub penetration_mm: f64,
+    /// Worst offending 3D point (mm).
+    pub point: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Wire passing close to / through a sharp thin sheet-metal cutout edge without grommet/edge protection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EdgeProtectionViolation {
+    /// Segment ID.
+    pub segment_id: String,
+    /// Thin sheet-metal body name.
+    pub sheet_body: String,
+    /// Measured clearance from wire outer jacket to sheet edge (mm).
+    pub clearance_mm: f64,
+    /// 3D crossing/grazing point (mm).
+    pub point: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// High-current power conductor running parallel too close to a low-level signal wire (EMI coupling).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmiViolation {
+    /// Sensitive signal segment ID (e.g. CAN, USB, Hall, Ethernet).
+    pub signal_segment_id: String,
+    /// High-current power segment ID (`<= 12 AWG`).
+    pub power_segment_id: String,
+    /// Minimum measured surface-to-surface gap (mm).
+    pub min_gap_mm: f64,
+    /// Required minimum parallel gap (mm).
+    pub required_gap_mm: f64,
+    /// Parallel co-routed run length violating the gap (mm).
+    pub parallel_run_mm: f64,
+    /// 3D point of closest parallel approach (mm).
+    pub point: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Logical netlist item missing from physical 3D harness geometry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletenessViolation {
+    /// `"unrouted_wire"` or `"unplaced_port"`.
+    pub kind: String,
+    /// Wire ID (`cable:wire`) or connector refdes.
+    pub item_id: String,
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
 /// Options controlling which DRC checks run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrcOptions {
@@ -278,16 +376,26 @@ pub struct DrcOptions {
     pub check_port_exit: bool,
     /// Check maximum unsupported cable span between clamps.
     pub check_unsupported_spans: bool,
+    /// Check power-vs-signal parallel EMI proximity.
+    pub check_emi: bool,
+    /// Check netlist-to-3D completeness (all scoped wires routed & ports placed).
+    pub check_completeness: bool,
     /// Maximum allowed center separation for mated connectors (mm).
     pub max_mate_distance_mm: f64,
     /// Maximum allowed axis angular mismatch for mated connectors (deg).
     pub max_mate_axis_deg: f64,
     /// Clip fill limit ratio (default `1.0` against `max_bundle_od`).
     pub max_clip_fill_ratio: f64,
-    /// Maximum allowed unsupported static span without a clamp (mm, default `300.0`).
+    /// Maximum allowed unsupported static span without a clamp (mm, default `150.0` per robotics best practice).
     pub max_unsupported_span_mm: f64,
+    /// Stricter unsupported span cap for heavy-gauge (`<= 10 AWG`) power segments (mm, default `120.0`).
+    pub heavy_power_max_span_mm: f64,
     /// Maximum allowed branch turn angle (deg) immediately behind a port when run < required exit (default `45.0`).
     pub max_short_port_turn_deg: f64,
+    /// Minimum parallel separation between `<= 12 AWG` power and sensitive signal bundles (mm, default `10.0`).
+    pub min_emi_gap_mm: f64,
+    /// Maximum allowed parallel run length violating `min_emi_gap_mm` before flagging (mm, default `50.0`).
+    pub max_emi_parallel_run_mm: f64,
 }
 
 impl Default for DrcOptions {
@@ -300,11 +408,16 @@ impl Default for DrcOptions {
             check_mates: true,
             check_port_exit: true,
             check_unsupported_spans: true,
+            check_emi: true,
+            check_completeness: true,
             max_mate_distance_mm: 25.0,
             max_mate_axis_deg: 15.0,
             max_clip_fill_ratio: 1.0,
-            max_unsupported_span_mm: 300.0,
+            max_unsupported_span_mm: 150.0,
+            heavy_power_max_span_mm: 120.0,
             max_short_port_turn_deg: 45.0,
+            min_emi_gap_mm: 10.0,
+            max_emi_parallel_run_mm: 50.0,
         }
     }
 }
@@ -337,6 +450,21 @@ pub struct DrcReport {
     /// Floating or edge-overhanging clip anchoring violations (populated by engine B-Rep check).
     #[serde(default)]
     pub clip_anchor_violations: Vec<ClipAnchorViolation>,
+    /// Static cable mid-spans floating too far off structure without clamping.
+    #[serde(default)]
+    pub floating_wire_violations: Vec<FloatingWireViolation>,
+    /// Keepout intrusion (PCB/heatsink) or outside-chassis-envelope violations.
+    #[serde(default)]
+    pub keepout_violations: Vec<KeepoutViolation>,
+    /// Sharp sheet-metal pass-through crossings lacking grommet/edge protection.
+    #[serde(default)]
+    pub edge_protection_violations: Vec<EdgeProtectionViolation>,
+    /// Power-vs-signal parallel EMI proximity violations.
+    #[serde(default)]
+    pub emi_violations: Vec<EmiViolation>,
+    /// Netlist-to-3D completeness violations (unrouted wires / unplaced ports).
+    #[serde(default)]
+    pub completeness_violations: Vec<CompletenessViolation>,
     /// Verified frame-bolted P-clamp mounting holes (1:1 link to sheet metal DXF / frame CAD).
     #[serde(default)]
     pub mounting_holes: Vec<ClipMountingHole>,
@@ -354,7 +482,12 @@ impl DrcReport {
             && self.clearance_hits.is_empty()
             && self.port_exit_violations.is_empty()
             && self.unsupported_span_violations.is_empty()
-            && self.clip_anchor_violations.is_empty();
+            && self.clip_anchor_violations.is_empty()
+            && self.floating_wire_violations.is_empty()
+            && self.keepout_violations.is_empty()
+            && self.edge_protection_violations.is_empty()
+            && self.emi_violations.is_empty()
+            && self.completeness_violations.is_empty();
     }
 
     /// Merge violations from another report (e.g. a kinematic sweep pose).
@@ -369,6 +502,11 @@ impl DrcReport {
         self.port_exit_violations.extend(other.port_exit_violations);
         self.unsupported_span_violations.extend(other.unsupported_span_violations);
         self.clip_anchor_violations.extend(other.clip_anchor_violations);
+        self.floating_wire_violations.extend(other.floating_wire_violations);
+        self.keepout_violations.extend(other.keepout_violations);
+        self.edge_protection_violations.extend(other.edge_protection_violations);
+        self.emi_violations.extend(other.emi_violations);
+        self.completeness_violations.extend(other.completeness_violations);
         for hole in other.mounting_holes {
             if !self.mounting_holes.iter().any(|h| h.clip_tag == hole.clip_tag) {
                 self.mounting_holes.push(hole);
@@ -825,9 +963,31 @@ pub fn run_drc(
         }
     }
 
+    // Map per-segment routed wires once for heavy-power clamping & EMI checks.
+    let port_nodes: BTreeMap<String, String> = nodes
+        .iter()
+        .filter_map(|(nid, n)| match &n.kind {
+            ResolvedNodeKind::Port { refdes, .. } => Some((refdes.clone(), nid.clone())),
+            _ => None,
+        })
+        .collect();
+    let seg_edges: Vec<(String, String, String)> = segments.iter().map(|s| (s.id.clone(), s.from_node.clone(), s.to_node.clone())).collect();
+    let (routed_wires, per_segment_wires) = assign_wires_to_segments(netlist, &port_nodes, &seg_edges, None);
+
     // 7. Maximum unsupported static cable span check (catches free-floating unclamped runs).
+    //    Heavy-gauge copper (<= 10 AWG) gets a tighter clamp-spacing limit to avoid lug fatigue.
     if opts.check_unsupported_spans && opts.max_unsupported_span_mm.is_finite() && opts.max_unsupported_span_mm > 0.0 {
         for seg in segments {
+            if seg.is_dynamic {
+                continue;
+            }
+            let seg_wires = per_segment_wires.get(&seg.id).map(Vec::as_slice).unwrap_or(&[]);
+            let has_heavy_power = segment_min_awg(seg_wires).is_some_and(|awg| awg <= 10);
+            let seg_max_span = if has_heavy_power && opts.heavy_power_max_span_mm.is_finite() && opts.heavy_power_max_span_mm > 0.0 {
+                opts.max_unsupported_span_mm.min(opts.heavy_power_max_span_mm)
+            } else {
+                opts.max_unsupported_span_mm
+            };
             let mut stations = Vec::with_capacity(seg.clip_stations.len() + 2);
             stations.push(0.0_f64);
             for cs in &seg.clip_stations {
@@ -840,17 +1000,23 @@ pub fn run_drc(
 
             for w in stations.windows(2) {
                 let span = w[1] - w[0];
-                if span > opts.max_unsupported_span_mm + 1e-6 {
+                if span > seg_max_span + 1e-6 {
                     let frac = ((w[0] + w[1]) * 0.5 / seg.arc_length_mm.max(1e-6)).clamp(0.0, 1.0);
                     let mid = sample_segment_midpoint(seg, frac);
                     report.unsupported_span_violations.push(UnsupportedSpanViolation {
                         segment_id: seg.id.clone(),
                         span_length_mm: span,
-                        max_span_mm: opts.max_unsupported_span_mm,
+                        max_span_mm: seg_max_span,
                         midpoint: [mid.x, mid.y, mid.z],
                         message: format!(
-                            "segment `{}` has an unsupported {:.1} mm cable span without a frame clamp (max {:.0} mm) — add a bolted P-clamp near [{:.1}, {:.1}, {:.1}]",
-                            seg.id, span, opts.max_unsupported_span_mm, mid.x, mid.y, mid.z
+                            "segment `{}` has an unsupported {:.1} mm cable span without a frame clamp (max {:.0} mm{}) — add a bolted P-clamp near [{:.1}, {:.1}, {:.1}]",
+                            seg.id,
+                            span,
+                            seg_max_span,
+                            if has_heavy_power { " for <=10 AWG heavy power" } else { "" },
+                            mid.x,
+                            mid.y,
+                            mid.z
                         ),
                     });
                 }
@@ -858,8 +1024,328 @@ pub fn run_drc(
         }
     }
 
+    // 8. High-current power vs. sensitive signal parallel EMI proximity check.
+    if opts.check_emi && opts.min_emi_gap_mm.is_finite() && opts.min_emi_gap_mm > 0.0 {
+        report.emi_violations.extend(check_emi_separation(
+            segments,
+            &per_segment_wires,
+            opts.min_emi_gap_mm,
+            opts.max_emi_parallel_run_mm.max(10.0),
+        ));
+    }
+    let _ = routed_wires;
+
     report.recompute_ok();
     report
+}
+
+/// Minimum numeric AWG (thickest conductor) carried by a slice of routed wires.
+pub fn segment_min_awg(wires: &[RoutedWire]) -> Option<u8> {
+    wires.iter().map(|w| w.gauge.nearest_awg()).min()
+}
+
+/// True when `wires` carry sensitive low-level signals (CAN, USB, Ethernet, Hall, UART, I2C, TDM,
+/// or `>= 24 AWG` twisted/signal conductors) and do NOT also bundle `<= 12 AWG` high-current power.
+fn is_sensitive_signal_wires(wires: &[RoutedWire]) -> bool {
+    if segment_min_awg(wires).is_some_and(|awg| awg <= 12) {
+        return false;
+    }
+    for rw in wires {
+        let low_id = rw.connection.cable_id.to_ascii_lowercase();
+        if low_id.contains("can")
+            || low_id.contains("usb")
+            || low_id.contains("eth")
+            || low_id.contains("hall")
+            || low_id.contains("tdm")
+            || low_id.contains("mic")
+            || low_id.contains("i2c")
+            || low_id.contains("uart")
+            || low_id.contains("lidar")
+            || low_id.contains("dxl")
+        {
+            return true;
+        }
+        if rw.gauge.nearest_awg() >= 24 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sample an evaluated segment's exact 3D centerline at uniform approximate `step_mm` spacing.
+/// Returns `(world_point, unit_tangent, cumulative_arc_s_mm)`.
+pub fn sample_segment_polyline(seg: &EvaluatedSegment, step_mm: f64) -> Vec<(Vec3, Vec3, f64)> {
+    let step = step_mm.clamp(2.0, 50.0);
+    let mut out: Vec<(Vec3, Vec3, f64)> = Vec::new();
+    let mut acc_s = 0.0_f64;
+    for piece in &seg.pieces {
+        match piece {
+            crate::spline_graph::CenterlinePiece::Line { a, b } => {
+                let pa = Vec3::new(a[0], a[1], a[2]);
+                let pb = Vec3::new(b[0], b[1], b[2]);
+                let len = pa.distance(pb);
+                if len < 1e-6 {
+                    continue;
+                }
+                let dir = (pb - pa).normalized().unwrap_or(Vec3::X);
+                let n = ((len / step).ceil() as usize).clamp(1, 64);
+                let start_k = usize::from(!out.is_empty());
+                for k in start_k..=n {
+                    let t = (k as f64) / (n as f64);
+                    let pt = pa + (pb - pa) * t;
+                    out.push((pt, dir, acc_s + len * t));
+                }
+                acc_s += len;
+            }
+            crate::spline_graph::CenterlinePiece::CubicBezier { ctrl } => {
+                let pts = [
+                    Vec3::new(ctrl[0][0], ctrl[0][1], ctrl[0][2]),
+                    Vec3::new(ctrl[1][0], ctrl[1][1], ctrl[1][2]),
+                    Vec3::new(ctrl[2][0], ctrl[2][1], ctrl[2][2]),
+                    Vec3::new(ctrl[3][0], ctrl[3][1], ctrl[3][2]),
+                ];
+                let chord = pts[0].distance(pts[1]) + pts[1].distance(pts[2]) + pts[2].distance(pts[3]);
+                let n = ((chord / step).ceil() as usize).clamp(4, 64);
+                let mut prev_p = pts[0];
+                let start_k = usize::from(!out.is_empty());
+                for k in start_k..=n {
+                    let t = (k as f64) / (n as f64);
+                    let (p, d1, _) = crate::bend_check::eval_cubic(&pts, t);
+                    if k > 0 {
+                        acc_s += prev_p.distance(p);
+                    }
+                    prev_p = p;
+                    let dir = d1.normalized().unwrap_or(Vec3::X);
+                    out.push((p, dir, acc_s));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Check parallel EMI proximity between `<= 12 AWG` high-current power segments and sensitive signal segments.
+/// Perpendicular (`~90°`) crossings are explicitly permitted per IPC/NASA EMI best practice.
+pub fn check_emi_separation(
+    segments: &[EvaluatedSegment],
+    per_segment_wires: &BTreeMap<String, Vec<RoutedWire>>,
+    min_emi_gap_mm: f64,
+    max_parallel_run_mm: f64,
+) -> Vec<EmiViolation> {
+    let mut power_segs: Vec<(&EvaluatedSegment, Vec<(Vec3, Vec3, f64)>)> = Vec::new();
+    let mut signal_segs: Vec<(&EvaluatedSegment, Vec<(Vec3, Vec3, f64)>)> = Vec::new();
+    for seg in segments {
+        let wires = per_segment_wires.get(&seg.id).map(Vec::as_slice).unwrap_or(&[]);
+        if segment_min_awg(wires).is_some_and(|awg| awg <= 12) {
+            power_segs.push((seg, sample_segment_polyline(seg, 10.0)));
+        } else if is_sensitive_signal_wires(wires) {
+            signal_segs.push((seg, sample_segment_polyline(seg, 10.0)));
+        }
+    }
+    if power_segs.is_empty() || signal_segs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut violations = Vec::new();
+    for (sig_seg, sig_pts) in &signal_segs {
+        let r_sig = sig_seg.sizing.bundle_od_mm * 0.5;
+        for (pwr_seg, pwr_pts) in &power_segs {
+            if sig_seg.id == pwr_seg.id {
+                continue;
+            }
+            let r_pwr = pwr_seg.sizing.bundle_od_mm * 0.5;
+            let mut cur_run = 0.0_f64;
+            let mut best_run = 0.0_f64;
+            let mut min_gap = f64::INFINITY;
+            let mut worst_pt = Vec3::ZERO;
+            let mut prev_s = 0.0_f64;
+
+            for &(sp, st, ss) in sig_pts {
+                let ds = (ss - prev_s).max(0.0);
+                prev_s = ss;
+                let mut closest_parallel_gap = f64::INFINITY;
+                for &(pp, pt, _) in pwr_pts {
+                    // Only count roughly parallel co-routing (|cos θ| > 0.70 ≈ within 45°); allow ~90° crossings.
+                    if st.dot(pt).abs() <= 0.70 {
+                        continue;
+                    }
+                    let gap = (sp.distance(pp) - r_sig - r_pwr).max(0.0);
+                    if gap < closest_parallel_gap {
+                        closest_parallel_gap = gap;
+                    }
+                }
+                if closest_parallel_gap < min_emi_gap_mm {
+                    cur_run += ds;
+                    if closest_parallel_gap < min_gap {
+                        min_gap = closest_parallel_gap;
+                        worst_pt = sp;
+                    }
+                    if cur_run > best_run {
+                        best_run = cur_run;
+                    }
+                } else {
+                    cur_run = 0.0;
+                }
+            }
+
+            if best_run > max_parallel_run_mm + 1e-6 && min_gap.is_finite() {
+                violations.push(EmiViolation {
+                    signal_segment_id: sig_seg.id.clone(),
+                    power_segment_id: pwr_seg.id.clone(),
+                    min_gap_mm: min_gap,
+                    required_gap_mm: min_emi_gap_mm,
+                    parallel_run_mm: best_run,
+                    point: [worst_pt.x, worst_pt.y, worst_pt.z],
+                    message: format!(
+                        "sensitive signal segment `{}` runs parallel to high-current power segment `{}` for {:.1} mm with only {:.1} mm gap (requires >= {:.1} mm separation or a ~90° crossing) near [{:.1}, {:.1}, {:.1}]",
+                        sig_seg.id, pwr_seg.id, best_run, min_gap, min_emi_gap_mm, worst_pt.x, worst_pt.y, worst_pt.z
+                    ),
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// Check exact 3D segment centerlines against declared keepout boxes (e.g. PCB top / ESC heatsink)
+/// and an optional stay-inside chassis envelope box.
+pub fn check_keepouts_and_envelope(
+    segments: &[EvaluatedSegment],
+    keepout_zones: &[KeepoutZone],
+    keep_inside_bounds: Option<&KeepoutZone>,
+) -> Vec<KeepoutViolation> {
+    let mut violations = Vec::new();
+    for seg in segments {
+        let r = seg.sizing.bundle_od_mm * 0.5;
+        let samples = sample_segment_polyline(seg, 8.0);
+        if samples.is_empty() {
+            continue;
+        }
+        // Check keepout zones (skip 14 mm immediate port seating tip so vertical board plugs aren't false-flagged).
+        for kz in keepout_zones {
+            let mut max_pen = 0.0_f64;
+            let mut worst_pt = Vec3::ZERO;
+            for &(pt, _, s) in &samples {
+                if s < 14.0 || s > (seg.arc_length_mm - 14.0).max(0.0) {
+                    continue;
+                }
+                let dx = (pt.x + r - kz.min[0]).min(kz.max[0] - (pt.x - r));
+                let dy = (pt.y + r - kz.min[1]).min(kz.max[1] - (pt.y - r));
+                let dz = (pt.z + r - kz.min[2]).min(kz.max[2] - (pt.z - r));
+                let pen = dx.min(dy).min(dz);
+                if pen > max_pen {
+                    max_pen = pen;
+                    worst_pt = pt;
+                }
+            }
+            if max_pen > 0.5 {
+                let why = kz.reason.as_deref().map_or(String::new(), |rsn| format!(" ({rsn})"));
+                violations.push(KeepoutViolation {
+                    segment_id: seg.id.clone(),
+                    zone_name: kz.name.clone(),
+                    kind: "keepout_intrusion".into(),
+                    penetration_mm: max_pen,
+                    point: [worst_pt.x, worst_pt.y, worst_pt.z],
+                    message: format!(
+                        "segment `{}` intrudes {:.1} mm into keepout `{}`{why} at [{:.1}, {:.1}, {:.1}] — reroute around perimeter",
+                        seg.id, max_pen, kz.name, worst_pt.x, worst_pt.y, worst_pt.z
+                    ),
+                });
+            }
+        }
+
+        // Check stay-inside envelope bounds.
+        if let Some(env) = keep_inside_bounds {
+            let mut max_out = 0.0_f64;
+            let mut worst_pt = Vec3::ZERO;
+            for &(pt, _, _) in &samples {
+                let ox = (env.min[0] - (pt.x - r)).max((pt.x + r) - env.max[0]).max(0.0);
+                let oy = (env.min[1] - (pt.y - r)).max((pt.y + r) - env.max[1]).max(0.0);
+                let oz = (env.min[2] - (pt.z - r)).max((pt.z + r) - env.max[2]).max(0.0);
+                let out_d = ox.max(oy).max(oz);
+                if out_d > max_out {
+                    max_out = out_d;
+                    worst_pt = pt;
+                }
+            }
+            if max_out > 0.5 {
+                violations.push(KeepoutViolation {
+                    segment_id: seg.id.clone(),
+                    zone_name: env.name.clone(),
+                    kind: "outside_envelope".into(),
+                    penetration_mm: max_out,
+                    point: [worst_pt.x, worst_pt.y, worst_pt.z],
+                    message: format!(
+                        "segment `{}` protrudes {:.1} mm outside envelope `{}` at [{:.1}, {:.1}, {:.1}] — tuck harness inside chassis perimeter",
+                        seg.id, max_out, env.name, worst_pt.x, worst_pt.y, worst_pt.z
+                    ),
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// Verify every logical wire and connector in the scoped netlist is physically placed & routed in 3D.
+pub fn check_netlist_completeness(
+    routed_wires_list: &[RoutedWire],
+    nodes: &BTreeMap<String, ResolvedNode>,
+    netlist: &HarnessNetlist,
+    netlist_filter: Option<&[String]>,
+) -> Vec<CompletenessViolation> {
+    if netlist.connections.is_empty() {
+        return Vec::new();
+    }
+    let filter_set: Option<std::collections::BTreeSet<&str>> = netlist_filter.map(|f| f.iter().map(String::as_str).collect());
+    let placed_ports: std::collections::BTreeSet<&str> = nodes
+        .values()
+        .filter_map(|n| match &n.kind {
+            ResolvedNodeKind::Port { refdes, .. } => Some(refdes.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut routed_wires: std::collections::BTreeSet<(&str, u32)> = std::collections::BTreeSet::new();
+    for rw in routed_wires_list {
+        if !rw.segment_ids.is_empty() {
+            routed_wires.insert((rw.connection.cable_id.as_str(), rw.connection.wire_index));
+        }
+    }
+
+    let mut missing_ports: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut missing_wires: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for conn in &netlist.connections {
+        if let Some(ref fset) = filter_set
+            && !fset.contains(conn.cable_id.as_str())
+        {
+            continue;
+        }
+        if !placed_ports.contains(conn.from_refdes.as_str()) {
+            missing_ports.insert(conn.from_refdes.clone());
+        }
+        if !placed_ports.contains(conn.to_refdes.as_str()) {
+            missing_ports.insert(conn.to_refdes.clone());
+        }
+        if !routed_wires.contains(&(conn.cable_id.as_str(), conn.wire_index)) {
+            missing_wires.insert(format!("{}:{}", conn.cable_id, conn.wire_index));
+        }
+    }
+
+    let mut out = Vec::new();
+    for refdes in missing_ports {
+        out.push(CompletenessViolation {
+            kind: "unplaced_port".into(),
+            item_id: refdes.clone(),
+            message: format!("netlist connector `{refdes}` has no placed 3D HarnessPort in this route"),
+        });
+    }
+    for wid in missing_wires {
+        out.push(CompletenessViolation {
+            kind: "unrouted_wire".into(),
+            item_id: wid.clone(),
+            message: format!("netlist wire `{wid}` is not routed along any 3D harness segment"),
+        });
+    }
+    out
 }
 
 /// Approximate 3D point along an evaluated segment at fractional position `frac in [0, 1]`.
@@ -1274,5 +1760,177 @@ mod tests {
             rep.port_exit_violations.iter().any(|v| v.refdes == "J_MF" && v.kind == "port_non_axial_exit"),
             "FixedAxial port misaligned with pad_normal must trigger port_non_axial_exit: {rep:?}"
         );
+    }
+
+    #[test]
+    fn catches_emi_proximity_keepout_envelope_and_netlist_completeness() {
+        use crate::netlist::{LogicalCable, LogicalWire, NetConnection};
+        use crate::wire_table::{InsulationType, WireGauge};
+
+        let mut nodes = BTreeMap::new();
+        for (id, refdes, pos) in [
+            ("p_pwr_a", "PWR_A", Vec3::new(0.0, 0.0, 50.0)),
+            ("p_pwr_b", "PWR_B", Vec3::new(200.0, 0.0, 50.0)),
+            ("p_can_a", "CAN_A", Vec3::new(0.0, 6.0, 50.0)),
+            ("p_can_b", "CAN_B", Vec3::new(200.0, 6.0, 50.0)),
+        ] {
+            nodes.insert(
+                id.into(),
+                ResolvedNode {
+                    id: id.into(),
+                    position: pos,
+                    kind: ResolvedNodeKind::Port {
+                        refdes: refdes.into(),
+                        exit_dir: if pos.x < 100.0 { Vec3::X } else { Vec3::new(-1.0, 0.0, 0.0) },
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 8.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+        }
+
+        let seg_pwr = evaluate_segment(
+            &SegmentInput {
+                id: "seg_pwr".into(),
+                from_node: "p_pwr_a".into(),
+                to_node: "p_pwr_b".into(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(6.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            },
+            &nodes,
+        )
+        .unwrap();
+        let seg_can = evaluate_segment(
+            &SegmentInput {
+                id: "seg_can".into(),
+                from_node: "p_can_a".into(),
+                to_node: "p_can_b".into(),
+                clips: vec![],
+                waypoints: vec![],
+                wires: vec![],
+                fallback_od_mm: Some(3.0),
+                covering: None,
+                slack_fraction: 0.05,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 4.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            },
+            &nodes,
+        )
+        .unwrap();
+
+        let mut net = HarnessNetlist::default();
+        net.cables.insert(
+            "W_BATT_8AWG".into(),
+            LogicalCable {
+                id: "W_BATT_8AWG".into(),
+                gauge: WireGauge::Awg(8),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 1,
+                wires: vec![LogicalWire {
+                    index: 1,
+                    color: "RD".into(),
+                    gauge: WireGauge::Awg(8),
+                    insulation: InsulationType::Silicone,
+                    od_override_mm: None,
+                    shielded: false,
+                }],
+                shield: false,
+                cable_type: "Silicone".into(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        net.cables.insert(
+            "W_DV6_CAN".into(),
+            LogicalCable {
+                id: "W_DV6_CAN".into(),
+                gauge: WireGauge::Awg(26),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 1,
+                wires: vec![LogicalWire {
+                    index: 1,
+                    color: "GN".into(),
+                    gauge: WireGauge::Awg(26),
+                    insulation: InsulationType::Silicone,
+                    od_override_mm: None,
+                    shielded: false,
+                }],
+                shield: false,
+                cable_type: "Silicone".into(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        net.connections.push(NetConnection {
+            from_refdes: "PWR_A".into(),
+            from_pin: 1,
+            cable_id: "W_BATT_8AWG".into(),
+            wire_index: 1,
+            to_refdes: "PWR_B".into(),
+            to_pin: 1,
+        });
+        net.connections.push(NetConnection {
+            from_refdes: "CAN_A".into(),
+            from_pin: 1,
+            cable_id: "W_DV6_CAN".into(),
+            wire_index: 1,
+            to_refdes: "CAN_B".into(),
+            to_pin: 1,
+        });
+        // Add an unplaced/unrouted wire to verify completeness DRC.
+        net.connections.push(NetConnection {
+            from_refdes: "MISSING_PORT".into(),
+            from_pin: 1,
+            cable_id: "W_MISSING".into(),
+            wire_index: 1,
+            to_refdes: "PWR_B".into(),
+            to_pin: 2,
+        });
+
+        let segs = [seg_pwr, seg_can];
+        let rep = run_drc(&segs, &nodes, &net, DrcOptions::default(), None);
+        assert!(
+            !rep.emi_violations.is_empty(),
+            "parallel 26 AWG CAN 1.5 mm from 8 AWG power for 200 mm must trigger EMI violation: {rep:?}"
+        );
+        assert!(
+            rep.unsupported_span_violations.iter().any(|v| v.segment_id == "seg_pwr" && v.max_span_mm <= 120.0),
+            "8 AWG segment must enforce 120 mm heavy-power clamp span: {rep:?}"
+        );
+
+        let keepouts = [KeepoutZone { name: "PCB_TOP".into(), min: [80.0, -10.0, 40.0], max: [120.0, 20.0, 80.0], reason: Some("PCB service".into()) }];
+        let env = KeepoutZone { name: "FLOOR".into(), min: [0.0, -50.0, 0.0], max: [180.0, 50.0, 100.0], reason: None };
+        let kv = check_keepouts_and_envelope(&segs, &keepouts, Some(&env));
+        assert!(kv.iter().any(|v| v.kind == "keepout_intrusion" && v.zone_name == "PCB_TOP"), "must catch keepout intrusion: {kv:?}");
+        assert!(kv.iter().any(|v| v.kind == "outside_envelope" && v.zone_name == "FLOOR"), "must catch envelope escape: {kv:?}");
+
+        let port_nodes: BTreeMap<String, String> = nodes
+            .iter()
+            .filter_map(|(nid, n)| match &n.kind {
+                ResolvedNodeKind::Port { refdes, .. } => Some((refdes.clone(), nid.clone())),
+                _ => None,
+            })
+            .collect();
+        let edges: Vec<_> = segs.iter().map(|s| (s.id.clone(), s.from_node.clone(), s.to_node.clone())).collect();
+        let (routed, _) = assign_wires_to_segments(&net, &port_nodes, &edges, None);
+        let comp = check_netlist_completeness(&routed, &nodes, &net, None);
+        assert!(comp.iter().any(|v| v.kind == "unplaced_port" && v.item_id == "MISSING_PORT"), "must catch unplaced port: {comp:?}");
+        assert!(comp.iter().any(|v| v.kind == "unrouted_wire" && v.item_id == "W_MISSING:1"), "must catch unrouted wire: {comp:?}");
     }
 }

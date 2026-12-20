@@ -358,6 +358,21 @@ pub struct HarnessRouteDeleteParams {
     pub harness: Value,
 }
 
+/// Axis-aligned 3D keepout or stay-inside envelope zone (mm).
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct KeepoutZoneParam {
+    /// Human-readable label (e.g. `"PCB_PDB_TOP_SERVICE"`, `"DV6S_HEATSINK"`, `"CHASSIS_FLOOR"`).
+    pub name: String,
+    /// Minimum corner `[x, y, z]` (mm).
+    pub min: [f64; 3],
+    /// Maximum corner `[x, y, z]` (mm).
+    pub max: [f64; 3],
+    /// Optional engineering rationale shown in violation messages.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Parameters for `harness.route.auto` (shell- & obstacle-aware wall-hugging 3D pathfinder).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -380,12 +395,24 @@ pub struct HarnessRouteAutoParams {
     /// Optional solid outer envelope body names that the cable must remain strictly INSIDE (with wall clearance).
     #[serde(default)]
     pub keep_inside: Option<Vec<String>>,
+    /// Optional stay-inside bounding box envelope (e.g. chassis floor perimeter).
+    #[serde(default)]
+    pub keep_inside_bounds: Option<KeepoutZoneParam>,
+    /// Optional 3D keepout boxes (e.g. above PCBs, above ESC heatsinks) to stay strictly outside.
+    #[serde(default)]
+    pub keepout_zones: Option<Vec<KeepoutZoneParam>>,
     /// Optional explicit obstacle body names to avoid (default: all non-harness solid bodies not in `keep_inside`).
     #[serde(default)]
     pub avoid_bodies: Option<Vec<String>>,
     /// Optional structural wall/tray/deck body names to hug neatly (default: all non-harness bodies).
     #[serde(default)]
     pub wall_bodies: Option<Vec<String>>,
+    /// Treat already-routed harness segments from other harnesses (or sibling segments) as obstacles (default `false`).
+    #[serde(default)]
+    pub avoid_existing_harnesses: Option<bool>,
+    /// Extra EMI clearance (mm) added around `<= 12 AWG` high-power segments when auto-routing sensitive signals (default `10.0`).
+    #[serde(default)]
+    pub emi_avoid_mm: Option<f64>,
     /// Minimum clearance from obstacle solids & outer shell walls in mm (default `3.0`).
     #[serde(default)]
     pub clearance_mm: Option<f64>,
@@ -404,9 +431,63 @@ pub struct HarnessRouteAutoParams {
     /// Turn penalty in equivalent mm to favor clean rectilinear runs (default `16.0`).
     #[serde(default)]
     pub turn_penalty_mm: Option<f64>,
+    /// Apply Option-A contour-hugging natural sweep smoothing instead of sharp 90° staircases (default `true`).
+    #[serde(default)]
+    pub smooth_natural: Option<bool>,
     /// When `harness` is provided and `apply` is true (default `true`), write computed waypoints directly into the route and rebuild.
     #[serde(default)]
     pub apply: Option<bool>,
+}
+
+/// Parameters for `harness.clips.suggest` (automatic B-Rep structural clamp placement on long or floating spans).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessClipsSuggestParams {
+    /// Harness route name or feature ID.
+    pub harness: Value,
+    /// Maximum allowed unsupported span before proposing a structural P-clamp (mm, default `130.0`).
+    #[serde(default)]
+    pub max_span_mm: Option<f64>,
+    /// Maximum allowed static mid-span standoff from structure before proposing a wall/floor clamp (mm, default `22.0`).
+    #[serde(default)]
+    pub max_wire_standoff_mm: Option<f64>,
+    /// Minimum solid sheet-metal edge margin around M4 bolt holes (mm, default `3.5`).
+    #[serde(default)]
+    pub min_edge_margin_mm: Option<f64>,
+    /// Maximum search distance from wire sample to structural face (mm, default `45.0`).
+    #[serde(default)]
+    pub max_search_mm: Option<f64>,
+    /// Optional tag prefix for suggested clips (default `"CL_AUTO"`).
+    #[serde(default)]
+    pub tag_prefix: Option<String>,
+    /// When true, create the suggested `HarnessClip` features and attach them to their segments automatically (default `false`).
+    #[serde(default)]
+    pub apply: Option<bool>,
+}
+
+/// One suggested structural P-clamp station returned by `harness.clips.suggest`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SuggestedClipStation {
+    pub tag: String,
+    pub segment_id: String,
+    pub reason: String,
+    pub frame_body: String,
+    pub clip_xyz_mm: [f64; 3],
+    pub surface_point_mm: [f64; 3],
+    pub hole_xyz_mm: [f64; 3],
+    pub surface_normal: [f64; 3],
+    pub axis: [f64; 3],
+    pub max_bundle_od_mm: f64,
+    pub wire_shift_mm: f64,
+}
+
+/// Result of `harness.clips.suggest`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessClipsSuggestResult {
+    pub harness: String,
+    pub applied: bool,
+    pub suggestions: Vec<SuggestedClipStation>,
+    pub unresolved_spans: Vec<String>,
 }
 
 /// One auto-routed segment summary returned by `harness.route.auto`.
@@ -581,7 +662,7 @@ pub struct HarnessCheckParams {
     /// Check maximum unsupported static cable span without a frame clamp (default `true`).
     #[serde(default)]
     pub check_unsupported_spans: Option<bool>,
-    /// Maximum allowed unsupported cable span without a clamp in mm (default `300.0`).
+    /// Maximum allowed unsupported cable span without a clamp in mm (default `150.0`, `120.0` for `<= 10 AWG`).
     #[serde(default)]
     pub max_unsupported_span_mm: Option<f64>,
     /// Check exact B-Rep clip-to-frame anchoring (catches floating clips & sheet-metal edge/cutout overhangs; default `true`).
@@ -593,6 +674,33 @@ pub struct HarnessCheckParams {
     /// Minimum solid sheet-metal edge margin around M4 P-clamp bolt holes in mm (default `3.5`).
     #[serde(default)]
     pub min_hole_edge_margin_mm: Option<f64>,
+    /// Check static mid-span floating wire standoff off structure (default `true`).
+    #[serde(default)]
+    pub check_floating_wires: Option<bool>,
+    /// Maximum allowed static mid-span standoff from nearest solid structure (mm, default `25.0`).
+    #[serde(default)]
+    pub max_wire_standoff_mm: Option<f64>,
+    /// Continuous floating run length before flagging `floating_wire_violations` (mm, default `60.0`).
+    #[serde(default)]
+    pub max_floating_run_mm: Option<f64>,
+    /// Optional 3D keepout boxes (e.g. above PCBs, above ESC heatsinks) that wires must not intrude into.
+    #[serde(default)]
+    pub keepout_zones: Option<Vec<KeepoutZoneParam>>,
+    /// Optional stay-inside bounding box envelope (e.g. chassis floor perimeter).
+    #[serde(default)]
+    pub keep_inside_bounds: Option<KeepoutZoneParam>,
+    /// Check wires crossing close to thin sheet-metal cutout edges without grommet/edge protection (default `true`).
+    #[serde(default)]
+    pub check_edge_protection: Option<bool>,
+    /// Check parallel EMI proximity between `<= 12 AWG` high-current power and sensitive signal bundles (default `true`).
+    #[serde(default)]
+    pub check_emi: Option<bool>,
+    /// Minimum required parallel separation between power and signal bundles (mm, default `10.0`).
+    #[serde(default)]
+    pub min_emi_gap_mm: Option<f64>,
+    /// Check netlist-to-3D completeness (every scoped netlist wire routed & connector placed; default `true`).
+    #[serde(default)]
+    pub check_completeness: Option<bool>,
 }
 
 /// Result of `harness.check`.
@@ -610,6 +718,11 @@ pub struct HarnessCheckResult {
     pub port_exit_violations: Vec<Value>,
     pub unsupported_span_violations: Vec<Value>,
     pub clip_anchor_violations: Vec<Value>,
+    pub floating_wire_violations: Vec<Value>,
+    pub keepout_violations: Vec<Value>,
+    pub edge_protection_violations: Vec<Value>,
+    pub emi_violations: Vec<Value>,
+    pub completeness_violations: Vec<Value>,
     pub mounting_holes: Vec<Value>,
 }
 

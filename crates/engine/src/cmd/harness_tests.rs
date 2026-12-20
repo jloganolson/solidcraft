@@ -540,7 +540,7 @@ fn harness_native_netlist_zero_yaml_e2e() {
     );
     assert_eq!(route["routed_wires"], 4);
 
-    let drc = run(&mut s, "harness.check", json!({"harness": "H_NATIVE"}));
+    let drc = run(&mut s, "harness.check", json!({"harness": "H_NATIVE", "max_unsupported_span_mm": 200.0}));
     assert_eq!(drc["ok"], true, "{drc}");
 
     let csv_path = dir.join("H_NATIVE.csv");
@@ -971,7 +971,7 @@ fn harness_individual_wires_braided_peelable_translucent_sheathing_and_wire_bend
         bb.max.x - bb.min.x
     };
 
-    let drc_ok = run(&mut s, "harness.check", json!({"harness": "H_5CORD", "check_clearance": false}));
+    let drc_ok = run(&mut s, "harness.check", json!({"harness": "H_5CORD", "check_clearance": false, "max_unsupported_span_mm": 200.0}));
     assert_eq!(drc_ok["ok"], true, "clean braided 5-cord harness must pass DRC: {drc_ok}");
 
     // 2. Toggle `sheath_mode: "translucent"` via `harness.route.edit` -> semi-transparent opacity ~0.28!
@@ -1076,4 +1076,94 @@ fn ring_lug_stud_size_governs_hex_nut_independent_of_wire_awg() {
     let h10 = bb10.max.z - bb10.min.z;
     assert!((w8 - w10).abs() < 0.05 && (h8 - h10).abs() < 0.05, "identical M5 studs must produce identical nut sizes: 8AWG=({w8:.2}x{h8:.2}) vs 10AWG=({w10:.2}x{h10:.2})");
     assert!(w8 <= 10.5 && h8 <= 5.5, "M5 nut+washer must stay ISO M5 compact (<=10.5 mm OD x <=5.5 mm H), got {w8:.2}x{h8:.2}");
+}
+
+#[test]
+fn harness_robotics_best_practice_drc_and_clips_suggest() {
+    let mut s = Session::default();
+    // Create a flat 260 x 140 x 3 mm steel floor deck at Z = 0..3 mm.
+    run(&mut s, "solid.box", json!({"corner": [0, -70, 0], "length": 260, "width": 140, "height": 3, "operation": "new", "body_name": "Steel_Deck"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "J_A": {"type": "Ring Lug M5", "pincount": 1, "plating": "tin"},
+                "J_B": {"type": "Ring Lug M5", "pincount": 1, "plating": "tin"},
+                "J_CAN_A": {"type": "JST-GH 4P", "pincount": 2, "plating": "tin"},
+                "J_CAN_B": {"type": "JST-GH 4P", "pincount": 2, "plating": "tin"}
+            },
+            "cables": {
+                "W_PWR": {"gauge": "8 AWG", "colors": ["RD"]},
+                "W_CAN": {"gauge": "26 AWG", "colors": ["GN", "WH"], "insulation": "ptfe"}
+            },
+            "connections": [
+                {"from": "J_A:1", "cable": "W_PWR:1", "to": "J_B:1"},
+                {"from": "J_CAN_A:1", "cable": "W_CAN:1", "to": "J_CAN_B:1"},
+                {"from": "J_CAN_A:2", "cable": "W_CAN:2", "to": "J_CAN_B:2"}
+            ]
+        }),
+    );
+
+    // 1. Arch `seg_pwr` high in midair (Z=48 mm) & run CAN 8 mm beside it!
+    run(&mut s, "harness.port.create", json!({"refdes": "J_A", "connector_id": "ring_lug_m5", "anchor": [20, 0, 12], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "8 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_B", "connector_id": "ring_lug_m5", "anchor": [240, 0, 12], "exit_dir": [-1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "8 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_CAN_A", "anchor": [20, 8, 12], "exit_dir": [1, 0, 0], "stub_length": "8 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_CAN_B", "anchor": [240, 8, 12], "exit_dir": [-1, 0, 0], "stub_length": "8 mm"}));
+
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_ROBO",
+            "nodes": [
+                {"id": "pa", "kind": "port", "refdes": "J_A"},
+                {"id": "pb", "kind": "port", "refdes": "J_B"},
+                {"id": "ca", "kind": "port", "refdes": "J_CAN_A"},
+                {"id": "cb", "kind": "port", "refdes": "J_CAN_B"}
+            ],
+            "segments": [
+                {"id": "seg_pwr", "from": "pa", "to": "pb", "waypoints": [[90, 0, 48], [170, 0, 48]]},
+                {"id": "seg_can", "from": "ca", "to": "cb", "waypoints": [[90, 8, 48], [170, 8, 48]]}
+            ]
+        }),
+    );
+
+    let bad = run(
+        &mut s,
+        "harness.check",
+        json!({
+            "harness": "H_ROBO",
+            "check_clearance": false,
+            "keepout_zones": [{"name": "PCB_TOP", "min": [100, -15, 25], "max": [160, 25, 65], "reason": "PCB service"}],
+            "keep_inside_bounds": {"name": "FLOOR", "min": [0, -70, 0], "max": [260, 70, 40]}
+        }),
+    );
+    assert_eq!(bad["ok"], false, "floating + keepout + EMI + heavy span must fail: {bad}");
+    assert!(!bad["floating_wire_violations"].as_array().unwrap().is_empty(), "must catch floating midspan: {bad}");
+    assert!(!bad["keepout_violations"].as_array().unwrap().is_empty(), "must catch PCB keepout & envelope: {bad}");
+    assert!(!bad["emi_violations"].as_array().unwrap().is_empty(), "must catch parallel 8 AWG vs 26 AWG CAN EMI: {bad}");
+    assert!(!bad["unsupported_span_violations"].as_array().unwrap().is_empty(), "must catch >120 mm heavy power span: {bad}");
+
+    // 2. Lower wires flat onto the Steel_Deck floor, separate CAN to Y=+35 mm, and run `harness.clips.suggest` with apply=true!
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_CAN_A", "anchor": [20, 35, 10]}));
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_CAN_B", "anchor": [240, 35, 10]}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_ROBO", "set_waypoints": {"segment": "seg_pwr", "waypoints": [[90, 0, 10], [170, 0, 10]]}}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_ROBO", "set_waypoints": {"segment": "seg_can", "waypoints": [[90, 35, 10], [170, 35, 10]]}}));
+
+    let sug = run(&mut s, "harness.clips.suggest", json!({"harness": "H_ROBO", "max_span_mm": 115.0, "apply": true}));
+    assert!(!sug["suggestions"].as_array().unwrap().is_empty(), "must suggest backed clamps on Steel_Deck: {sug}");
+
+    let good = run(
+        &mut s,
+        "harness.check",
+        json!({
+            "harness": "H_ROBO",
+            "check_clearance": false,
+            "keepout_zones": [{"name": "PCB_TOP", "min": [100, -15, 25], "max": [160, 25, 65]}],
+            "keep_inside_bounds": {"name": "FLOOR", "min": [0, -70, 0], "max": [260, 70, 40]}
+        }),
+    );
+    assert_eq!(good["ok"], true, "clamped floor-hugging separated harness must pass ALL checks: {good}");
 }

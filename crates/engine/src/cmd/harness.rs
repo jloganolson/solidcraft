@@ -23,8 +23,9 @@ use solidcraft_feature_harness::auto_route::{AutoRouteRequest, ObstacleField, au
 use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_guide_html, generate_build_guide_markdown};
 use solidcraft_feature_harness::connector_library::{CONNECTOR_LIBRARY, PortExitMode, lookup_connector};
 use solidcraft_feature_harness::drc::{
-    ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, PortExitViolation, check_dynamic_overstretch, is_ring_lug_connector,
-    ring_lug_expected_stud_axis, run_drc,
+    ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, EdgeProtectionViolation, FloatingWireViolation, KeepoutZone,
+    PortExitViolation, check_dynamic_overstretch, check_keepouts_and_envelope, check_netlist_completeness, is_ring_lug_connector,
+    ring_lug_expected_stud_axis, run_drc, sample_segment_polyline, segment_min_awg,
 };
 use solidcraft_feature_harness::spline_graph::{ResolvedNodeKind, project_point_onto_plane, unit_dir};
 use solidcraft_feature_harness::wire_packing::check_individual_wire_bends;
@@ -46,12 +47,13 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::harness::{
     AutoRoutedSegmentSummary, ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult,
-    HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult, HarnessDeleteResult, HarnessGuideExportParams,
-    HarnessGuideExportResult, HarnessLibraryListParams, HarnessLibraryListResult, HarnessNailboardExportParams, HarnessNailboardExportResult,
-    HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams,
-    HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams,
-    HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult,
-    HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams, HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
+    HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult, HarnessClipsSuggestParams,
+    HarnessClipsSuggestResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult, HarnessLibraryListParams,
+    HarnessLibraryListResult, HarnessNailboardExportParams, HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult,
+    HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams,
+    HarnessPortListParams, HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams, HarnessRouteAutoResult, HarnessRouteCreateParams,
+    HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult,
+    HarnessWirevizSyncParams, HarnessWirevizSyncResult, KeepoutZoneParam, SegmentSummary, SuggestedClipStation, WirevizDiffEntry,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -67,6 +69,7 @@ const ROUTE_CREATE_CONTRACT: TypedContract<HarnessRouteCreateParams> = TypedCont
 const ROUTE_EDIT_CONTRACT: TypedContract<HarnessRouteEditParams> = TypedContract::new();
 const ROUTE_DELETE_CONTRACT: TypedContract<HarnessRouteDeleteParams> = TypedContract::new();
 const ROUTE_AUTO_CONTRACT: TypedContract<HarnessRouteAutoParams> = TypedContract::new();
+const CLIPS_SUGGEST_CONTRACT: TypedContract<HarnessClipsSuggestParams> = TypedContract::new();
 const WIREVIZ_IMPORT_CONTRACT: TypedContract<HarnessWirevizImportParams> = TypedContract::new();
 const WIREVIZ_SYNC_CONTRACT: TypedContract<HarnessWirevizSyncParams> = TypedContract::new();
 const CHECK_CONTRACT: TypedContract<HarnessCheckParams> = TypedContract::new();
@@ -137,7 +140,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("spline")
         .contract(&ROUTE_AUTO_CONTRACT)
         .output(output_schema_for::<HarnessRouteAutoResult>)
-        .params("harness?: name|feature_id; segments?: [segment_id]; from?: port_refdes|[x,y,z]; to?: port_refdes|[x,y,z]; via_clips?: [tag]; keep_inside?: [outer_shell_volume_bodies]; avoid_bodies?: [body_names]; wall_bodies?: [body_names]; clearance_mm?: num; bundle_od_mm?: num; grid_step_mm?: num; wall_hug_weight?: num; wall_hug_band_mm?: num; turn_penalty_mm?: num; apply?: bool → {harness, applied, routed_segments, clearance_hits, bend_violations, drc_ok}"),
+        .params("harness?: name|feature_id; segments?: [segment_id]; from?: port_refdes|[x,y,z]; to?: port_refdes|[x,y,z]; via_clips?: [tag]; keep_inside?: [outer_shell_volume_bodies]; keep_inside_bounds?: {name,min,max}; keepout_zones?: [{name,min,max,reason?}]; avoid_bodies?: [body_names]; wall_bodies?: [body_names]; avoid_existing_harnesses?: bool; emi_avoid_mm?: num; smooth_natural?: bool; clearance_mm?: num; bundle_od_mm?: num; grid_step_mm?: num; wall_hug_weight?: num; wall_hug_band_mm?: num; turn_penalty_mm?: num; apply?: bool → {harness, applied, routed_segments, clearance_hits, bend_violations, drc_ok}"),
+    CommandSpec::new("harness.clips.suggest", "Suggest / Place Structural P-Clamps", crate::checked!("harness.clips.suggest", clips_suggest))
+        .icon("point")
+        .contract(&CLIPS_SUGGEST_CONTRACT)
+        .output(output_schema_for::<HarnessClipsSuggestResult>)
+        .params("harness: name|feature_id; max_span_mm?: num; max_wire_standoff_mm?: num; min_edge_margin_mm?: num; max_search_mm?: num; tag_prefix?: string; apply?: bool → {harness, applied, suggestions, unresolved_spans}"),
     CommandSpec::new("harness.netlist.set", "Set Harness Netlist", crate::checked!("harness.netlist.set", netlist_set))
         .icon("edit")
         .contract(&NETLIST_SET_CONTRACT)
@@ -1455,6 +1463,22 @@ impl ObstacleField for BrepObstacleField<'_> {
     }
 }
 
+fn keepout_param_to_aabb(p: &KeepoutZoneParam) -> (Vec3, Vec3) {
+    (
+        Vec3::new(p.min[0].min(p.max[0]), p.min[1].min(p.max[1]), p.min[2].min(p.max[2])),
+        Vec3::new(p.min[0].max(p.max[0]), p.min[1].max(p.max[1]), p.min[2].max(p.max[2])),
+    )
+}
+
+fn keepout_param_to_zone(p: &KeepoutZoneParam) -> KeepoutZone {
+    KeepoutZone {
+        name: p.name.clone(),
+        min: [p.min[0].min(p.max[0]), p.min[1].min(p.max[1]), p.min[2].min(p.max[2])],
+        max: [p.min[0].max(p.max[0]), p.min[1].max(p.max[1]), p.min[2].max(p.max[2])],
+        reason: p.reason.clone(),
+    }
+}
+
 fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "harness.route.auto";
     let req: HarnessRouteAutoParams = crate::schema::read(cmd, p)?;
@@ -1463,6 +1487,11 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
     let wall_hug_band_mm = req.wall_hug_band_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(22.0);
     let turn_penalty_mm = req.turn_penalty_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(16.0);
     let grid_step_mm = req.grid_step_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0);
+    let smooth_natural = req.smooth_natural.unwrap_or(true);
+    let avoid_existing_harnesses = req.avoid_existing_harnesses.unwrap_or(false);
+    let emi_avoid_mm = req.emi_avoid_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(10.0);
+    let keepout_aabbs: Vec<(Vec3, Vec3)> = req.keepout_zones.as_ref().map_or_else(Vec::new, |zs| zs.iter().map(keepout_param_to_aabb).collect());
+    let keep_inside_aabb: Option<(Vec3, Vec3)> = req.keep_inside_bounds.as_ref().map(keepout_param_to_aabb);
     let apply = req.apply.unwrap_or(true);
 
     let ws = s.world_state()?;
@@ -1484,22 +1513,28 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scene_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
     for mb in &ws.bodies {
-        if all_harness_bodies.contains(&mb.name) || mb.body.is_mesh() {
+        if mb.body.is_mesh() {
+            continue;
+        }
+        let is_harness_body = all_harness_bodies.contains(&mb.name);
+        if is_harness_body && !avoid_existing_harnesses {
             continue;
         }
         let Ok(bounds) = mb.body.exact_bounds() else { continue };
         if !bounds.min.is_finite() || !bounds.max.is_finite() || bounds.is_empty() {
             continue;
         }
-        scene_min = Vec3::new(scene_min.x.min(bounds.min.x), scene_min.y.min(bounds.min.y), scene_min.z.min(bounds.min.z));
-        scene_max = Vec3::new(scene_max.x.max(bounds.max.x), scene_max.y.max(bounds.max.y), scene_max.z.max(bounds.max.z));
+        if !is_harness_body {
+            scene_min = Vec3::new(scene_min.x.min(bounds.min.x), scene_min.y.min(bounds.min.y), scene_min.z.min(bounds.min.z));
+            scene_max = Vec3::new(scene_max.x.max(bounds.max.x), scene_max.y.max(bounds.max.y), scene_max.z.max(bounds.max.z));
+        }
 
         if keep_inside_set.contains(&mb.name) {
             keep_inside.push(BrepBodyEntry { body: &mb.body, bounds });
-        } else if explicit_avoid.as_ref().is_none_or(|set| set.contains(&mb.name)) {
+        } else if is_harness_body || explicit_avoid.as_ref().is_none_or(|set| set.contains(&mb.name)) {
             obstacles.push(BrepBodyEntry { body: &mb.body, bounds });
         }
-        if explicit_walls.as_ref().is_none_or(|set| set.contains(&mb.name)) {
+        if !is_harness_body && explicit_walls.as_ref().is_none_or(|set| set.contains(&mb.name)) {
             walls.push(BrepBodyEntry { body: &mb.body, bounds });
         }
     }
@@ -1581,6 +1616,31 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
                 exempt_zones,
             };
 
+            // If routing a sensitive signal segment (`>= 22 AWG`), add EMI keepout boxes around
+            // `<= 12 AWG` high-power segments in this harness when `emi_avoid_mm > 0`.
+            let mut seg_keepouts = keepout_aabbs.clone();
+            let seg_wires: Vec<_> = eval_route.routed_wires.iter().filter(|rw| rw.segment_ids.contains(&seg.id)).cloned().collect();
+            if emi_avoid_mm > 0.0 && segment_min_awg(&seg_wires).is_some_and(|awg| awg >= 22) {
+                for other_seg in &eval_route.segments {
+                    if other_seg.id == seg.id {
+                        continue;
+                    }
+                    let other_wires: Vec<_> = eval_route.routed_wires.iter().filter(|rw| rw.segment_ids.contains(&other_seg.id)).cloned().collect();
+                    if segment_min_awg(&other_wires).is_some_and(|awg| awg <= 12) {
+                        let pad = other_seg.sizing.bundle_od_mm * 0.5 + emi_avoid_mm * 0.5;
+                        for (pt, _, _) in sample_segment_polyline(other_seg, 24.0) {
+                            if pt.distance(from_node.position) < 25.0 || pt.distance(to_node.position) < 25.0 {
+                                continue;
+                            }
+                            seg_keepouts.push((
+                                Vec3::new(pt.x - pad, pt.y - pad, pt.z - pad),
+                                Vec3::new(pt.x + pad, pt.y + pad, pt.z + pad),
+                            ));
+                        }
+                    }
+                }
+            }
+
             let auto_req = AutoRouteRequest {
                 start: from_node.position,
                 start_exit_dir,
@@ -1598,6 +1658,9 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
                 wall_hug_weight,
                 wall_hug_band_mm,
                 turn_penalty_mm,
+                keepout_zones: seg_keepouts,
+                keep_inside_bounds: keep_inside_aabb,
+                smooth_natural,
                 ..Default::default()
             };
             let res = auto_route_segment(&auto_req, &mut field).map_err(|e| bad(cmd, format!("segment `{}`: {e}", seg.id)))?;
@@ -1705,6 +1768,9 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
         wall_hug_weight,
         wall_hug_band_mm,
         turn_penalty_mm,
+        keepout_zones: keepout_aabbs,
+        keep_inside_bounds: keep_inside_aabb,
+        smooth_natural,
         ..Default::default()
     };
     let res = auto_route_segment(&auto_req, &mut field).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1723,6 +1789,261 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
         clearance_hits: 0,
         bend_violations: 0,
         drc_ok: None,
+    })
+    .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Automatic Structural Clamp Suggestion / Placement (`harness.clips.suggest`)
+// ============================================================================
+
+fn clips_suggest(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.clips.suggest";
+    let req: HarnessClipsSuggestParams = crate::schema::read(cmd, p)?;
+    let max_span_mm = req.max_span_mm.filter(|x| x.is_finite() && *x > 20.0).unwrap_or(130.0);
+    let max_wire_standoff_mm = req.max_wire_standoff_mm.filter(|x| x.is_finite() && *x > 4.0).unwrap_or(22.0);
+    let min_edge_margin_mm = req.min_edge_margin_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(3.5);
+    let max_search_mm = req.max_search_mm.filter(|x| x.is_finite() && *x > 6.0).unwrap_or(45.0);
+    let tag_prefix = req.tag_prefix.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or("CL_AUTO");
+    let apply = req.apply.unwrap_or(false);
+
+    let fid = find_route_feature_id(s, cmd, &req.harness)?;
+    let ws = s.world_state()?;
+    let route = ws.harness_routes.get(&fid).cloned().ok_or_else(|| bad(cmd, "harness route did not evaluate"))?;
+
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+    let frame_bodies: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+
+    let mut existing_tags: BTreeSet<String> = ws.harness_clips.values().map(|c| c.tag.clone()).collect();
+    let mut suggestions: Vec<SuggestedClipStation> = Vec::new();
+    let mut unresolved_spans: Vec<String> = Vec::new();
+    let mut auto_idx = 1_usize;
+
+    for seg in &route.segments {
+        if seg.is_dynamic {
+            continue;
+        }
+        let seg_wires: Vec<_> = route.routed_wires.iter().filter(|rw| rw.segment_ids.contains(&seg.id)).cloned().collect();
+        let has_heavy = segment_min_awg(&seg_wires).is_some_and(|awg| awg <= 10);
+        let seg_limit = if has_heavy { max_span_mm.min(115.0) } else { max_span_mm };
+        let samples = sample_segment_polyline(seg, 10.0);
+        if samples.len() < 3 {
+            continue;
+        }
+
+        // Collect candidate `(arc_s, reason)` stations needing structural support.
+        let mut need_stations: Vec<(f64, String)> = Vec::new();
+        let mut stations = Vec::with_capacity(seg.clip_stations.len() + 2);
+        stations.push(0.0_f64);
+        for cs in &seg.clip_stations {
+            if cs.arc_length_mm > 0.0 && cs.arc_length_mm < seg.arc_length_mm {
+                stations.push(cs.arc_length_mm);
+            }
+        }
+        stations.push(seg.arc_length_mm);
+        stations.sort_by(|a, b| a.total_cmp(b));
+
+        for w in stations.windows(2) {
+            let span = w[1] - w[0];
+            if span > seg_limit + 1e-6 {
+                let n_clips = ((span / seg_limit).ceil() as usize).saturating_sub(1).max(1);
+                for k in 1..=n_clips {
+                    let s_pos = w[0] + span * (k as f64) / ((n_clips + 1) as f64);
+                    need_stations.push((s_pos, format!("unsupported_span ({span:.0} mm > {seg_limit:.0} mm)")));
+                }
+            }
+        }
+
+        // Also check worst mid-span floating point on this segment.
+        let mut worst_float: Option<(f64, f64)> = None;
+        for &(pt, _, arc_s) in &samples {
+            if arc_s < 22.0 || arc_s > (seg.arc_length_mm - 22.0).max(0.0) {
+                continue;
+            }
+            let mut d_min = f64::INFINITY;
+            for &(_, body, bb) in &frame_bodies {
+                let cap = d_min.min(max_search_mm + 20.0);
+                if pt.x < bb.min.x - cap || pt.x > bb.max.x + cap || pt.y < bb.min.y - cap || pt.y > bb.max.y + cap || pt.z < bb.min.z - cap || pt.z > bb.max.z + cap {
+                    continue;
+                }
+                if let Some((d, _)) = body.face_and_dist_at(pt, cap)
+                    && d < d_min
+                {
+                    d_min = d;
+                }
+            }
+            if d_min > max_wire_standoff_mm && worst_float.is_none_or(|(_, wd)| d_min > wd) {
+                worst_float = Some((arc_s, d_min));
+            }
+        }
+        if let Some((s_f, d_f)) = worst_float
+            && !need_stations.iter().any(|(s_prev, _)| (s_prev - s_f).abs() < 45.0)
+        {
+            need_stations.push((s_f, format!("floating_midspan ({d_f:.1} mm > {max_wire_standoff_mm:.0} mm)")));
+        }
+
+        let od = seg.sizing.bundle_od_mm.max(4.0);
+        let clip_clear_od = (od + 2.5).ceil().max(6.0);
+        let bolt_off = (od * 0.5 + 4.5).clamp(7.0, 12.5);
+
+        for (target_s, reason) in need_stations {
+            let Some(&(wire_pt, wire_dir, _)) = samples.iter().min_by(|a, b| (a.2 - target_s).abs().total_cmp(&(b.2 - target_s).abs())) else {
+                continue;
+            };
+            let mut best_face: Option<(&str, Vec3, Vec3, Vec3, f64)> = None;
+            for &(fname, fbody, bb) in &frame_bodies {
+                let cap = max_search_mm;
+                if wire_pt.x < bb.min.x - cap
+                    || wire_pt.x > bb.max.x + cap
+                    || wire_pt.y < bb.min.y - cap
+                    || wire_pt.y > bb.max.y + cap
+                    || wire_pt.z < bb.min.z - cap
+                    || wire_pt.z > bb.max.z + cap
+                {
+                    continue;
+                }
+                let Some((dist, fi)) = fbody.face_and_dist_at(wire_pt, cap) else { continue };
+                let Some(solidcraft_kernel::FaceSurface::Plane { point, normal, .. }) = solidcraft_kernel::face_surface(fbody, fi) else {
+                    continue;
+                };
+                let mut n = unit_dir(Vec3::from(normal)).unwrap_or(Vec3::Z);
+                let sp = project_point_onto_plane(wire_pt, point, n);
+                if (wire_pt - sp).dot(n) < 0.0 {
+                    n = n * -1.0;
+                }
+                if !point_backed_by_body(fbody, sp, n) {
+                    continue;
+                }
+                let lat_hint = n.cross(wire_dir).normalized();
+                let (u, v) = plane_basis(n, lat_hint);
+                let mut valid_hole: Option<Vec3> = None;
+                for &side in &[u, u * -1.0, v, v * -1.0] {
+                    let hole = sp + side * bolt_off;
+                    if !point_backed_by_body(fbody, hole, n) {
+                        continue;
+                    }
+                    let (mu, mv) = plane_basis(n, Some(side));
+                    let margin_ok = [mu, mu * -1.0, mv, mv * -1.0]
+                        .iter()
+                        .all(|&d| point_backed_by_body(fbody, hole + d * min_edge_margin_mm, n));
+                    if margin_ok {
+                        valid_hole = Some(hole);
+                        break;
+                    }
+                }
+                if let Some(hole_pt) = valid_hole
+                    && best_face.is_none_or(|(_, _, _, _, bd)| dist < bd)
+                {
+                    best_face = Some((fname, sp, n, hole_pt, dist));
+                }
+            }
+
+            if let Some((fname, sp, n, hole_pt, _)) = best_face {
+                let seat_offset = (od * 0.5 + 2.5).clamp(5.0, 12.0);
+                let clip_xyz = sp + n * seat_offset;
+                let tang = (wire_dir - n * wire_dir.dot(n)).normalized().unwrap_or(wire_dir);
+                let mut tag = format!("{tag_prefix}_{auto_idx:02}");
+                while existing_tags.contains(&tag) {
+                    auto_idx += 1;
+                    tag = format!("{tag_prefix}_{auto_idx:02}");
+                }
+                existing_tags.insert(tag.clone());
+                auto_idx += 1;
+                suggestions.push(SuggestedClipStation {
+                    tag,
+                    segment_id: seg.id.clone(),
+                    reason,
+                    frame_body: fname.to_string(),
+                    clip_xyz_mm: [clip_xyz.x, clip_xyz.y, clip_xyz.z],
+                    surface_point_mm: [sp.x, sp.y, sp.z],
+                    hole_xyz_mm: [hole_pt.x, hole_pt.y, hole_pt.z],
+                    surface_normal: [n.x, n.y, n.z],
+                    axis: [tang.x, tang.y, tang.z],
+                    max_bundle_od_mm: clip_clear_od,
+                    wire_shift_mm: wire_pt.distance(clip_xyz),
+                });
+            } else {
+                unresolved_spans.push(format!(
+                    "{} @ [{:.1}, {:.1}, {:.1}] ({reason}): no backed structural face within {max_search_mm:.0} mm — add a printed comb/bracket",
+                    seg.id, wire_pt.x, wire_pt.y, wire_pt.z
+                ));
+            }
+        }
+    }
+
+    if apply && !suggestions.is_empty() {
+        let mut new_clip_fids: Vec<u64> = Vec::with_capacity(suggestions.len());
+        for sug in &suggestions {
+            let created = clip_create(
+                s,
+                &json!({
+                    "tag": sug.tag,
+                    "anchor": { "point": sug.clip_xyz_mm },
+                    "body": sug.frame_body,
+                    "axis": sug.axis,
+                    "max_bundle_od": format!("{:.1} mm", sug.max_bundle_od_mm),
+                    "is_strain_relief": true,
+                }),
+            )?;
+            if let Some(cfid) = created.get("feature_id").and_then(Value::as_u64) {
+                new_clip_fids.push(cfid);
+            }
+        }
+        // Reorder newly created HarnessClip features immediately before the HarnessRoute in the
+        // timeline so clips always evaluate before the route references them!
+        if !new_clip_fids.is_empty() {
+            let new_set: BTreeSet<u64> = new_clip_fids.iter().copied().collect();
+            let feats = &mut s.doc_mut().features;
+            let mut extracted = Vec::with_capacity(new_clip_fids.len());
+            let mut remaining = Vec::with_capacity(feats.len());
+            for f in feats.drain(..) {
+                if new_set.contains(&f.id) {
+                    extracted.push(f);
+                } else {
+                    remaining.push(f);
+                }
+            }
+            let insert_at = remaining.iter().position(|f| f.id == fid).unwrap_or(remaining.len());
+            let tail = remaining.split_off(insert_at);
+            remaining.extend(extracted);
+            remaining.extend(tail);
+            *feats = remaining;
+        }
+        if let Some(feat) = s.doc_mut().feature_mut(fid)
+            && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+        {
+            for sug in &suggestions {
+                if let Some(seg) = spec.segments.iter_mut().find(|x| x.id == sug.segment_id)
+                    && !seg.clips.contains(&sug.tag)
+                {
+                    seg.clips.push(sug.tag.clone());
+                    // `spline_graph` visits `clips` before free `waypoints`; clear old free waypoints
+                    // on segments receiving auto-placed clips so the spline never backtracks!
+                    seg.waypoints.clear();
+                }
+            }
+        }
+        s.refresh();
+    }
+
+    serde_json::to_value(HarnessClipsSuggestResult {
+        harness: route.name,
+        applied: apply,
+        suggestions,
+        unresolved_spans,
     })
     .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
 }
@@ -2845,15 +3166,258 @@ fn check_floating_breakouts(s: &mut Session, route: &EvaluatedHarnessRoute) -> R
     Ok(violations)
 }
 
+/// Exact B-Rep static mid-span floating-wire check: samples evaluated segment centerlines and flags
+/// continuous static runs staying `> max_wire_standoff_mm` from ALL solid structure without a clip.
+fn check_floating_wire_spans(
+    s: &mut Session,
+    route: &EvaluatedHarnessRoute,
+    max_wire_standoff_mm: f64,
+    max_floating_run_mm: f64,
+) -> Result<Vec<FloatingWireViolation>> {
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+    let frame_bodies: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+    if frame_bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut clip_positions: Vec<Vec3> = ws.harness_clips.values().map(|c| c.world_origin).collect();
+    for node in route.nodes.values() {
+        if matches!(node.kind, ResolvedNodeKind::Clip { .. }) {
+            clip_positions.push(node.position);
+        }
+    }
+
+    let mut violations = Vec::new();
+    let search_cap = max_wire_standoff_mm + 45.0;
+    for seg in &route.segments {
+        if seg.is_dynamic {
+            continue;
+        }
+        let samples = sample_segment_polyline(seg, 12.0);
+        if samples.len() < 3 {
+            continue;
+        }
+        let start_port_guard = if route.nodes.get(&seg.from_node).is_some_and(|n| matches!(n.kind, ResolvedNodeKind::Port { .. })) {
+            22.0
+        } else {
+            0.0
+        };
+        let end_port_guard = if route.nodes.get(&seg.to_node).is_some_and(|n| matches!(n.kind, ResolvedNodeKind::Port { .. })) {
+            22.0
+        } else {
+            0.0
+        };
+
+        let mut cur_run = 0.0_f64;
+        let mut best_run = 0.0_f64;
+        let mut max_standoff = 0.0_f64;
+        let mut worst_pt = Vec3::ZERO;
+        let mut worst_body: Option<String> = None;
+        let mut prev_s = 0.0_f64;
+
+        for &(pt, _, arc_s) in &samples {
+            let ds = (arc_s - prev_s).max(0.0);
+            prev_s = arc_s;
+            if arc_s < start_port_guard || arc_s > (seg.arc_length_mm - end_port_guard).max(0.0) {
+                cur_run = 0.0;
+                continue;
+            }
+            if clip_positions.iter().any(|&cp| cp.distance(pt) <= 55.0) {
+                cur_run = 0.0;
+                continue;
+            }
+            let mut nearest_d = f64::INFINITY;
+            let mut nearest_name: Option<&str> = None;
+            for &(name, body, bb) in &frame_bodies {
+                let cap = nearest_d.min(search_cap);
+                if pt.x < bb.min.x - cap
+                    || pt.x > bb.max.x + cap
+                    || pt.y < bb.min.y - cap
+                    || pt.y > bb.max.y + cap
+                    || pt.z < bb.min.z - cap
+                    || pt.z > bb.max.z + cap
+                {
+                    continue;
+                }
+                if body.contains(pt) {
+                    nearest_d = 0.0;
+                    nearest_name = Some(name);
+                    break;
+                }
+                if let Some((d, _)) = body.face_and_dist_at(pt, cap)
+                    && d < nearest_d
+                {
+                    nearest_d = d;
+                    nearest_name = Some(name);
+                }
+            }
+            let eff_d = if nearest_d.is_finite() { nearest_d } else { search_cap };
+            if eff_d > max_wire_standoff_mm + 1e-6 {
+                cur_run += ds;
+                if cur_run > best_run {
+                    best_run = cur_run;
+                }
+                if eff_d > max_standoff {
+                    max_standoff = eff_d;
+                    worst_pt = pt;
+                    worst_body = nearest_name.map(str::to_string);
+                }
+            } else {
+                cur_run = 0.0;
+            }
+        }
+
+        if best_run >= max_floating_run_mm - 1e-6 && max_standoff > max_wire_standoff_mm {
+            violations.push(FloatingWireViolation {
+                segment_id: seg.id.clone(),
+                max_standoff_mm: max_standoff,
+                floating_run_mm: best_run,
+                max_allowed_standoff_mm: max_wire_standoff_mm,
+                worst_point: [worst_pt.x, worst_pt.y, worst_pt.z],
+                nearest_body: worst_body.clone(),
+                message: format!(
+                    "static segment `{}` floats {:.1} mm off nearest structure{} for {:.0} mm (max standoff {:.0} mm, max run {:.0} mm) near [{:.1}, {:.1}, {:.1}] — tuck onto wall/floor corridor and add a clamp/comb",
+                    seg.id,
+                    max_standoff,
+                    worst_body.as_deref().map_or(String::new(), |b| format!(" `{b}`")),
+                    best_run,
+                    max_wire_standoff_mm,
+                    max_floating_run_mm,
+                    worst_pt.x,
+                    worst_pt.y,
+                    worst_pt.z
+                ),
+            });
+        }
+    }
+    Ok(violations)
+}
+
+/// Exact B-Rep check catching cables plunging transversely through thin sheet-metal cutout slots
+/// (`<= 5 mm` wall thickness, `|tangent · plane_normal| >= 0.50`) without a protective grommet clip.
+fn check_sheet_edge_protection(s: &mut Session, route: &EvaluatedHarnessRoute) -> Result<Vec<EdgeProtectionViolation>> {
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+    let sheet_bodies: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+    if sheet_bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut clip_positions: Vec<Vec3> = ws.harness_clips.values().map(|c| c.world_origin).collect();
+    for node in route.nodes.values() {
+        if matches!(node.kind, ResolvedNodeKind::Clip { .. }) {
+            clip_positions.push(node.position);
+        }
+    }
+
+    let mut violations = Vec::new();
+    for seg in &route.segments {
+        if matches!(seg.covering.as_ref().map(|c| c.kind), Some(CoveringKind::CorrugatedLoom)) {
+            continue;
+        }
+        let r = seg.sizing.bundle_od_mm * 0.5;
+        let reach = r + 5.0;
+        let samples = sample_segment_polyline(seg, 8.0);
+        let mut reported_bodies: BTreeSet<&str> = BTreeSet::new();
+
+        for &(pt, tang, arc_s) in &samples {
+            if arc_s < 16.0 || arc_s > (seg.arc_length_mm - 16.0).max(0.0) {
+                continue;
+            }
+            if clip_positions.iter().any(|&cp| cp.distance(pt) <= 26.0) {
+                continue;
+            }
+            for &(name, body, bb) in &sheet_bodies {
+                if reported_bodies.contains(name) {
+                    continue;
+                }
+                if pt.x < bb.min.x - reach
+                    || pt.x > bb.max.x + reach
+                    || pt.y < bb.min.y - reach
+                    || pt.y > bb.max.y + reach
+                    || pt.z < bb.min.z - reach
+                    || pt.z > bb.max.z + reach
+                {
+                    continue;
+                }
+                let Some((dist, fi)) = body.face_and_dist_at(pt, reach) else { continue };
+                let Some(solidcraft_kernel::FaceSurface::Plane { point, normal, .. }) = solidcraft_kernel::face_surface(body, fi) else {
+                    continue;
+                };
+                let Some(n) = unit_dir(Vec3::from(normal)) else { continue };
+                // Only flag transverse plunges through a planar cutout (wire crossing normal to thin plate),
+                // never cables resting cleanly parallel to a floor/wall surface.
+                if tang.dot(n).abs() < 0.55 {
+                    continue;
+                }
+                let sp = project_point_onto_plane(pt, point, n);
+                // Inside a cutout opening: the plane projection `sp` has air (not solid), while the wire is
+                // right beside the thin plate's cutout wall (`!body.contains(sp ± 6mm)`).
+                let sp_is_cutout_air = !point_backed_by_body(body, sp, n);
+                let is_thin_plate = !body.contains(sp + n * 6.5) && !body.contains(sp - n * 6.5);
+                let edge_gap = (dist - r).max(0.0);
+                if sp_is_cutout_air && is_thin_plate && edge_gap < 4.5 && (pt - sp).length() <= 6.0 {
+                    reported_bodies.insert(name);
+                    violations.push(EdgeProtectionViolation {
+                        segment_id: seg.id.clone(),
+                        sheet_body: name.to_string(),
+                        clearance_mm: edge_gap,
+                        point: [pt.x, pt.y, pt.z],
+                        message: format!(
+                            "segment `{}` plunges through thin sheet-metal cutout in `{name}` at [{:.1}, {:.1}, {:.1}] ({edge_gap:.1} mm from bare edge) with no protective grommet/edge-guard clip within 26 mm",
+                            seg.id, pt.x, pt.y, pt.z
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(violations)
+}
+
 fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "harness.check";
     let req: HarnessCheckParams = crate::schema::read(cmd, p)?;
     let clearance_mm = req.clearance_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(2.0);
     let check_clearance = req.check_clearance.unwrap_or(true);
     let check_clip_anchoring = req.check_clip_anchoring.unwrap_or(true);
+    let check_floating_wires = req.check_floating_wires.unwrap_or(true);
+    let check_edge_protection = req.check_edge_protection.unwrap_or(true);
+    let max_wire_standoff_mm = req.max_wire_standoff_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(25.0);
+    let max_floating_run_mm = req.max_floating_run_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(60.0);
     let clip_anchor_reach_mm = req.clip_anchor_reach_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(12.0);
     let min_hole_edge_margin_mm = req.min_hole_edge_margin_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(3.5);
-    let max_unsupported_span_mm = req.max_unsupported_span_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(300.0);
+    let max_unsupported_span_mm = req.max_unsupported_span_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(150.0);
+    let min_emi_gap_mm = req.min_emi_gap_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(10.0);
+    let keepouts: Vec<KeepoutZone> = req.keepout_zones.as_ref().map_or_else(Vec::new, |zs| zs.iter().map(keepout_param_to_zone).collect());
+    let keep_inside_env: Option<KeepoutZone> = req.keep_inside_bounds.as_ref().map(keepout_param_to_zone);
     let opts = DrcOptions {
         check_bend_radius: req.check_bend_radius.unwrap_or(true),
         check_clip_fill: req.check_clip_fill.unwrap_or(true),
@@ -2862,7 +3426,10 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         check_mates: req.check_mates.unwrap_or(true),
         check_port_exit: req.check_port_exit.unwrap_or(true),
         check_unsupported_spans: req.check_unsupported_spans.unwrap_or(true),
+        check_emi: req.check_emi.unwrap_or(true),
+        check_completeness: req.check_completeness.unwrap_or(true),
         max_unsupported_span_mm,
+        min_emi_gap_mm,
         ..Default::default()
     };
 
@@ -2876,6 +3443,21 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         if opts.check_bend_radius && !route.wires.is_empty() {
             rep.bend_violations.extend(check_individual_wire_bends(&route.wires, None));
         }
+        if opts.check_completeness {
+            let route_filter = s.doc.features.iter().find_map(|f| match &f.kind {
+                FeatureKind::HarnessRoute { spec } if f.id == route.feature_id => spec.netlist_filter.as_deref(),
+                _ => None,
+            });
+            rep.completeness_violations.extend(check_netlist_completeness(
+                &route.routed_wires,
+                &route.nodes,
+                &s.doc.harness_netlist,
+                route_filter,
+            ));
+        }
+        if !keepouts.is_empty() || keep_inside_env.is_some() {
+            rep.keepout_violations.extend(check_keepouts_and_envelope(&route.segments, &keepouts, keep_inside_env.as_ref()));
+        }
         if check_clearance {
             rep.clearance_hits.extend(check_route_clearance(s, route, clearance_mm, None)?);
         }
@@ -2888,6 +3470,12 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
             rep.clip_anchor_violations.extend(anchor_v);
             rep.clip_anchor_violations.extend(check_floating_breakouts(s, route)?);
             rep.mounting_holes.extend(holes);
+        }
+        if check_floating_wires {
+            rep.floating_wire_violations.extend(check_floating_wire_spans(s, route, max_wire_standoff_mm, max_floating_run_mm)?);
+        }
+        if check_edge_protection {
+            rep.edge_protection_violations.extend(check_sheet_edge_protection(s, route)?);
         }
         rep.recompute_ok();
         aggregate.extend(rep);
@@ -2958,6 +3546,13 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
             aggregate.unsupported_span_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
         ),
         clip_anchor_violations: to_vals(aggregate.clip_anchor_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        floating_wire_violations: to_vals(aggregate.floating_wire_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        keepout_violations: to_vals(aggregate.keepout_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        edge_protection_violations: to_vals(
+            aggregate.edge_protection_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
+        ),
+        emi_violations: to_vals(aggregate.emi_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        completeness_violations: to_vals(aggregate.completeness_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         mounting_holes: to_vals(aggregate.mounting_holes.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
