@@ -8,11 +8,14 @@
 use std::collections::BTreeMap;
 
 use solidcraft_feature_harness::bundle_od::BundleWire;
-use solidcraft_feature_harness::netlist::assign_wires_to_segments;
+use solidcraft_feature_harness::connector_library::{PortExitMode, lookup_connector};
+use solidcraft_feature_harness::drc::{is_ring_lug_connector, ring_lug_expected_stud_axis};
+use solidcraft_feature_harness::netlist::{ConnectorMeta, assign_wires_to_segments};
 use solidcraft_feature_harness::spline_graph::{
-    CenterlinePiece, ResolvedNode, ResolvedNodeKind, SegmentClipPass, SegmentInput, evaluate_harness_segments, project_point_onto_line,
-    project_point_onto_plane, radial_dir, unit_dir, unit_dir_or,
+    CenterlinePiece, ResolvedNode, ResolvedNodeKind, SegmentClipPass, SegmentInput, compute_branch_tangents, evaluate_harness_segments,
+    project_point_onto_line, project_point_onto_plane, radial_dir, unit_dir, unit_dir_or,
 };
+use solidcraft_feature_harness::wire_table::color_info;
 use solidcraft_geom::{PlaneGeom, Vec3Geom};
 use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body, FaceSurface, PathPiece, PathSeg, PointPath, SpaceBezier, SweepControl};
@@ -179,6 +182,13 @@ pub(crate) fn eval_harness_port(
     let xform = path_world_transform(doc, &spec.occurrence_path, f.component);
     let world_origin = apply_point(&xform, local_origin);
     let world_exit_dir = unit_dir_or(apply_vector(&xform, local_dir), Vec3::Z);
+    let world_pad_normal = match &spec.pad_normal {
+        Some(pn) => {
+            let local_pn = eval_dir(vals, pn)?;
+            unit_dir(apply_vector(&xform, local_pn))
+        }
+        None => None,
+    };
 
     let mut meta = spec.meta.clone();
     if let Some(net_conn) = doc.harness_netlist.connectors.get(&spec.refdes) {
@@ -217,6 +227,8 @@ pub(crate) fn eval_harness_port(
             stub_length_mm,
             internal_length_mm,
             mating_clearance_mm,
+            connector_id: spec.connector_id.clone(),
+            world_pad_normal,
             owner_body,
             meta,
         },
@@ -281,14 +293,14 @@ fn circle_region(radius: f64) -> Region2 {
     }
 }
 
-/// Build a rectangular `Region2` centered at `(0, 0)` of width `w` and height `h`.
-fn rect_region(w: f64, h: f64) -> Region2 {
+/// Build a rectangular `Region2` centered at `(cx, cy)` of width `w` and height `h`.
+fn rect_region_at(cx: f64, cy: f64, w: f64, h: f64) -> Region2 {
     let hw = (w * 0.5).max(0.5);
     let hh = (h * 0.5).max(0.5);
-    let p0 = Vec2::new(-hw, -hh);
-    let p1 = Vec2::new(hw, -hh);
-    let p2 = Vec2::new(hw, hh);
-    let p3 = Vec2::new(-hw, hh);
+    let p0 = Vec2::new(cx - hw, cy - hh);
+    let p1 = Vec2::new(cx + hw, cy - hh);
+    let p2 = Vec2::new(cx + hw, cy + hh);
+    let p3 = Vec2::new(cx - hw, cy + hh);
     Region2 {
         outer: Loop2 {
             segs: vec![
@@ -300,6 +312,225 @@ fn rect_region(w: f64, h: f64) -> Region2 {
         },
         holes: Vec::new(),
     }
+}
+
+/// Build a rectangular `Region2` centered at `(0, 0)` of width `w` and height `h`.
+fn rect_region(w: f64, h: f64) -> Region2 {
+    rect_region_at(0.0, 0.0, w, h)
+}
+
+/// Build a regular hexagon `Region2` centered at `(0, 0)` with circumradius `radius`.
+fn hex_region(radius: f64) -> Region2 {
+    let r = radius.max(1.0);
+    let mut pts = Vec::with_capacity(6);
+    for k in 0..6 {
+        let ang = (f64::from(k) * std::f64::consts::TAU) / 6.0;
+        pts.push(Vec2::new(r * ang.cos(), r * ang.sin()));
+    }
+    Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() }
+}
+
+/// Infer nominal stud diameter (mm) from connector metadata or fallback to cable radius.
+fn infer_stud_diameter_mm(meta: &ConnectorMeta, max_r: f64) -> f64 {
+    let low = format!("{} {} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or(""), meta.notes).to_ascii_lowercase();
+    if low.contains("3/8") || low.contains("m10") || low.contains("6005") {
+        9.5
+    } else if low.contains("m8") || low.contains("5/16") {
+        8.0
+    } else if low.contains("m6") || low.contains("1/4") {
+        6.0
+    } else if low.contains("m5") {
+        5.0
+    } else if low.contains("m4") {
+        4.0
+    } else if low.contains("m3") {
+        3.0
+    } else {
+        (max_r * 1.4).clamp(4.0, 8.0)
+    }
+}
+
+/// Build a sleek revolved heat-shrink sleeve/collar aligned along `axis` (`z in [z0, z1]`)
+/// with smooth conical end tapers (`taper_lo` at `z0`, `taper_hi` at `z1`).
+#[allow(clippy::too_many_arguments)]
+fn build_tapered_sleeve(
+    origin: Vec3,
+    axis: Vec3,
+    r_main: f64,
+    r_lo: f64,
+    r_hi: f64,
+    z0: f64,
+    z1: f64,
+    taper_lo: f64,
+    taper_hi: f64,
+) -> Option<Body> {
+    let up = unit_dir(axis)?;
+    let side = up.any_perp();
+    let rp = Plane::new(origin, side, up)?;
+    let len = z1 - z0;
+    if !(len > 0.5 && r_main > 0.3) {
+        return None;
+    }
+    let t_lo = taper_lo.clamp(0.0, len * 0.4);
+    let t_hi = taper_hi.clamp(0.0, len * 0.4);
+    let mut pts = Vec::with_capacity(6);
+    pts.push(Vec2::new(0.0, z1));
+    pts.push(Vec2::new(r_hi.max(0.3), z1));
+    if t_hi > 0.15 && (r_main - r_hi).abs() > 0.05 {
+        pts.push(Vec2::new(r_main, z1 - t_hi));
+    }
+    if t_lo > 0.15 && (r_main - r_lo).abs() > 0.05 {
+        pts.push(Vec2::new(r_main, z0 + t_lo));
+    }
+    pts.push(Vec2::new(r_lo.max(0.3), z0));
+    pts.push(Vec2::new(0.0, z0));
+
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    if let Ok(mut bodies) = kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)
+        && let Some(body) = bodies.pop()
+    {
+        return Some(body);
+    }
+    // Safe cylindrical fallback if revolve is declined on degenerate parameters.
+    let plane = Plane::from_normal(origin, up)?;
+    kernel::extrude(&plane, &[circle_region(r_main)], z0, z1).ok().and_then(|mut v| v.pop())
+}
+
+/// Resolve an `[r, g, b]` display color (`0.0..=1.0`) for a RingLug heat-shrink sleeve from its
+/// attached wire color (IEC 60757) or standard insulated crimp-lug gauge coding.
+fn ring_lug_sleeve_rgb(doc: &Document, refdes: &str, max_r: f64) -> [f32; 3] {
+    for conn in &doc.harness_netlist.connections {
+        if (conn.from_refdes == refdes || conn.to_refdes == refdes)
+            && let Some(cable) = doc.harness_netlist.cables.get(&conn.cable_id)
+            && let Some(wire) = cable.wires.iter().find(|w| w.index == conn.wire_index).or_else(|| cable.wires.first())
+            && let Some(info) = color_info(&wire.color)
+        {
+            return [f32::from(info.rgb[0]) / 255.0, f32::from(info.rgb[1]) / 255.0, f32::from(info.rgb[2]) / 255.0];
+        }
+    }
+    if max_r >= 2.2 {
+        [0.86, 0.72, 0.12] // Heavy gauge yellow collar
+    } else if max_r >= 1.4 {
+        [0.14, 0.40, 0.82] // Mid gauge blue collar
+    } else {
+        [0.82, 0.16, 0.16] // Light gauge red collar
+    }
+}
+
+/// Build realistic 3-part bolted RingLug hardware:
+/// 1. Flat stamped ring eye + transition tang + metallic crimp barrel (tin-plated copper/silver),
+/// 2. Concentric flat washer + 6-sided hex nut/bolt clamping on top of the ring eye,
+/// 3. Tapered color-coded heat-shrink insulation sleeve colinear with `exit_dir`.
+#[allow(clippy::too_many_arguments)]
+fn build_ring_lug_hardware(
+    doc: &Document,
+    refdes: &str,
+    meta: &ConnectorMeta,
+    origin: Vec3,
+    exit_dir: Vec3,
+    pad_normal: Option<Vec3>,
+    stub_length_mm: f64,
+    max_r: f64,
+) -> Vec<(String, Body)> {
+    let mut parts: Vec<(String, Body)> = Vec::new();
+    let Some(e_dir) = unit_dir(exit_dir) else { return parts };
+
+    // Choose bolt/stud normal axis orthogonal to `e_dir`.
+    let preferred_stud = pad_normal.and_then(unit_dir).or_else(|| ring_lug_expected_stud_axis(meta)).unwrap_or(Vec3::Y);
+    let stud_n = (preferred_stud - e_dir * e_dir.dot(preferred_stud))
+        .normalized()
+        .or_else(|| (Vec3::Z - e_dir * e_dir.dot(Vec3::Z)).normalized())
+        .or_else(|| (Vec3::Y - e_dir * e_dir.dot(Vec3::Y)).normalized())
+        .or_else(|| (Vec3::X - e_dir * e_dir.dot(Vec3::X)).normalized())
+        .unwrap_or(Vec3::Z);
+    let Some(side_u) = unit_dir(stud_n.cross(e_dir)) else { return parts };
+    let Some(tongue_plane) = Plane::new(origin, e_dir, side_u) else { return parts };
+    let Some(barrel_plane) = Plane::from_normal(origin, e_dir) else { return parts };
+
+    let stud_d = infer_stud_diameter_mm(meta, max_r);
+    let ring_ir = (stud_d * 0.5 + 0.25).max(1.8);
+    let ring_or = (ring_ir + (stud_d * 0.42).clamp(2.2, 4.2)).max(max_r + 1.5);
+    let tongue_t = (stud_d * 0.22).clamp(1.1, 2.0);
+    let neck_w = (max_r * 2.0 + 1.2).clamp(4.0, ring_or * 1.45);
+    let barrel_start = ring_or + 0.6;
+    let barrel_len = (max_r * 2.1).clamp(4.5, 8.5);
+    let barrel_r = (max_r + 0.7).clamp(2.1, 6.5);
+
+    // 1. Flat ring eye + transition tang + metallic crimp barrel (unioned when possible).
+    let mut metal_solids = Vec::new();
+    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[annulus_region(ring_or, ring_ir)], -tongue_t * 0.5, tongue_t * 0.5)
+        && let Some(eye) = v.pop()
+    {
+        metal_solids.push(eye);
+    }
+    let tang_x0 = (ring_or - 1.2).max(ring_ir + 0.4);
+    let tang_x1 = barrel_start + 1.2;
+    let tang_len = (tang_x1 - tang_x0).max(1.5);
+    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[rect_region_at(0.5 * (tang_x0 + tang_x1), 0.0, tang_len, neck_w)], -tongue_t * 0.5, tongue_t * 0.5)
+        && let Some(tang) = v.pop()
+    {
+        metal_solids.push(tang);
+    }
+    if let Ok(mut v) = kernel::extrude(&barrel_plane, &[circle_region(barrel_r)], barrel_start, barrel_start + barrel_len)
+        && let Some(barrel) = v.pop()
+    {
+        metal_solids.push(barrel);
+    }
+
+    let lug_color = Some([0.78_f32, 0.80, 0.84]);
+    if let Some(lug_body) = match metal_solids.len() {
+        0 => None,
+        1 => metal_solids.pop(),
+        _ => {
+            let refs: Vec<&Body> = metal_solids.iter().collect();
+            kernel::union_all(&refs).ok().or_else(|| metal_solids.into_iter().next())
+        }
+    } {
+        parts.push((String::new(), lug_body.with_color(lug_color)));
+    }
+
+    // 2. Concentric flat washer + 6-sided hex nut/bolt head clamping down on `+stud_n`.
+    let washer_r = (ring_or * 0.90).max(ring_ir + 1.5);
+    let washer_h = 0.9;
+    let af = (stud_d * 1.55).clamp(6.8, 14.0);
+    let hex_r = af / 3.0_f64.sqrt();
+    let nut_h = (stud_d * 0.68).clamp(2.8, 6.0);
+    let z_base = tongue_t * 0.5;
+    let mut fastener_solids = Vec::new();
+    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[annulus_region(washer_r, ring_ir * 0.92)], z_base, z_base + washer_h)
+        && let Some(washer) = v.pop()
+    {
+        fastener_solids.push(washer);
+    }
+    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[hex_region(hex_r)], z_base + washer_h - 0.05, z_base + washer_h + nut_h)
+        && let Some(nut) = v.pop()
+    {
+        fastener_solids.push(nut);
+    }
+    let nut_color = Some([0.62_f32, 0.65, 0.69]);
+    if let Some(nut_body) = match fastener_solids.len() {
+        0 => None,
+        1 => fastener_solids.pop(),
+        _ => {
+            let refs: Vec<&Body> = fastener_solids.iter().collect();
+            kernel::union_all(&refs).ok().or_else(|| fastener_solids.into_iter().next())
+        }
+    } {
+        parts.push(("_nut".into(), nut_body.with_color(nut_color)));
+    }
+
+    // 3. Tapered color-coded heat-shrink insulation sleeve colinear with `e_dir`.
+    let sleeve_z0 = barrel_start + barrel_len * 0.50;
+    let sleeve_extra = (stub_length_mm * 0.45).clamp(4.0, 9.5);
+    let sleeve_z1 = barrel_start + barrel_len + sleeve_extra;
+    let sleeve_r = barrel_r + 0.35;
+    let sleeve_end_r = (max_r + 0.18).min(sleeve_r - 0.1).max(0.5);
+    let sleeve_color = Some(ring_lug_sleeve_rgb(doc, refdes, max_r));
+    if let Some(sleeve_body) = build_tapered_sleeve(origin, e_dir, sleeve_r, sleeve_r, sleeve_end_r, sleeve_z0, sleeve_z1, 0.0, 2.2) {
+        parts.push(("_sleeve".into(), sleeve_body.with_color(sleeve_color)));
+    }
+
+    parts
 }
 
 /// Build an annular (ring) `Region2` for P-clamp collars, bulkhead grommets, and connector strain-relief boots.
@@ -366,24 +597,35 @@ pub(crate) fn eval_harness_route(
                     .and_then(|fid| st.harness_ports.get(&fid.0))
                     .or_else(|| st.harness_ports.values().find(|p| p.refdes == *refdes))
                     .ok_or_else(|| DocError::Unknown(format!("harness port `{refdes}` (create it earlier in the timeline)")))?;
-                let (pos, exit_dir) = if !occurrence_path.is_empty() && *occurrence_path != port.occurrence_path {
+                let (pos, exit_dir, pad_normal) = if !occurrence_path.is_empty() && *occurrence_path != port.occurrence_path {
                     // Re-apply explicit occurrence override relative to port's own occurrence.
                     let m = path_world_transform(doc, occurrence_path, port.component);
-                    let p0 = if port.occurrence_path.is_empty() && port.component == 0 {
-                        port.world_origin
+                    let base = if port.occurrence_path.is_empty() && port.component == 0 {
+                        None
                     } else {
-                        let base = path_world_transform(doc, &port.occurrence_path, port.component);
-                        crate::mat_inverse(&base).map_or(port.world_origin, |inv| apply_point(&inv, port.world_origin))
+                        Some(path_world_transform(doc, &port.occurrence_path, port.component))
                     };
-                    let d0 = if port.occurrence_path.is_empty() && port.component == 0 {
-                        port.world_exit_dir
-                    } else {
-                        let base = path_world_transform(doc, &port.occurrence_path, port.component);
-                        crate::mat_inverse(&base).and_then(|inv| unit_dir(apply_vector(&inv, port.world_exit_dir))).unwrap_or(port.world_exit_dir)
+                    let p0 = match &base {
+                        Some(b) => crate::mat_inverse(b).map_or(port.world_origin, |inv| apply_point(&inv, port.world_origin)),
+                        None => port.world_origin,
                     };
-                    (apply_point(&m, p0), unit_dir_or(apply_vector(&m, d0), port.world_exit_dir))
+                    let d0 = match &base {
+                        Some(b) => crate::mat_inverse(b)
+                            .and_then(|inv| unit_dir(apply_vector(&inv, port.world_exit_dir)))
+                            .unwrap_or(port.world_exit_dir),
+                        None => port.world_exit_dir,
+                    };
+                    let pn0 = port.world_pad_normal.map(|pn| match &base {
+                        Some(b) => crate::mat_inverse(b).and_then(|inv| unit_dir(apply_vector(&inv, pn))).unwrap_or(pn),
+                        None => pn,
+                    });
+                    (
+                        apply_point(&m, p0),
+                        unit_dir_or(apply_vector(&m, d0), port.world_exit_dir),
+                        pn0.and_then(|v| unit_dir(apply_vector(&m, v))),
+                    )
                 } else {
-                    (port.world_origin, port.world_exit_dir)
+                    (port.world_origin, port.world_exit_dir, port.world_pad_normal)
                 };
                 if let Some(ref b) = port.owner_body
                     && !anchor_bodies.contains(b)
@@ -401,6 +643,8 @@ pub(crate) fn eval_harness_route(
                             exit_dir,
                             stub_length_mm: port.stub_length_mm,
                             internal_length_mm: port.internal_length_mm,
+                            connector_id: port.connector_id.clone(),
+                            pad_normal,
                         },
                     },
                 );
@@ -528,6 +772,7 @@ pub(crate) fn eval_harness_route(
     }
 
     // 4. Evaluate exact spline centerlines, bundle ODs, and certified bend radii.
+    let branch_tangents = compute_branch_tangents(&seg_inputs, &resolved_nodes);
     let evaluated_segments = evaluate_harness_segments(&seg_inputs, &resolved_nodes).map_err(|e| DocError::Invalid(e.to_string()))?;
 
     // 5. Sweep each segment into a real 3D B-Rep solid using `kernel::sweep_point_path_with`.
@@ -536,16 +781,26 @@ pub(crate) fn eval_harness_route(
     let mut hardware_bodies = Vec::new();
     let mut contact_zones: Vec<(Vec3, f64)> = Vec::new();
     let mut branch_max_radius: BTreeMap<String, f64> = BTreeMap::new();
+    let mut branch_fallback_tangent: BTreeMap<String, (f64, Vec3)> = BTreeMap::new();
     let mut port_max_radius: BTreeMap<String, f64> = BTreeMap::new();
     let mut clip_collar_specs: BTreeMap<String, (Vec3, Vec3, f64, f64)> = BTreeMap::new();
 
     for (seg, seg_in) in evaluated_segments.iter().zip(seg_inputs.iter()) {
         let radius = (seg.sizing.bundle_od_mm * 0.5).max(0.5);
-        for nid in [&seg.from_node, &seg.to_node] {
+        for (nid, tan_at_node) in [(&seg.from_node, seg.start_tangent), (&seg.to_node, seg.end_tangent)] {
             if let Some(n) = resolved_nodes.get(nid) {
                 match &n.kind {
                     ResolvedNodeKind::Branch { .. } => {
                         branch_max_radius.entry(nid.clone()).and_modify(|r| *r = r.max(radius)).or_insert(radius);
+                        branch_fallback_tangent
+                            .entry(nid.clone())
+                            .and_modify(|(best_r, best_t)| {
+                                if radius > *best_r {
+                                    *best_r = radius;
+                                    *best_t = tan_at_node;
+                                }
+                            })
+                            .or_insert((radius, tan_at_node));
                     }
                     ResolvedNodeKind::Port { .. } => {
                         port_max_radius.entry(nid.clone()).and_modify(|r| *r = r.max(radius)).or_insert(radius);
@@ -603,7 +858,7 @@ pub(crate) fn eval_harness_route(
     // or strain-relief collar) at every routed Port node and register each port's localized contact zone.
     for (nid, max_r) in port_max_radius {
         if let Some(node) = resolved_nodes.get(&nid)
-            && let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, .. } = &node.kind
+            && let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, connector_id, pad_normal, .. } = &node.kind
         {
             contact_zones.push((node.position, stub_length_mm.max(6.0) + max_r + 3.0));
             let meta = st
@@ -614,9 +869,26 @@ pub(crate) fn eval_harness_route(
                 .or_else(|| doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
                 .unwrap_or_default();
             let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
-            let is_ring = low.contains("ring") || low.contains("stud") || low.contains("lug");
+            let is_ring = connector_id
+                .as_deref()
+                .and_then(lookup_connector)
+                .is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
+                || is_ring_lug_connector(&meta);
             let is_barrel = low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12");
             let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
+
+            if is_ring {
+                for (suffix, body) in build_ring_lug_hardware(doc, refdes, &meta, node.position, *exit_dir, *pad_normal, *stub_length_mm, max_r) {
+                    let body_name = format!("{}:port_{refdes}{suffix}", spec.name);
+                    st.bodies.retain(|b| b.name != body_name);
+                    let mut mb = ModelBody::new(body_name.clone(), body, f.id);
+                    mb.component = f.component;
+                    st.bodies.push(mb);
+                    created_bodies.push(body_name.clone());
+                    hardware_bodies.push(body_name);
+                }
+                continue;
+            }
 
             let solid_opt = if let Some(plane) = Plane::from_normal(node.position, *exit_dir) {
                 if is_rect {
@@ -630,10 +902,6 @@ pub(crate) fn eval_harness_route(
                 } else if is_barrel {
                     let len = (stub_length_mm * 0.75).clamp(8.0, 15.0);
                     kernel::extrude(&plane, &[circle_region((max_r + 2.0).clamp(4.5, 6.5))], -2.0, len).ok().and_then(|mut v| v.pop())
-                } else if is_ring {
-                    let w = (max_r * 2.4).clamp(7.0, 12.0);
-                    let h = (max_r * 1.4).clamp(3.0, 5.0);
-                    kernel::extrude(&plane, &[rect_region(w, h)], -4.0, 4.0).ok().and_then(|mut v| v.pop())
                 } else {
                     let boot_len = (stub_length_mm * 0.48).clamp(4.5, 10.0);
                     kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len).ok().and_then(|mut v| v.pop())
@@ -729,13 +997,41 @@ pub(crate) fn eval_harness_route(
         }
     }
 
-    // Add smooth transition boot spheres at Y/T Branch nodes so multi-diameter splits look clean.
-    for (nid, max_r) in branch_max_radius {
-        if let Some(node) = resolved_nodes.get(&nid) {
-            let boot_r = max_r * 1.15;
-            if let Ok(sphere) = kernel::sphere(node.position, boot_r) {
+    // Emit sleek tapered directional heat-shrink / wrap collars aligned strictly along `trunk_tangent`
+    // at every Branch breakout node (ZERO bulging spheres!).
+    let branch_positions: Vec<(&String, Vec3)> = branch_max_radius
+        .keys()
+        .filter_map(|nid| resolved_nodes.get(nid).map(|n| (nid, n.position)))
+        .collect();
+    for (nid, trunk_r) in &branch_max_radius {
+        if let Some(node) = resolved_nodes.get(nid) {
+            let axis = branch_tangents
+                .get(nid)
+                .copied()
+                .or_else(|| branch_fallback_tangent.get(nid).map(|&(_, t)| t))
+                .and_then(unit_dir)
+                .unwrap_or(Vec3::X);
+            let collar_r = trunk_r + 0.45;
+            let end_r = (trunk_r + 0.08).max(0.5);
+            let mut length = (2.4 * trunk_r).clamp(10.0, 22.0);
+            // Keep adjacent breakouts along a comb as crisp discrete wrap bands without overlapping lumps.
+            let mut min_nbr_dist = f64::INFINITY;
+            for &(other_id, other_pos) in &branch_positions {
+                if other_id != nid {
+                    let d = node.position.distance(other_pos);
+                    if d > 1e-3 && d < min_nbr_dist {
+                        min_nbr_dist = d;
+                    }
+                }
+            }
+            if min_nbr_dist.is_finite() {
+                length = length.min((0.72 * min_nbr_dist).max(6.0));
+            }
+            let half_len = length * 0.5;
+            let taper = (length * 0.18).clamp(1.0, 2.8);
+            if let Some(collar) = build_tapered_sleeve(node.position, axis, collar_r, end_r, end_r, -half_len, half_len, taper, taper) {
                 let body_name = format!("{}:boot_{nid}", spec.name);
-                let mut mb = ModelBody::new(body_name.clone(), sphere, f.id);
+                let mut mb = ModelBody::new(body_name.clone(), collar.with_color(Some([0.16, 0.17, 0.19])), f.id);
                 mb.component = f.component;
                 st.bodies.retain(|b| b.name != body_name);
                 st.bodies.push(mb);

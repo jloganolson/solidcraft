@@ -75,6 +75,12 @@ pub struct HarnessPortCreateParams {
     /// Optional plug-in / mating clearance expression.
     #[serde(default)]
     pub mating_clearance: Option<Value>,
+    /// Optional built-in connector library ID (auto-populates safe stub/clearance/plating defaults).
+    #[serde(default)]
+    pub connector_id: Option<String>,
+    /// Optional mounting/mating pad unit normal (`"Z"`, `"-Y"`, or `[nx, ny, nz]`).
+    #[serde(default)]
+    pub pad_normal: Option<Value>,
     /// Connector catalog and electrical metadata.
     #[serde(default)]
     pub meta: Option<ConnectorMetaParam>,
@@ -119,6 +125,12 @@ pub struct HarnessPortEditParams {
     /// Updated mating clearance expression.
     #[serde(default)]
     pub mating_clearance: Option<Value>,
+    /// Updated built-in connector library ID (pass `null` or `""` to clear).
+    #[serde(default)]
+    pub connector_id: Option<Value>,
+    /// Updated mounting/mating pad normal (pass `null` to clear).
+    #[serde(default)]
+    pub pad_normal: Option<Value>,
     /// Updated connector metadata.
     #[serde(default)]
     pub meta: Option<ConnectorMetaParam>,
@@ -155,6 +167,10 @@ pub struct HarnessPortResult {
     pub world_exit_dir: [f64; 3],
     pub stub_length_mm: f64,
     pub internal_length_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_pad_normal: Option<[f64; 3]>,
     pub bound_wires: usize,
 }
 
@@ -727,4 +743,24 @@ pub struct HarnessNetlistGetResult {
     pub cables: Value,
     pub connections: Vec<Value>,
     pub mates: Vec<Value>,
+}
+
+/// Parameters for `harness.library.list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessLibraryListParams {
+    /// Optional case-insensitive substring filter over connector `id` / `family`.
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Optional path to an external part-side port manifest (`PORTS.json` / `kicad_ports.json`).
+    #[serde(default)]
+    pub part_ports_path: Option<String>,
+}
+
+/// Result of `harness.library.list`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessLibraryListResult {
+    pub connectors: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_ports: Option<Value>,
 }

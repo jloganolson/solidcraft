@@ -696,7 +696,14 @@ mod tests {
             ResolvedNode {
                 id: "n_pdb".into(),
                 position: Vec3::new(0.0, 0.0, 0.0),
-                kind: ResolvedNodeKind::Port { refdes: "J_PDB".into(), exit_dir: Vec3::Z, stub_length_mm: 15.0, internal_length_mm: 10.0 },
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_PDB".into(),
+                    exit_dir: Vec3::Z,
+                    stub_length_mm: 15.0,
+                    internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
+                },
             },
         );
         nodes.insert(
@@ -713,6 +720,8 @@ mod tests {
                     exit_dir: Vec3::new(-1.0, 0.0, 0.0),
                     stub_length_mm: 15.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );
@@ -726,6 +735,8 @@ mod tests {
                     exit_dir: Vec3::new(0.0, 0.0, -1.0),
                     stub_length_mm: 15.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );

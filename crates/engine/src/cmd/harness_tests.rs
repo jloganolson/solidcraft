@@ -128,7 +128,7 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
         "harness.port.create",
         json!({
             "refdes": "J_BAY_BMI_BASE",
-            "anchor": {"point": [120.0, 40.0, 90.0]},
+            "anchor": {"point": [120.0, 40.0, 125.0]},
             "exit_dir": [-1, 0, 0],
             "stub_length": "12 mm",
             "internal_length": "10 mm"
@@ -454,6 +454,7 @@ fn harness_hostile_params_never_panic() {
         "harness.bom",
         "harness.nailboard.export",
         "harness.guide.export",
+        "harness.library.list",
     ];
     let hostile = [
         json!({}),
@@ -647,7 +648,7 @@ fn harness_drc_catches_floating_overhanging_clips_molex_hard_turn_and_unplug_blo
         json!({
             "connectors": {
                 "J_MOLEX_12P": {"type": "Molex Mini-Fit Jr 12P", "mpn": "39-01-2120", "pincount": 12, "plating": "tin"},
-                "J_FAR_END":   {"type": "JST PHR-4", "mpn": "PHR-4", "pincount": 4, "plating": "tin"}
+                "J_FAR_END":   {"type": "Molex Mini-Fit Jr 4P", "mpn": "39-01-2040", "pincount": 4, "plating": "tin"}
             },
             "cables": {
                 "W_MAIN": {"gauge": "16 AWG", "colors": ["RD", "BK", "YE", "GN"]}
@@ -741,4 +742,135 @@ fn harness_drc_catches_floating_overhanging_clips_molex_hard_turn_and_unplug_blo
         assert_eq!(h["hole_diameter_mm"], 4.5);
         assert_eq!(h["edge_margin_ok"], true);
     }
+}
+
+#[test]
+fn harness_breakout_collars_ring_lug_hardware_library_and_floating_breakout_drc() {
+    let mut s = Session::default();
+
+    // 1. Query built-in connector library (`harness.library.list`).
+    let lib = run(&mut s, "harness.library.list", json!({}));
+    let conns = lib["connectors"].as_array().unwrap();
+    assert!(conns.len() >= 20, "expected >= 20 standard robotics connectors, got {}", conns.len());
+    let filt = run(&mut s, "harness.library.list", json!({"filter": "ring_lug"}));
+    assert_eq!(filt["connectors"].as_array().unwrap().len(), 4);
+
+    // 2. Chassis floor plate: X=0..240, Y=0..160, Z=0..6.
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 240, "width": 160, "height": 6, "operation": "new", "body_name": "ChassisFloor"}));
+
+    // 3. Author netlist with illegal 16 AWG wire into Molex Micro-Fit 3.0 + valid 10 AWG ring-lug power run.
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "LUG_A": {"type": "Kilovac M5 Ring Lug", "pincount": 1, "plating": "tin"},
+                "LUG_B": {"type": "BF1 M5 Ring Lug", "pincount": 1, "plating": "tin"},
+                "J_MF_BAD": {"type": "Molex Micro-Fit 3.0", "pincount": 2, "plating": "tin"}
+            },
+            "cables": {
+                "W_PWR": {"gauge": "10 AWG", "colors": ["RD"]},
+                "W_BAD_MF": {"gauge": "16 AWG", "colors": ["BK"]}
+            },
+            "connections": [
+                {"from": "LUG_A:1", "cable": "W_PWR:1", "to": "LUG_B:1"},
+                {"from": "J_MF_BAD:1", "cable": "W_BAD_MF:1", "to": "LUG_B:2"}
+            ]
+        }),
+    );
+
+    // 4. Create ports with `connector_id` + `pad_normal`:
+    //    - LUG_A starts with illegal vertical exit (+Z) AND J_MF_BAD points straight DOWN into ChassisFloor!
+    let p_lug_a = run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "LUG_A",
+            "anchor": {"point": [30.0, 40.0, 20.0]},
+            "connector_id": "ring_lug_m5",
+            "pad_normal": [0, 0, 1],
+            "exit_dir": [0, 0, 1]
+        }),
+    );
+    assert_eq!(p_lug_a["connector_id"], "ring_lug_m5");
+    assert_eq!(p_lug_a["stub_length_mm"], 12.0, "must auto-populate min_stub_mm from connector library");
+
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "LUG_B",
+            "anchor": {"point": [200.0, 40.0, 20.0]},
+            "connector_id": "ring_lug_m4",
+            "pad_normal": [0, 0, 1],
+            "exit_dir": [-1, 0, 0]
+        }),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({
+            "refdes": "J_MF_BAD",
+            "anchor": {"face": [120.0, 120.0, 6.0], "body": "ChassisFloor"},
+            "connector_id": "molex_microfit_3_0_rcpt",
+            "pad_normal": [0, 0, 1],
+            "exit_dir": [0, 0, -1]
+        }),
+    );
+
+    // Route with a midair floating breakout at Z=70 (64 mm above ChassisFloor, no P-clamp!).
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_VERIFY",
+            "nodes": [
+                {"id": "a", "kind": "port", "refdes": "LUG_A"},
+                {"id": "b", "kind": "port", "refdes": "LUG_B"},
+                {"id": "m", "kind": "port", "refdes": "J_MF_BAD"},
+                {"id": "br_float", "kind": "branch", "position": [115.0, 40.0, 70.0]}
+            ],
+            "segments": [
+                {"id": "s_a", "from": "a", "to": "br_float", "min_bend_factor": 4.0},
+                {"id": "s_b", "from": "br_float", "to": "b", "min_bend_factor": 4.0},
+                {"id": "s_m", "from": "br_float", "to": "m", "min_bend_factor": 4.0}
+            ]
+        }),
+    );
+
+    // 5. Verify B-Rep hardware geometry:
+    //    - ZERO Sphere faces on the breakout collar (`H_VERIFY:boot_br_float`)!
+    //    - Real 3-part bolted RingLug hardware (`port_LUG_B`, `port_LUG_B_nut`, `port_LUG_B_sleeve`)!
+    {
+        let st = s.model.state();
+        let boot = st.body("H_VERIFY:boot_br_float").expect("breakout collar body must exist");
+        let n_faces = boot.body.face_count();
+        assert!(n_faces >= 3, "tapered breakout collar should have >= 3 faces, got {n_faces}");
+        for fi in 0..n_faces {
+            let surf = solidcraft_kernel::face_surface(&boot.body, fi);
+            assert!(!matches!(surf, Some(solidcraft_kernel::FaceSurface::Sphere { .. })), "breakout collar must NEVER be a sphere!");
+        }
+        assert!(st.body("H_VERIFY:port_LUG_B").is_some(), "RingLug metal tongue/barrel must exist");
+        assert!(st.body("H_VERIFY:port_LUG_B_nut").is_some(), "RingLug concentric hex nut/washer must exist");
+        assert!(st.body("H_VERIFY:port_LUG_B_sleeve").is_some(), "RingLug heat-shrink sleeve must exist");
+    }
+
+    // 6. DRC must catch ALL 4 fault classes simultaneously!
+    let bad = run(&mut s, "harness.check", json!({"harness": "H_VERIFY", "check_clearance": false}));
+    assert_eq!(bad["ok"], false, "faulty harness must fail DRC: {bad}");
+    let pv = bad["port_exit_violations"].as_array().unwrap();
+    assert!(pv.iter().any(|v| v["refdes"] == "LUG_A" && v["kind"] == "ring_lug_non_tangent_exit"), "must catch vertical RingLug: {bad}");
+    assert!(pv.iter().any(|v| v["refdes"] == "J_MF_BAD" && v["kind"] == "crimp_awg_mismatch"), "must catch 16 AWG in Micro-Fit: {bad}");
+    assert!(pv.iter().any(|v| v["refdes"] == "J_MF_BAD" && v["kind"] == "exit_into_owner_body"), "must catch exit pointing into floor: {bad}");
+    let av = bad["clip_anchor_violations"].as_array().unwrap();
+    assert!(av.iter().any(|v| v["clip_tag"] == "br_float" && v["kind"] == "floating_breakout"), "must catch midair floating breakout: {bad}");
+
+    // 7. Fix every fault: horizontal LUG_A, legal 22 AWG wire on J_MF_BAD exiting +Z, drop breakout to Z=16 (10 mm above floor!).
+    run(&mut s, "harness.port.edit", json!({"refdes": "LUG_A", "exit_dir": [1, 0, 0]}));
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_MF_BAD", "anchor": [120.0, 120.0, 20.0], "exit_dir": [0, 0, 1]}));
+    run(&mut s, "harness.netlist.set", json!({"cables": {"W_BAD_MF": {"gauge": "22 AWG", "colors": ["BK"]}}}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_VERIFY", "move_node": {"id": "br_float", "position": [115.0, 40.0, 18.0]}}));
+
+    let clean = run(&mut s, "harness.check", json!({"harness": "H_VERIFY", "check_clearance": false}));
+    assert_eq!(clean["ok"], true, "fixed harness must pass all Layer 1 + Layer 2a checks cleanly: {clean}");
 }

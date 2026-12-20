@@ -17,8 +17,47 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_math::prelude::*;
 
-use crate::netlist::HarnessNetlist;
+use crate::connector_library::{PortExitMode, infer_connector_from_meta, lookup_connector};
+use crate::netlist::{ConnectorMeta, HarnessNetlist};
 use crate::spline_graph::{EvaluatedSegment, ResolvedNode, ResolvedNodeKind};
+use crate::wire_table::jacket_od_mm;
+
+/// True when connector metadata represents a bolted ring-lug / stud terminal.
+pub fn is_ring_lug_connector(meta: &ConnectorMeta) -> bool {
+    let low = format!("{} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or("")).to_ascii_lowercase();
+    low.contains("ring") || low.contains("stud") || low.contains("lug")
+}
+
+/// Expected bolt / stud axis normal to the flat ring-lug pad, or `None` when a generic
+/// side-mounted stud allows arbitrary exit directions without a fixed axis.
+///
+/// - Default top-mounted horizontal stud pads (Wurth, BF1, Kilovac, IXYS, Battery): `Some(Vec3::Z)`.
+/// - Side-mounted Y-facing studs (e.g. Blue Sea 6005, `stud_axis:y`): `Some(Vec3::Y)`.
+/// - Side-mounted X-facing studs (`stud_axis:x`): `Some(Vec3::X)`.
+pub fn ring_lug_expected_stud_axis(meta: &ConnectorMeta) -> Option<Vec3> {
+    let low = format!("{} {} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or(""), meta.notes).to_ascii_lowercase();
+    if low.contains("stud_axis:x") || low.contains("stud_axis:-x") {
+        return Some(Vec3::X);
+    }
+    if low.contains("stud_axis:y") || low.contains("stud_axis:-y") || low.contains("6005") {
+        return Some(Vec3::Y);
+    }
+    if low.contains("stud_axis:z") || low.contains("stud_axis:-z") {
+        return Some(Vec3::Z);
+    }
+    if low.contains("side_mount")
+        || low.contains("side-mount")
+        || low.contains("side mount")
+        || low.contains("side_stud")
+        || low.contains("side-stud")
+        || low.contains("side stud")
+        || low.contains("horizontal_stud")
+        || low.contains("horizontal stud")
+    {
+        return None;
+    }
+    Some(Vec3::Z)
+}
 
 /// Bend-radius violation on a segment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -147,7 +186,8 @@ pub struct PortExitViolation {
     /// Optional pose description for kinematic sweeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<String>,
-    /// Violation kind (`"short_breakout_turn"`, `"short_stub"`, or `"unplug_blocked"`).
+    /// Violation kind (`"short_breakout_turn"`, `"short_stub"`, `"unplug_blocked"`,
+    /// `"ring_lug_non_tangent_exit"`, `"exit_into_owner_body"`, or `"ring_lug_bolt_access_blocked"`).
     pub kind: String,
     /// Measured straight exit run or unplug clearance (mm).
     pub actual_mm: f64,
@@ -182,7 +222,7 @@ pub struct UnsupportedSpanViolation {
 pub struct ClipAnchorViolation {
     /// Clip tag.
     pub clip_tag: String,
-    /// Failure kind (`"floating"` or `"edge_overhang"`).
+    /// Failure kind (`"floating"`, `"edge_overhang"`, or `"floating_breakout"`).
     pub kind: String,
     /// Measured distance from clip center to nearest frame solid (mm).
     pub distance_to_frame_mm: f64,
@@ -626,6 +666,163 @@ pub fn run_drc(
                 }
             }
         }
+
+        // 6c. Two-sided connector library validation: exit_mode + pad_normal kinematics,
+        //     horizontal/tangent RingLug exit rule, and wire AWG / jacket OD cavity checks.
+        let mut checked_ports = std::collections::BTreeSet::new();
+        for node in nodes.values() {
+            let ResolvedNodeKind::Port { refdes, exit_dir, connector_id, pad_normal, .. } = &node.kind else { continue };
+            if !checked_ports.insert(refdes.as_str()) {
+                continue;
+            }
+            let meta_opt = netlist.connectors.get(refdes).map(|c| &c.meta);
+            let lib_entry = connector_id
+                .as_deref()
+                .and_then(lookup_connector)
+                .or_else(|| meta_opt.and_then(infer_connector_from_meta));
+            let seg_id = segments
+                .iter()
+                .find(|s| s.from_node == node.id || s.to_node == node.id)
+                .map_or_else(|| refdes.clone(), |s| s.id.clone());
+            let p = node.position;
+
+            // 6c-i. Exit-direction kinematics against `pad_normal` + `exit_mode`.
+            if let Some(exit_u) = exit_dir.normalized() {
+                let is_ring = lib_entry.is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
+                    || meta_opt.is_some_and(is_ring_lug_connector);
+
+                if let Some(pn_raw) = pad_normal
+                    && let Some(pn) = pn_raw.normalized()
+                {
+                    let mode = lib_entry.map(|e| e.exit_mode).unwrap_or(if is_ring {
+                        PortExitMode::TangentToPad
+                    } else {
+                        PortExitMode::FixedAxial
+                    });
+                    match mode {
+                        PortExitMode::TangentToPad => {
+                            let axial = exit_u.dot(pn).abs().clamp(0.0, 1.0);
+                            if axial > 0.174 {
+                                let off_deg = axial.asin().to_degrees();
+                                report.port_exit_violations.push(PortExitViolation {
+                                    refdes: refdes.clone(),
+                                    segment_id: seg_id.clone(),
+                                    pose: pose_label.map(str::to_string),
+                                    kind: "ring_lug_non_tangent_exit".into(),
+                                    actual_mm: 0.0,
+                                    required_mm: 0.0,
+                                    turn_angle_deg: Some(off_deg),
+                                    point: [p.x, p.y, p.z],
+                                    message: format!(
+                                        "tangent-to-pad port `{refdes}` exits {:.1}° off pad plane (|dot(exit_dir, pad_normal)|={axial:.3} > 0.174) — exit tangent/perpendicular to pad_normal [{:.2}, {:.2}, {:.2}]",
+                                        off_deg, pn.x, pn.y, pn.z
+                                    ),
+                                });
+                            }
+                        }
+                        PortExitMode::FixedAxial => {
+                            let cos_err = exit_u.dot(pn).clamp(-1.0, 1.0);
+                            if cos_err < 0.966 {
+                                let err_deg = cos_err.acos().to_degrees();
+                                report.port_exit_violations.push(PortExitViolation {
+                                    refdes: refdes.clone(),
+                                    segment_id: seg_id.clone(),
+                                    pose: pose_label.map(str::to_string),
+                                    kind: "port_non_axial_exit".into(),
+                                    actual_mm: 0.0,
+                                    required_mm: 0.0,
+                                    turn_angle_deg: Some(err_deg),
+                                    point: [p.x, p.y, p.z],
+                                    message: format!(
+                                        "fixed-axial port `{refdes}` exit_dir diverges {:.1}° from pad_normal (dot={cos_err:.3} < 0.966) — align exit_dir with pad_normal [{:.2}, {:.2}, {:.2}]",
+                                        err_deg, pn.x, pn.y, pn.z
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                } else if is_ring {
+                    let stud_axis = meta_opt.and_then(ring_lug_expected_stud_axis).or(Some(Vec3::Z));
+                    if let Some(sa) = stud_axis {
+                        let axial = exit_u.dot(sa).abs().clamp(0.0, 1.0);
+                        if axial > std::f64::consts::FRAC_1_SQRT_2 {
+                            let off_plane_deg = axial.asin().to_degrees();
+                            report.port_exit_violations.push(PortExitViolation {
+                                refdes: refdes.clone(),
+                                segment_id: seg_id.clone(),
+                                pose: pose_label.map(str::to_string),
+                                kind: "ring_lug_non_tangent_exit".into(),
+                                actual_mm: 0.0,
+                                required_mm: 0.0,
+                                turn_angle_deg: Some(off_plane_deg),
+                                point: [p.x, p.y, p.z],
+                                message: format!(
+                                    "ring-lug port `{refdes}` exits {:.1}° off the stud pad plane (exit_dir=[{:.2}, {:.2}, {:.2}], stud_axis=[{:.0}, {:.0}, {:.0}]) — real bolted ring lugs lie flat on the stud pad and exit horizontally/tangentially (<= 45° off pad plane)",
+                                    off_plane_deg, exit_u.x, exit_u.y, exit_u.z, sa.x, sa.y, sa.z
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 6c-ii. Crimp contact AWG & jacket OD cavity validation for every wire terminating at this port.
+            if let Some(entry) = lib_entry {
+                let mut seen_wires = std::collections::BTreeSet::new();
+                for conn in &netlist.connections {
+                    if conn.from_refdes != *refdes && conn.to_refdes != *refdes {
+                        continue;
+                    }
+                    let wid = format!("{}:{}", conn.cable_id, conn.wire_index);
+                    if !seen_wires.insert(wid.clone()) {
+                        continue;
+                    }
+                    let Some(cable) = netlist.cables.get(&conn.cable_id) else { continue };
+                    let wire = cable.wires.iter().find(|w| w.index == conn.wire_index);
+                    let gauge = wire.map_or(cable.gauge, |w| w.gauge);
+                    let ins = wire.map_or(cable.insulation, |w| w.insulation);
+                    let od_override = wire.and_then(|w| w.od_override_mm);
+                    let awg = gauge.nearest_awg();
+                    let wire_od = od_override.filter(|d| d.is_finite() && *d > 0.0).unwrap_or_else(|| jacket_od_mm(gauge, ins));
+
+                    if !entry.accepts_awg(awg) {
+                        let (lo, hi) = entry.awg_range().unwrap_or((0, 0));
+                        report.port_exit_violations.push(PortExitViolation {
+                            refdes: refdes.clone(),
+                            segment_id: seg_id.clone(),
+                            pose: pose_label.map(str::to_string),
+                            kind: "crimp_awg_mismatch".into(),
+                            actual_mm: f64::from(awg),
+                            required_mm: f64::from(lo),
+                            turn_angle_deg: None,
+                            point: [p.x, p.y, p.z],
+                            message: format!(
+                                "wire `{wid}` ({}) is outside legal crimp AWG range ({lo}-{hi} AWG) for `{}` (`{refdes}`)",
+                                gauge.display_label(),
+                                entry.id
+                            ),
+                        });
+                    } else if let Some(max_od) = entry.max_od_for_awg(awg)
+                        && wire_od > max_od + 1e-6
+                    {
+                        report.port_exit_violations.push(PortExitViolation {
+                            refdes: refdes.clone(),
+                            segment_id: seg_id.clone(),
+                            pose: pose_label.map(str::to_string),
+                            kind: "wire_od_exceeds_cavity".into(),
+                            actual_mm: wire_od,
+                            required_mm: max_od,
+                            turn_angle_deg: None,
+                            point: [p.x, p.y, p.z],
+                            message: format!(
+                                "wire `{wid}` jacket OD {wire_od:.2} mm exceeds max cavity/crimp OD {max_od:.2} mm for `{}` (`{refdes}`)",
+                                entry.id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // 7. Maximum unsupported static cable span check (catches free-floating unclamped runs).
@@ -736,7 +933,14 @@ mod tests {
             ResolvedNode {
                 id: "p1".into(),
                 position: Vec3::new(0.0, 0.0, 0.0),
-                kind: ResolvedNodeKind::Port { refdes: "J1".into(), exit_dir: Vec3::Z, stub_length_mm: 10.0, internal_length_mm: 10.0 },
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J1".into(),
+                    exit_dir: Vec3::Z,
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
+                },
             },
         );
         nodes.insert(
@@ -749,6 +953,8 @@ mod tests {
                     exit_dir: Vec3::new(0.0, 0.0, -1.0),
                     stub_length_mm: 10.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );
@@ -804,6 +1010,8 @@ mod tests {
                     exit_dir: Vec3::Y,
                     stub_length_mm: 6.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );
@@ -821,6 +1029,8 @@ mod tests {
                     exit_dir: Vec3::X,
                     stub_length_mm: 12.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );
@@ -880,6 +1090,189 @@ mod tests {
         assert!(
             rep.unsupported_span_violations.iter().any(|v| v.segment_id == "s_long_trunk" && v.span_length_mm > 300.0),
             "must catch 406 mm unclamped trunk span: {rep:?}"
+        );
+    }
+
+    #[test]
+    fn catches_vertical_ring_lug_and_library_awg_od_violations() {
+        use crate::netlist::{LogicalCable, LogicalWire, NetConnection};
+        use crate::wire_table::{InsulationType, WireGauge};
+
+        let mut nodes = BTreeMap::new();
+        // 1. Vertical RingLug exit on horizontal M5 stud (ILLEGAL!).
+        nodes.insert(
+            "p_lug_bad".into(),
+            ResolvedNode {
+                id: "p_lug_bad".into(),
+                position: Vec3::new(0.0, 0.0, 50.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "LUG_BAD".into(),
+                    exit_dir: Vec3::Z,
+                    stub_length_mm: 12.0,
+                    internal_length_mm: 10.0,
+                    connector_id: Some("ring_lug_m5".into()),
+                    pad_normal: Some(Vec3::Z),
+                },
+            },
+        );
+        // 2. Horizontal RingLug exit on horizontal M5 stud (LEGAL!).
+        nodes.insert(
+            "p_lug_ok".into(),
+            ResolvedNode {
+                id: "p_lug_ok".into(),
+                position: Vec3::new(100.0, 0.0, 50.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "LUG_OK".into(),
+                    exit_dir: Vec3::new(-1.0, 0.0, 0.0),
+                    stub_length_mm: 12.0,
+                    internal_length_mm: 10.0,
+                    connector_id: Some("ring_lug_m5".into()),
+                    pad_normal: Some(Vec3::Z),
+                },
+            },
+        );
+        // 3. Molex Micro-Fit 3.0 port receiving illegal 16 AWG wire + misaligned exit_dir vs pad_normal!
+        nodes.insert(
+            "p_microfit".into(),
+            ResolvedNode {
+                id: "p_microfit".into(),
+                position: Vec3::new(100.0, 60.0, 50.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_MF".into(),
+                    exit_dir: Vec3::X,
+                    stub_length_mm: 10.0,
+                    internal_length_mm: 8.0,
+                    connector_id: Some("molex_microfit_3_0_rcpt".into()),
+                    pad_normal: Some(Vec3::Y),
+                },
+            },
+        );
+        // 4. Side-mounted Blue Sea 6005 stud (pad_normal = +Y) exiting vertically -Z (LEGAL!).
+        nodes.insert(
+            "p_6005".into(),
+            ResolvedNode {
+                id: "p_6005".into(),
+                position: Vec3::new(160.0, 60.0, 120.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "SW_6005".into(),
+                    exit_dir: Vec3::new(0.0, 0.0, -1.0),
+                    stub_length_mm: 14.0,
+                    internal_length_mm: 10.0,
+                    connector_id: Some("ring_lug_3_8".into()),
+                    pad_normal: Some(Vec3::Y),
+                },
+            },
+        );
+
+        let mut net = HarnessNetlist::default();
+        net.connectors.insert(
+            "LUG_BAD".into(),
+            LogicalConnector { refdes: "LUG_BAD".into(), meta: ConnectorMeta { connector_type: "M5 Ring Lug".into(), ..Default::default() } },
+        );
+        net.connectors.insert(
+            "LUG_OK".into(),
+            LogicalConnector { refdes: "LUG_OK".into(), meta: ConnectorMeta { connector_type: "M5 Ring Lug".into(), ..Default::default() } },
+        );
+        net.connectors.insert(
+            "J_MF".into(),
+            LogicalConnector {
+                refdes: "J_MF".into(),
+                meta: ConnectorMeta { connector_type: "Molex Micro-Fit 3.0".into(), pincount: 2, ..Default::default() },
+            },
+        );
+        net.connectors.insert(
+            "SW_6005".into(),
+            LogicalConnector {
+                refdes: "SW_6005".into(),
+                meta: ConnectorMeta { connector_type: "Blue Sea 6005 3/8 Stud".into(), ..Default::default() },
+            },
+        );
+        net.cables.insert(
+            "W_TOO_FAT".into(),
+            LogicalCable {
+                id: "W_TOO_FAT".into(),
+                gauge: WireGauge::Awg(16),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 1,
+                wires: vec![LogicalWire {
+                    index: 1,
+                    color: "RD".into(),
+                    gauge: WireGauge::Awg(16),
+                    insulation: InsulationType::Silicone,
+                    od_override_mm: None,
+                    shielded: false,
+                }],
+                shield: false,
+                cable_type: "Silicone".into(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        net.cables.insert(
+            "W_FAT_JACKET".into(),
+            LogicalCable {
+                id: "W_FAT_JACKET".into(),
+                gauge: WireGauge::Awg(22),
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 1,
+                wires: vec![LogicalWire {
+                    index: 1,
+                    color: "YE".into(),
+                    gauge: WireGauge::Awg(22),
+                    insulation: InsulationType::Silicone,
+                    od_override_mm: Some(2.4), // Legal 22 AWG conductor, but jacket OD > 1.85 mm Micro-Fit max!
+                    shielded: false,
+                }],
+                shield: false,
+                cable_type: "Thick Jacket".into(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        net.connections.push(NetConnection {
+            from_refdes: "J_MF".into(),
+            from_pin: 1,
+            cable_id: "W_TOO_FAT".into(),
+            wire_index: 1,
+            to_refdes: "LUG_OK".into(),
+            to_pin: 1,
+        });
+        net.connections.push(NetConnection {
+            from_refdes: "J_MF".into(),
+            from_pin: 2,
+            cable_id: "W_FAT_JACKET".into(),
+            wire_index: 1,
+            to_refdes: "LUG_BAD".into(),
+            to_pin: 1,
+        });
+
+        let rep = run_drc(&[], &nodes, &net, DrcOptions::default(), None);
+        assert!(!rep.ok);
+        assert!(
+            rep.port_exit_violations.iter().any(|v| v.refdes == "LUG_BAD" && v.kind == "ring_lug_non_tangent_exit"),
+            "vertical M5 ring lug must fail: {rep:?}"
+        );
+        assert!(
+            !rep.port_exit_violations.iter().any(|v| v.refdes == "LUG_OK" && v.kind == "ring_lug_non_tangent_exit"),
+            "horizontal M5 ring lug must pass: {rep:?}"
+        );
+        assert!(
+            !rep.port_exit_violations.iter().any(|v| v.refdes == "SW_6005" && v.kind == "ring_lug_non_tangent_exit"),
+            "side-mounted Blue Sea 6005 exiting -Z tangent to Y-stud pad must pass: {rep:?}"
+        );
+        assert!(
+            rep.port_exit_violations.iter().any(|v| v.refdes == "J_MF" && v.kind == "crimp_awg_mismatch"),
+            "16 AWG into Molex Micro-Fit 3.0 must trigger crimp_awg_mismatch: {rep:?}"
+        );
+        assert!(
+            rep.port_exit_violations.iter().any(|v| v.refdes == "J_MF" && v.kind == "wire_od_exceeds_cavity"),
+            "2.4 mm jacket into 1.85 mm Micro-Fit cavity must trigger wire_od_exceeds_cavity: {rep:?}"
+        );
+        assert!(
+            rep.port_exit_violations.iter().any(|v| v.refdes == "J_MF" && v.kind == "port_non_axial_exit"),
+            "FixedAxial port misaligned with pad_normal must trigger port_non_axial_exit: {rep:?}"
         );
     }
 }

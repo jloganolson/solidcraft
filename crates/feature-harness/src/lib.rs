@@ -13,6 +13,7 @@ pub mod auto_route;
 pub mod bend_check;
 pub mod build_guide;
 pub mod bundle_od;
+pub mod connector_library;
 pub mod drc;
 pub mod nailboard;
 pub mod nailboard_scene;

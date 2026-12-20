@@ -114,6 +114,10 @@ pub enum ResolvedNodeKind {
         stub_length_mm: f64,
         /// Internal housing strip/engagement allowance added to BOM cut length (mm).
         internal_length_mm: f64,
+        /// Optional standard connector library ID (e.g. `"ring_lug_m5"`, `"molex_microfit_3_0_rcpt"`).
+        connector_id: Option<String>,
+        /// Optional unit mounting/mating pad normal in world coordinates (for `FixedAxial`/`TangentToPad` DRC).
+        pad_normal: Option<Vec3>,
     },
     /// Routing clip / grommet / clamp R-Point.
     Clip {
@@ -357,10 +361,12 @@ impl EvaluatedSegment {
 struct FitStop {
     pos: Vec3,
     tangent: Option<Vec3>,
+    /// True when this stop sits on a G1 tangent-clamped breakout branch node.
+    is_branch: bool,
 }
 
 /// Build G1-continuous tangent-clamped cubic Bézier spans through `stops` (`len >= 2`).
-fn build_clamped_spline_pieces(stops: &[FitStop]) -> Vec<CenterlinePiece> {
+fn build_clamped_spline_pieces(stops: &[FitStop], required_bend_radius_mm: f64) -> Vec<CenterlinePiece> {
     if stops.len() < 2 {
         return Vec::new();
     }
@@ -418,17 +424,208 @@ fn build_clamped_spline_pieces(stops: &[FitStop]) -> Vec<CenterlinePiece> {
             continue;
         }
 
-        // Standard smooth Hermite handle scale: ~chord / 3, slightly increased on wide turns to keep curvature low.
-        let handle = chord / 3.0;
-        let p1 = p0 + t0 * handle;
-        let p2 = p3 - t1 * handle;
+        // Standard smooth Hermite handle scale (`chord / 3`), scaled proportionally to physical
+        // bend radius at G1 breakout exits (`max(14.0, 1.35 * R_req)` clamped to `0.45 * chord`)
+        // so heavier gauges sweep wider while short cramped segments never self-loop and remain
+        // naturally caught by `bend_check`.
+        let base_handle = chord / 3.0;
+        let branch_desired = if required_bend_radius_mm.is_finite() && required_bend_radius_mm > 0.0 {
+            (1.35 * required_bend_radius_mm).max(14.0)
+        } else {
+            14.0
+        };
+        let branch_handle = branch_desired.max(base_handle).min(0.45 * chord);
+        let h0 = if stops[i].is_branch { branch_handle } else { base_handle };
+        let h1 = if stops[i + 1].is_branch { branch_handle } else { base_handle };
+        let p1 = p0 + t0 * h0;
+        let p2 = p3 - t1 * h1;
         pieces.push(CenterlinePiece::CubicBezier { ctrl: [[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z], [p2.x, p2.y, p2.z], [p3.x, p3.y, p3.z]] });
     }
     pieces
 }
 
+/// Anchor point of a node where spline curvature starts/ends (stub tip for ports, node position otherwise).
+fn node_spline_anchor(node: &ResolvedNode) -> Vec3 {
+    match &node.kind {
+        ResolvedNodeKind::Port { exit_dir, stub_length_mm, .. } => {
+            let dir = exit_dir.normalized().unwrap_or(Vec3::Z);
+            node.position + dir * stub_length_mm.max(0.0)
+        }
+        _ => node.position,
+    }
+}
+
+/// Deterministic canonical sign for an undirected trunk axis (ensures uniform comb peel-off on
+/// perpendicular branches).
+fn canonical_axis(v: Vec3) -> Vec3 {
+    if v.x.abs() > 1e-6 {
+        if v.x < 0.0 { v * -1.0 } else { v }
+    } else if v.y.abs() > 1e-6 {
+        if v.y < 0.0 { v * -1.0 } else { v }
+    } else if v.z < 0.0 {
+        v * -1.0
+    } else {
+        v
+    }
+}
+
+/// Compute the dominant unit `trunk_tangent` at every `ResolvedNodeKind::Branch` node in the graph.
+///
+/// Honors any explicit `Branch { tangent: Some(t) }`. Otherwise infers the trunk flow axis from
+/// the thickest / highest-wire-count opposing pair of incident segments (or symmetric Y-split /
+/// weighted flow average), keeping degree-2 sharp corners unclamped so `short_breakout_turn` DRC
+/// continues to catch right-angle elbows immediately behind connectors.
+pub fn compute_branch_tangents(segments: &[SegmentInput], nodes: &BTreeMap<String, ResolvedNode>) -> BTreeMap<String, Vec3> {
+    struct Incident {
+        dir_out: Vec3,
+        weight: f64,
+    }
+
+    let mut out = BTreeMap::new();
+    for (nid, node) in nodes {
+        let ResolvedNodeKind::Branch { tangent } = &node.kind else { continue };
+        if let Some(explicit) = tangent.and_then(|v| v.normalized()) {
+            out.insert(nid.clone(), explicit);
+            continue;
+        }
+
+        let pos = node.position;
+        let mut incidents: Vec<Incident> = Vec::new();
+        for seg in segments {
+            let (other_id, target_pt) = if seg.from_node == *nid && seg.to_node != *nid {
+                let pt = seg
+                    .clips
+                    .first()
+                    .map(|c| c.position)
+                    .or_else(|| seg.waypoints.first().copied())
+                    .or_else(|| nodes.get(&seg.to_node).map(node_spline_anchor));
+                (&seg.to_node, pt)
+            } else if seg.to_node == *nid && seg.from_node != *nid {
+                let pt = seg
+                    .waypoints
+                    .last()
+                    .copied()
+                    .or_else(|| seg.clips.last().map(|c| c.position))
+                    .or_else(|| nodes.get(&seg.from_node).map(node_spline_anchor));
+                (&seg.from_node, pt)
+            } else {
+                continue;
+            };
+            let dir_out = target_pt
+                .and_then(|pt| (pt - pos).normalized())
+                .or_else(|| nodes.get(other_id).and_then(|n| (n.position - pos).normalized()));
+            let Some(dir_out) = dir_out else { continue };
+            let sizing = compute_bundle_sizing(&seg.wires, seg.covering.as_ref(), seg.packing_factor_override, seg.fallback_od_mm);
+            let od = sizing.bundle_od_mm.max(1.0);
+            let weight = od * od + (sizing.wire_count as f64) * 4.0;
+            incidents.push(Incident { dir_out, weight });
+        }
+
+        if incidents.is_empty() {
+            continue;
+        }
+        if incidents.len() == 1 {
+            out.insert(nid.clone(), canonical_axis(incidents[0].dir_out));
+            continue;
+        }
+        if incidents.len() == 2 {
+            // Smooth through-trunk splice/step-down only when the two segments oppose (> 110°).
+            let anti_dot = -incidents[0].dir_out.dot(incidents[1].dir_out);
+            if anti_dot > 0.35
+                && let Some(t) = (incidents[1].dir_out - incidents[0].dir_out).normalized()
+            {
+                out.insert(nid.clone(), canonical_axis(t));
+            }
+            continue;
+        }
+
+        // Degree >= 3 breakout node: find the highest-scoring opposing trunk pair `(i, j)`.
+        let mut best_pair: Option<(usize, usize, f64)> = None;
+        let mut pair_scores: Vec<(usize, usize, f64)> = Vec::new();
+        for i in 0..incidents.len() {
+            for j in (i + 1)..incidents.len() {
+                let anti_dot = -incidents[i].dir_out.dot(incidents[j].dir_out);
+                if anti_dot > 0.15 {
+                    let score = (incidents[i].weight + incidents[j].weight) * (0.25 + 0.75 * anti_dot);
+                    pair_scores.push((i, j, score));
+                    if best_pair.is_none_or(|(_, _, bs)| score > bs) {
+                        best_pair = Some((i, j, score));
+                    }
+                }
+            }
+        }
+
+        let trunk_dir = if let Some((bi, bj, best_score)) = best_pair {
+            // Check for a symmetric/near-tied Y-split sharing the thickest trunk leg.
+            let near_best: Vec<(usize, usize)> =
+                pair_scores.iter().filter(|&&(_, _, s)| s >= best_score * 0.95).map(|&(i, j, _)| (i, j)).collect();
+            let shared_trunk = if near_best.len() >= 2 {
+                let first = near_best[0];
+                if near_best.iter().all(|&(i, j)| i == first.0 || j == first.0) {
+                    Some(first.0)
+                } else if near_best.iter().all(|&(i, j)| i == first.1 || j == first.1) {
+                    Some(first.1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(ti) = shared_trunk {
+                let d_trunk = incidents[ti].dir_out;
+                let mut opp_sum = Vec3::ZERO;
+                for (k, inc) in incidents.iter().enumerate() {
+                    if k != ti && inc.dir_out.dot(d_trunk) < -0.15 {
+                        opp_sum += inc.dir_out * inc.weight;
+                    }
+                }
+                opp_sum
+                    .normalized()
+                    .and_then(|opp| (opp - d_trunk).normalized())
+                    .or_else(|| (incidents[bj].dir_out - incidents[bi].dir_out).normalized())
+            } else {
+                (incidents[bj].dir_out - incidents[bi].dir_out).normalized()
+            }
+        } else {
+            // All incident legs point into the same hemisphere: use area-weighted average flow.
+            let mut sum = Vec3::ZERO;
+            for inc in &incidents {
+                sum += inc.dir_out * inc.weight;
+            }
+            sum.normalized()
+        };
+
+        if let Some(t) = trunk_dir {
+            out.insert(nid.clone(), canonical_axis(t));
+        }
+    }
+    out
+}
+
+/// Choose the G1 tangent sign (`+t` or `-t`) along `trunk_tangent` that flows smoothly along `travel`.
+fn align_branch_tangent(trunk_tangent: Vec3, travel: Vec3, fallback_hint: Option<Vec3>) -> Vec3 {
+    let proj = travel.dot(trunk_tangent);
+    let eps = 1e-4 * travel.length().max(1.0);
+    if proj > eps {
+        trunk_tangent
+    } else if proj < -eps || fallback_hint.is_some_and(|h| h.dot(trunk_tangent) < -1e-4) {
+        trunk_tangent * -1.0
+    } else {
+        trunk_tangent
+    }
+}
+
 /// Evaluate a single harness segment into exact 3D centerline pieces, arc length, bundle OD, and bend certification.
 pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNode>) -> Result<EvaluatedSegment> {
+    evaluate_segment_with_branch_tangents(seg, nodes, &BTreeMap::new())
+}
+
+fn evaluate_segment_with_branch_tangents(
+    seg: &SegmentInput,
+    nodes: &BTreeMap<String, ResolvedNode>,
+    branch_tangents: &BTreeMap<String, Vec3>,
+) -> Result<EvaluatedSegment> {
     let from = nodes
         .get(&seg.from_node)
         .ok_or_else(|| HarnessError::new("harness.route", format!("unknown start node `{}` in segment `{}`", seg.from_node, seg.id)))?;
@@ -436,8 +633,17 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
         .get(&seg.to_node)
         .ok_or_else(|| HarnessError::new("harness.route", format!("unknown end node `{}` in segment `{}`", seg.to_node, seg.id)))?;
 
+    // Compute bundle sizing and required bend radius upfront so breakout spline handles scale with gauge.
+    let sizing = compute_bundle_sizing(&seg.wires, seg.covering.as_ref(), seg.packing_factor_override, seg.fallback_od_mm);
+    let cover_factor = seg.covering.as_ref().map_or(0.0, |c| c.kind.min_bend_factor());
+    let eff_factor = seg.min_bend_factor.max(cover_factor).max(1.0);
+    let required_bend_radius_mm = (eff_factor * sizing.bundle_od_mm).max(seg.min_bend_radius_floor_mm.unwrap_or(0.0));
+
     let mut pieces: Vec<CenterlinePiece> = Vec::new();
     let mut stops: Vec<FitStop> = Vec::new();
+
+    // Determine end anchor position (used to orient branch tangents and clip axes sensibly).
+    let end_target = node_spline_anchor(to);
 
     // 1. Start node: C-Point stub or Branch/Clip/Waypoint.
     match &from.kind {
@@ -447,27 +653,36 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
             if stub > 1e-4 {
                 let p_stub = from.position + dir * stub;
                 pieces.push(CenterlinePiece::Line { a: [from.position.x, from.position.y, from.position.z], b: [p_stub.x, p_stub.y, p_stub.z] });
-                stops.push(FitStop { pos: p_stub, tangent: Some(dir) });
+                stops.push(FitStop { pos: p_stub, tangent: Some(dir), is_branch: false });
             } else {
-                stops.push(FitStop { pos: from.position, tangent: Some(dir) });
+                stops.push(FitStop { pos: from.position, tangent: Some(dir), is_branch: false });
             }
         }
         ResolvedNodeKind::Branch { tangent } => {
-            stops.push(FitStop { pos: from.position, tangent: tangent.and_then(|v| v.normalized()) });
+            let base_tan = tangent.and_then(|v| v.normalized()).or_else(|| branch_tangents.get(&from.id).copied());
+            let aligned = base_tan.map(|t| {
+                let first_target = seg.clips.first().map(|c| c.position).or_else(|| seg.waypoints.first().copied()).unwrap_or(end_target);
+                let hint = match &to.kind {
+                    ResolvedNodeKind::Port { exit_dir, .. } => exit_dir.normalized().map(|e| e * -1.0),
+                    _ => None,
+                };
+                align_branch_tangent(t, first_target - from.position, hint)
+            });
+            stops.push(FitStop { pos: from.position, tangent: aligned, is_branch: aligned.is_some() });
         }
         ResolvedNodeKind::Clip { axis, .. } => {
             let dir = axis.and_then(|v| v.normalized()).map(|a| if a.dot(to.position - from.position) < 0.0 { a * -1.0 } else { a });
-            stops.push(FitStop { pos: from.position, tangent: dir });
+            stops.push(FitStop { pos: from.position, tangent: dir, is_branch: false });
         }
         ResolvedNodeKind::Waypoint => {
-            stops.push(FitStop { pos: from.position, tangent: None });
+            stops.push(FitStop { pos: from.position, tangent: None, is_branch: false });
         }
     }
 
     // Helper: flush accumulated spline stops into pieces.
     let flush_stops = |stops: &mut Vec<FitStop>, pieces: &mut Vec<CenterlinePiece>| {
         if stops.len() >= 2 {
-            pieces.extend(build_clamped_spline_pieces(stops));
+            pieces.extend(build_clamped_spline_pieces(stops, required_bend_radius_mm));
         }
         stops.clear();
     };
@@ -475,15 +690,6 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
     // Track clip stations by measuring cumulative arc length as we go.
     let mut clip_stations: Vec<ClipStation> = Vec::new();
     let mut running_len = pieces.iter().map(CenterlinePiece::arc_length_mm).sum::<f64>();
-
-    // Determine end anchor position (used to orient clip axes sensibly).
-    let end_target = match &to.kind {
-        ResolvedNodeKind::Port { exit_dir, stub_length_mm, .. } => {
-            let dir = exit_dir.normalized().unwrap_or(Vec3::Z);
-            to.position + dir * stub_length_mm.max(0.0)
-        }
-        _ => to.position,
-    };
 
     // 2. Interior clips (with optional pass-through straight sections) and waypoints.
     for (idx, clip) in seg.clips.iter().enumerate() {
@@ -499,7 +705,7 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
         {
             let p_in = clip.position - ax * (pass * 0.5);
             let p_out = clip.position + ax * (pass * 0.5);
-            stops.push(FitStop { pos: p_in, tangent: Some(ax) });
+            stops.push(FitStop { pos: p_in, tangent: Some(ax), is_branch: false });
             let before = pieces.len();
             flush_stops(&mut stops, &mut pieces);
             running_len += pieces[before..].iter().map(CenterlinePiece::arc_length_mm).sum::<f64>();
@@ -517,9 +723,9 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
                 is_strain_relief: clip.is_strain_relief,
                 zone: clip.zone.clone(),
             });
-            stops.push(FitStop { pos: p_out, tangent: Some(ax) });
+            stops.push(FitStop { pos: p_out, tangent: Some(ax), is_branch: false });
         } else {
-            stops.push(FitStop { pos: clip.position, tangent: aligned_axis });
+            stops.push(FitStop { pos: clip.position, tangent: aligned_axis, is_branch: false });
             let before = pieces.len();
             flush_stops(&mut stops, &mut pieces);
             running_len += pieces[before..].iter().map(CenterlinePiece::arc_length_mm).sum::<f64>();
@@ -530,12 +736,12 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
                 is_strain_relief: clip.is_strain_relief,
                 zone: clip.zone.clone(),
             });
-            stops.push(FitStop { pos: clip.position, tangent: aligned_axis });
+            stops.push(FitStop { pos: clip.position, tangent: aligned_axis, is_branch: false });
         }
     }
 
     for &wp in &seg.waypoints {
-        stops.push(FitStop { pos: wp, tangent: None });
+        stops.push(FitStop { pos: wp, tangent: None, is_branch: false });
     }
 
     // 3. End node: C-Point stub (entering opposite to exit_dir!) or Branch/Clip/Waypoint.
@@ -547,22 +753,31 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
             let stub = stub_length_mm.max(0.0);
             if stub > 1e-4 {
                 let p_stub = to.position + dir * stub;
-                stops.push(FitStop { pos: p_stub, tangent: Some(enter_dir) });
+                stops.push(FitStop { pos: p_stub, tangent: Some(enter_dir), is_branch: false });
                 end_stub_piece = Some(CenterlinePiece::Line { a: [p_stub.x, p_stub.y, p_stub.z], b: [to.position.x, to.position.y, to.position.z] });
             } else {
-                stops.push(FitStop { pos: to.position, tangent: Some(enter_dir) });
+                stops.push(FitStop { pos: to.position, tangent: Some(enter_dir), is_branch: false });
             }
         }
         ResolvedNodeKind::Branch { tangent } => {
-            stops.push(FitStop { pos: to.position, tangent: tangent.and_then(|v| v.normalized()) });
+            let base_tan = tangent.and_then(|v| v.normalized()).or_else(|| branch_tangents.get(&to.id).copied());
+            let aligned = base_tan.map(|t| {
+                let prev = stops.last().map_or(from.position, |s| s.pos);
+                let hint = match &from.kind {
+                    ResolvedNodeKind::Port { exit_dir, .. } => exit_dir.normalized(),
+                    _ => None,
+                };
+                align_branch_tangent(t, to.position - prev, hint)
+            });
+            stops.push(FitStop { pos: to.position, tangent: aligned, is_branch: aligned.is_some() });
         }
         ResolvedNodeKind::Clip { axis, .. } => {
             let prev = stops.last().map_or(from.position, |s| s.pos);
             let dir = axis.and_then(|v| v.normalized()).map(|a| if a.dot(to.position - prev) < 0.0 { a * -1.0 } else { a });
-            stops.push(FitStop { pos: to.position, tangent: dir });
+            stops.push(FitStop { pos: to.position, tangent: dir, is_branch: false });
         }
         ResolvedNodeKind::Waypoint => {
-            stops.push(FitStop { pos: to.position, tangent: None });
+            stops.push(FitStop { pos: to.position, tangent: None, is_branch: false });
         }
     }
 
@@ -584,8 +799,6 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
     let start_tangent = pieces.first().and_then(CenterlinePiece::start_point_and_tangent).map(|(_, t)| t).unwrap_or(Vec3::X);
     let end_tangent = pieces.last().and_then(CenterlinePiece::end_point_and_tangent).map(|(_, t)| t).unwrap_or(Vec3::X);
 
-    let sizing = compute_bundle_sizing(&seg.wires, seg.covering.as_ref(), seg.packing_factor_override, seg.fallback_od_mm);
-
     let beziers: Vec<[Vec3; 4]> = pieces
         .iter()
         .filter_map(|p| match p {
@@ -600,9 +813,6 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
         .collect();
 
     let bend_cert = certify_spans_bend_radius(&beziers);
-    let cover_factor = seg.covering.as_ref().map_or(0.0, |c| c.kind.min_bend_factor());
-    let eff_factor = seg.min_bend_factor.max(cover_factor).max(1.0);
-    let required_bend_radius_mm = (eff_factor * sizing.bundle_od_mm).max(seg.min_bend_radius_floor_mm.unwrap_or(0.0));
 
     Ok(EvaluatedSegment {
         id: seg.id.clone(),
@@ -623,11 +833,12 @@ pub fn evaluate_segment(seg: &SegmentInput, nodes: &BTreeMap<String, ResolvedNod
     })
 }
 
-/// Evaluate all segments of a harness graph.
+/// Evaluate all segments of a harness graph with G1 tangent-aligned breakout routing.
 pub fn evaluate_harness_segments(segments: &[SegmentInput], nodes: &BTreeMap<String, ResolvedNode>) -> Result<Vec<EvaluatedSegment>> {
+    let branch_tangents = compute_branch_tangents(segments, nodes);
     let mut out = Vec::with_capacity(segments.len());
     for seg in segments {
-        out.push(evaluate_segment(seg, nodes)?);
+        out.push(evaluate_segment_with_branch_tangents(seg, nodes, &branch_tangents)?);
     }
     Ok(out)
 }
@@ -644,7 +855,14 @@ mod tests {
             ResolvedNode {
                 id: "a".into(),
                 position: Vec3::new(0.0, 0.0, 0.0),
-                kind: ResolvedNodeKind::Port { refdes: "J1".into(), exit_dir: Vec3::Z, stub_length_mm: 15.0, internal_length_mm: 10.0 },
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J1".into(),
+                    exit_dir: Vec3::Z,
+                    stub_length_mm: 15.0,
+                    internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
+                },
             },
         );
         nodes.insert(
@@ -657,6 +875,8 @@ mod tests {
                     exit_dir: Vec3::new(0.0, 0.0, -1.0),
                     stub_length_mm: 15.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );
@@ -690,7 +910,14 @@ mod tests {
             ResolvedNode {
                 id: "a".into(),
                 position: Vec3::new(0.0, 0.0, 0.0),
-                kind: ResolvedNodeKind::Port { refdes: "J1".into(), exit_dir: Vec3::Z, stub_length_mm: 15.0, internal_length_mm: 10.0 },
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J1".into(),
+                    exit_dir: Vec3::Z,
+                    stub_length_mm: 15.0,
+                    internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
+                },
             },
         );
         nodes.insert(
@@ -703,6 +930,8 @@ mod tests {
                     exit_dir: Vec3::new(-1.0, 0.0, 0.0),
                     stub_length_mm: 15.0,
                     internal_length_mm: 10.0,
+                    connector_id: None,
+                    pad_normal: None,
                 },
             },
         );
@@ -727,5 +956,133 @@ mod tests {
         assert!((eval.end_tangent - Vec3::X).length() < 1e-9);
         assert!(eval.arc_length_mm > 141.0);
         assert!(eval.bend_cert.min_radius_mm > 30.0);
+    }
+
+    #[test]
+    fn g1_breakout_peels_tangentially_and_catches_cramped_trunk_offset() {
+        // Horizontal trunk along +X at Y = offset_y; branch peels off smoothly to a connector at (0, 0, 0) exiting +Y.
+        let run_case = |trunk_y: f64, branch_od: f64| {
+            let mut nodes = BTreeMap::new();
+            nodes.insert(
+                "p_left".into(),
+                ResolvedNode {
+                    id: "p_left".into(),
+                    position: Vec3::new(-120.0, trunk_y, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J_L".into(),
+                        exit_dir: Vec3::X,
+                        stub_length_mm: 10.0,
+                        internal_length_mm: 10.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            nodes.insert(
+                "b_split".into(),
+                ResolvedNode { id: "b_split".into(), position: Vec3::new(-45.0, trunk_y, 0.0), kind: ResolvedNodeKind::Branch { tangent: None } },
+            );
+            nodes.insert(
+                "p_right".into(),
+                ResolvedNode {
+                    id: "p_right".into(),
+                    position: Vec3::new(120.0, trunk_y, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J_R".into(),
+                        exit_dir: Vec3::new(-1.0, 0.0, 0.0),
+                        stub_length_mm: 10.0,
+                        internal_length_mm: 10.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            nodes.insert(
+                "p_drop".into(),
+                ResolvedNode {
+                    id: "p_drop".into(),
+                    position: Vec3::new(0.0, 0.0, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J_DROP".into(),
+                        exit_dir: Vec3::Y,
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 10.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            let segs = vec![
+                SegmentInput {
+                    id: "trunk_in".into(),
+                    from_node: "p_left".into(),
+                    to_node: "b_split".into(),
+                    clips: vec![],
+                    waypoints: vec![],
+                    wires: vec![],
+                    fallback_od_mm: Some(12.0),
+                    covering: None,
+                    slack_fraction: 0.05,
+                    extra_length_mm: 0.0,
+                    is_dynamic: false,
+                    min_bend_factor: 6.0,
+                    min_bend_radius_floor_mm: None,
+                    packing_factor_override: None,
+                },
+                SegmentInput {
+                    id: "trunk_out".into(),
+                    from_node: "b_split".into(),
+                    to_node: "p_right".into(),
+                    clips: vec![],
+                    waypoints: vec![],
+                    wires: vec![],
+                    fallback_od_mm: Some(10.0),
+                    covering: None,
+                    slack_fraction: 0.05,
+                    extra_length_mm: 0.0,
+                    is_dynamic: false,
+                    min_bend_factor: 6.0,
+                    min_bend_radius_floor_mm: None,
+                    packing_factor_override: None,
+                },
+                SegmentInput {
+                    id: "branch_drop".into(),
+                    from_node: "b_split".into(),
+                    to_node: "p_drop".into(),
+                    clips: vec![],
+                    waypoints: vec![],
+                    wires: vec![],
+                    fallback_od_mm: Some(branch_od),
+                    covering: None,
+                    slack_fraction: 0.05,
+                    extra_length_mm: 0.0,
+                    is_dynamic: false,
+                    min_bend_factor: 6.0,
+                    min_bend_radius_floor_mm: None,
+                    packing_factor_override: None,
+                },
+            ];
+            let eval = evaluate_harness_segments(&segs, &nodes).unwrap();
+            (nodes, eval)
+        };
+
+        // 1. Generous offset (Y=55 mm) for thin 3.0 mm OD branch: strictly G1 tangent (+X) at breakout and passes bend radius!
+        let (nodes_ok, eval_ok) = run_case(55.0, 3.0);
+        assert!((eval_ok[0].end_tangent - Vec3::X).length() < 1e-6, "trunk_in must arrive along +X");
+        assert!((eval_ok[1].start_tangent - Vec3::X).length() < 1e-6, "trunk_out must leave along +X");
+        assert!((eval_ok[2].start_tangent - Vec3::X).length() < 1e-6, "branch must peel off strictly G1 tangent to trunk (+X)");
+        assert!(eval_ok[2].bend_cert.min_radius_mm >= eval_ok[2].required_bend_radius_mm, "generous offset must pass bend radius");
+        let rep_ok = crate::drc::run_drc(&eval_ok, &nodes_ok, &crate::netlist::HarnessNetlist::default(), crate::drc::DrcOptions::default(), None);
+        assert!(rep_ok.bend_violations.is_empty(), "expected 0 bend violations on generous offset: {rep_ok:?}");
+
+        // 2. Cramped offset (Y=18 mm) for heavier 6.0 mm OD branch (requires R >= 36 mm): G1 peel-off triggers certified bend violation!
+        let (nodes_cramped, eval_cramped) = run_case(18.0, 6.0);
+        assert!((eval_cramped[2].start_tangent - Vec3::X).length() < 1e-6);
+        let rep_bad =
+            crate::drc::run_drc(&eval_cramped, &nodes_cramped, &crate::netlist::HarnessNetlist::default(), crate::drc::DrcOptions::default(), None);
+        assert!(
+            rep_bad.bend_violations.iter().any(|v| v.segment_id == "branch_drop"),
+            "cramped trunk-to-connector peel-off must be caught by bend_violations: {rep_bad:?}"
+        );
     }
 }

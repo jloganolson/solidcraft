@@ -21,8 +21,10 @@ use solidcraft_doc::harness::{
 use solidcraft_doc::{Dir, Expr, FeatureKind, Position};
 use solidcraft_feature_harness::auto_route::{AutoRouteRequest, ObstacleField, auto_route_segment};
 use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_guide_html, generate_build_guide_markdown};
+use solidcraft_feature_harness::connector_library::{CONNECTOR_LIBRARY, PortExitMode, lookup_connector};
 use solidcraft_feature_harness::drc::{
-    ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, PortExitViolation, check_dynamic_overstretch, run_drc,
+    ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, PortExitViolation, check_dynamic_overstretch, is_ring_lug_connector,
+    ring_lug_expected_stud_axis, run_drc,
 };
 use solidcraft_feature_harness::spline_graph::{ResolvedNodeKind, project_point_onto_plane, unit_dir};
 use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
@@ -44,11 +46,11 @@ use crate::params::bad;
 use crate::schema::harness::{
     AutoRoutedSegmentSummary, ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult,
     HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult, HarnessDeleteResult, HarnessGuideExportParams,
-    HarnessGuideExportResult, HarnessNailboardExportParams, HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult,
-    HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams,
-    HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams, HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams,
-    HarnessRouteEditParams, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams,
-    HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
+    HarnessGuideExportResult, HarnessLibraryListParams, HarnessLibraryListResult, HarnessNailboardExportParams, HarnessNailboardExportResult,
+    HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams,
+    HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams,
+    HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult,
+    HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams, HarnessWirevizSyncResult, SegmentSummary, WirevizDiffEntry,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -72,6 +74,7 @@ const NAILBOARD_CONTRACT: TypedContract<HarnessNailboardExportParams> = TypedCon
 const GUIDE_CONTRACT: TypedContract<HarnessGuideExportParams> = TypedContract::new();
 const NETLIST_SET_CONTRACT: TypedContract<HarnessNetlistSetParams> = TypedContract::new();
 const NETLIST_GET_CONTRACT: TypedContract<HarnessNetlistGetParams> = TypedContract::new();
+const LIBRARY_LIST_CONTRACT: TypedContract<HarnessLibraryListParams> = TypedContract::new();
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_SWEEP_STEPS: usize = 500;
@@ -81,12 +84,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("joint")
         .contract(&PORT_CREATE_CONTRACT)
         .output(output_schema_for::<HarnessPortResult>)
-        .params("refdes: string; anchor: {point:[x,y,z]}|{face:[x,y,z],body?}|[x,y,z]; exit_dir?: X|Y|Z|[dx,dy,dz]; flip_exit?: bool; stub_length?: expr; internal_length?: expr; occurrence?: id|name; occurrence_path?: [id]; meta?: {connector_type, subtype, manufacturer, mpn, terminal_mpn, pincount, pinlabels, color, plating, notes} → {feature_id, refdes, occurrence_path, world_origin, world_exit_dir, stub_length_mm, internal_length_mm, bound_wires}"),
+        .params("refdes: string; anchor: {point:[x,y,z]}|{face:[x,y,z],body?}|[x,y,z]; exit_dir?: X|Y|Z|[dx,dy,dz]; flip_exit?: bool; connector_id?: string; pad_normal?: X|Y|Z|[nx,ny,nz]; stub_length?: expr; internal_length?: expr; mating_clearance?: expr; occurrence?: id|name; occurrence_path?: [id]; meta?: {connector_type, subtype, manufacturer, mpn, terminal_mpn, pincount, pinlabels, color, plating, notes} → {feature_id, refdes, occurrence_path, world_origin, world_exit_dir, stub_length_mm, internal_length_mm, connector_id?, world_pad_normal?, bound_wires}"),
     CommandSpec::new("harness.port.edit", "Edit Harness Port", crate::checked!("harness.port.edit", port_edit))
         .icon("edit")
         .contract(&PORT_EDIT_CONTRACT)
         .output(output_schema_for::<HarnessPortResult>)
-        .params("refdes?: string; feature?: id; anchor?; exit_dir?; flip_exit?; stub_length?; internal_length?; meta? → updated port"),
+        .params("refdes?: string; feature?: id; anchor?; exit_dir?; flip_exit?; connector_id?; pad_normal?; stub_length?; internal_length?; mating_clearance?; meta? → updated port"),
     CommandSpec::new("harness.port.delete", "Delete Harness Port", crate::checked!("harness.port.delete", port_delete))
         .icon("delete")
         .contract(&PORT_DELETE_CONTRACT)
@@ -186,6 +189,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GUIDE_CONTRACT)
         .output(output_schema_for::<HarnessGuideExportResult>)
         .params("harness: name|id; path: .md|.html; nailboard_file?: string; moving_joints?: [string]; extra_notes?: [string]; round_up_mm?: number → {path, format, wire_count, connector_count, bytes}"),
+    CommandSpec::new("harness.library.list", "List Standard Connector & Part-Port Library", crate::checked!("harness.library.list", library_list))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&LIBRARY_LIST_CONTRACT)
+        .output(output_schema_for::<HarnessLibraryListResult>)
+        .params("filter?: string; part_ports_path?: path to PORTS.json/kicad_ports.json → {connectors: [...], part_ports?}"),
 ];
 
 // ============================================================================
@@ -627,8 +637,26 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_dir_val(cmd, "exit_dir", v)?),
     };
+    let pad_normal = match &req.pad_normal {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_dir_val(cmd, "pad_normal", v)?),
+    };
+
+    let connector_id = match req.connector_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cid) => {
+            let entry = lookup_connector(cid)
+                .ok_or_else(|| bad(cmd, format!("unknown `connector_id` `{cid}` — call `harness.library.list` to see valid library IDs")))?;
+            Some(entry.id.to_string())
+        }
+        None => None,
+    };
+    let lib_entry = connector_id.as_deref().and_then(lookup_connector);
+
     let stub_length = match &req.stub_length {
-        None | Some(Value::Null) => Expr::new("12 mm"),
+        None | Some(Value::Null) => match lib_entry {
+            Some(e) => Expr::new(format!("{} mm", e.min_stub_mm)),
+            None => Expr::new("12 mm"),
+        },
         Some(v) => parse_expr_val(cmd, "stub_length", v)?,
     };
     let internal_length = match &req.internal_length {
@@ -636,12 +664,23 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => parse_expr_val(cmd, "internal_length", v)?,
     };
     let mating_clearance = match &req.mating_clearance {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => lib_entry.filter(|e| e.mating_clearance_mm > 0.0).map(|e| Expr::new(format!("{} mm", e.mating_clearance_mm))),
         Some(v) => Some(parse_expr_val(cmd, "mating_clearance", v)?),
     };
     let mut meta = ConnectorMeta::default();
     if let Some(ref mp) = req.meta {
         apply_meta_param(&mut meta, mp);
+    }
+    if let Some(e) = lib_entry {
+        if meta.connector_type.is_empty() {
+            meta.connector_type = e.family.to_string();
+        }
+        if meta.plating.is_none() {
+            meta.plating = Some(e.default_plating);
+        }
+        if meta.terminal_mpn.is_none() {
+            meta.terminal_mpn = e.default_terminal_mpn().map(str::to_string);
+        }
     }
 
     let spec = HarnessPortSpec {
@@ -654,11 +693,13 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         stub_length,
         internal_length,
         mating_clearance,
+        connector_id,
+        pad_normal,
         meta: meta.clone(),
     };
 
-    // Sync explicit connector metadata into the document's netlist so DRC/BOM immediately sees it.
-    if req.meta.is_some() {
+    // Sync explicit or library-derived connector metadata into the document's netlist so DRC/BOM immediately sees it.
+    if req.meta.is_some() || lib_entry.is_some() {
         let entry = s
             .doc_mut()
             .harness_netlist
@@ -667,6 +708,17 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
             .or_insert_with(|| solidcraft_doc::harness::LogicalConnector { refdes: refdes.clone(), meta: ConnectorMeta::default() });
         if let Some(ref mp) = req.meta {
             apply_meta_param(&mut entry.meta, mp);
+        }
+        if let Some(e) = lib_entry {
+            if entry.meta.connector_type.is_empty() {
+                entry.meta.connector_type = e.family.to_string();
+            }
+            if entry.meta.plating.is_none() {
+                entry.meta.plating = Some(e.default_plating);
+            }
+            if entry.meta.terminal_mpn.is_none() {
+                entry.meta.terminal_mpn = e.default_terminal_mpn().map(str::to_string);
+            }
         }
     }
 
@@ -682,6 +734,8 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         world_exit_dir: [eval.world_exit_dir.x, eval.world_exit_dir.y, eval.world_exit_dir.z],
         stub_length_mm: eval.stub_length_mm,
         internal_length_mm: eval.internal_length_mm,
+        connector_id: eval.connector_id.clone(),
+        world_pad_normal: eval.world_pad_normal.map(|n| [n.x, n.y, n.z]),
         bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
@@ -720,6 +774,23 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
 
+    let new_connector_id: Option<Option<String>> = match &req.connector_id {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                let e = lookup_connector(trimmed)
+                    .ok_or_else(|| bad(cmd, format!("unknown `connector_id` `{trimmed}` — call `harness.library.list` to see valid library IDs")))?;
+                Some(Some(e.id.to_string()))
+            }
+        }
+        Some(_) => return Err(bad(cmd, "`connector_id` must be a string or null")),
+    };
+    let lib_entry = new_connector_id.as_ref().and_then(|opt| opt.as_deref()).and_then(lookup_connector);
+
     let updated_refdes = {
         let feat = s.doc_mut().feature_mut(fid).ok_or_else(|| bad(cmd, format!("unknown feature {fid}")))?;
         let FeatureKind::HarnessPort { spec } = &mut feat.kind else {
@@ -739,6 +810,9 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref ev) = req.exit_dir {
             spec.exit_dir = if ev.is_null() { None } else { Some(parse_dir_val(cmd, "exit_dir", ev)?) };
         }
+        if let Some(ref pv) = req.pad_normal {
+            spec.pad_normal = if pv.is_null() { None } else { Some(parse_dir_val(cmd, "pad_normal", pv)?) };
+        }
         if let Some(flip) = req.flip_exit {
             spec.flip_exit = flip;
         }
@@ -751,19 +825,49 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref mv) = req.mating_clearance {
             spec.mating_clearance = if mv.is_null() { None } else { Some(parse_expr_val(cmd, "mating_clearance", mv)?) };
         }
+        if let Some(cid_opt) = new_connector_id {
+            spec.connector_id = cid_opt;
+        }
         if let Some(ref mp) = req.meta {
             apply_meta_param(&mut spec.meta, mp);
         }
+        if let Some(e) = lib_entry {
+            if spec.meta.connector_type.is_empty() {
+                spec.meta.connector_type = e.family.to_string();
+            }
+            if spec.meta.plating.is_none() {
+                spec.meta.plating = Some(e.default_plating);
+            }
+            if spec.meta.terminal_mpn.is_none() {
+                spec.meta.terminal_mpn = e.default_terminal_mpn().map(str::to_string);
+            }
+            if req.mating_clearance.is_none() && spec.mating_clearance.is_none() && e.mating_clearance_mm > 0.0 {
+                spec.mating_clearance = Some(Expr::new(format!("{} mm", e.mating_clearance_mm)));
+            }
+        }
         spec.refdes.clone()
     };
-    if let Some(ref mp) = req.meta {
+    if req.meta.is_some() || lib_entry.is_some() {
         let entry = s
             .doc_mut()
             .harness_netlist
             .connectors
             .entry(updated_refdes.clone())
             .or_insert_with(|| solidcraft_doc::harness::LogicalConnector { refdes: updated_refdes.clone(), meta: ConnectorMeta::default() });
-        apply_meta_param(&mut entry.meta, mp);
+        if let Some(ref mp) = req.meta {
+            apply_meta_param(&mut entry.meta, mp);
+        }
+        if let Some(e) = lib_entry {
+            if entry.meta.connector_type.is_empty() {
+                entry.meta.connector_type = e.family.to_string();
+            }
+            if entry.meta.plating.is_none() {
+                entry.meta.plating = Some(e.default_plating);
+            }
+            if entry.meta.terminal_mpn.is_none() {
+                entry.meta.terminal_mpn = e.default_terminal_mpn().map(str::to_string);
+            }
+        }
     }
 
     s.refresh();
@@ -777,6 +881,8 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         world_exit_dir: [eval.world_exit_dir.x, eval.world_exit_dir.y, eval.world_exit_dir.z],
         stub_length_mm: eval.stub_length_mm,
         internal_length_mm: eval.internal_length_mm,
+        connector_id: eval.connector_id.clone(),
+        world_pad_normal: eval.world_pad_normal.map(|n| [n.x, n.y, n.z]),
         bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
@@ -825,6 +931,8 @@ fn port_list(s: &mut Session, p: &Value) -> Result<Value> {
             world_exit_dir: [eval.world_exit_dir.x, eval.world_exit_dir.y, eval.world_exit_dir.z],
             stub_length_mm: eval.stub_length_mm,
             internal_length_mm: eval.internal_length_mm,
+            connector_id: eval.connector_id.clone(),
+            world_pad_normal: eval.world_pad_normal.map(|n| [n.x, n.y, n.z]),
             bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
         })
         .collect();
@@ -2389,6 +2497,267 @@ fn check_port_unplug_clearance(
     Ok(violations)
 }
 
+/// Exact B-Rep port exit-direction & RingLug bolt-wrench clearance verification:
+/// 1. Catches `exit_dir` diving back into the port's own mounting solid (`exit_into_owner_body`).
+/// 2. For `RingLug` ports, verifies overhead bolt/socket-wrench clearance along `+pad_normal` / `+stud_axis`
+///    is not blocked by routed cables (`ring_lug_bolt_access_blocked`).
+fn check_port_direction_and_access(
+    s: &mut Session,
+    route: &EvaluatedHarnessRoute,
+    pose_label: Option<&str>,
+) -> Result<Vec<PortExitViolation>> {
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+    let solids: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+    let seg_body_set: BTreeSet<&str> = route.segment_bodies.iter().map(String::as_str).collect();
+    let seg_solids: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| seg_body_set.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+
+    let mut violations = Vec::new();
+    for node in route.nodes.values() {
+        let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, connector_id, pad_normal, .. } = &node.kind else { continue };
+        let Some(dir) = unit_dir(*exit_dir) else { continue };
+        let port_opt = ws.harness_ports.values().find(|p| p.refdes == *refdes);
+        let seg_id = route
+            .segments
+            .iter()
+            .find(|seg| seg.from_node == node.id || seg.to_node == node.id)
+            .map_or_else(|| refdes.clone(), |seg| seg.id.clone());
+
+        // 1. Verify `exit_dir` does not point straight back into the port's own mounting solid.
+        if !solids.is_empty() {
+            let owner_name = port_opt.and_then(|p| p.owner_body.as_deref());
+            let probe_d1 = 3.5_f64.min(stub_length_mm.max(4.0) * 0.5);
+            let probe_d2 = 6.0_f64.min(stub_length_mm.max(6.5));
+            let p1 = node.position + dir * probe_d1;
+            let p2 = node.position + dir * probe_d2;
+            for &(name, body, bb) in &solids {
+                let is_owner = owner_name == Some(name)
+                    || (owner_name.is_none()
+                        && node.position.x >= bb.min.x - 1.5
+                        && node.position.x <= bb.max.x + 1.5
+                        && node.position.y >= bb.min.y - 1.5
+                        && node.position.y <= bb.max.y + 1.5
+                        && node.position.z >= bb.min.z - 1.5
+                        && node.position.z <= bb.max.z + 1.5
+                        && (body.contains(node.position) || body.face_and_dist_at(node.position, 1.5).is_some()));
+                if !is_owner {
+                    continue;
+                }
+                if body.contains(p1) && body.contains(p2) {
+                    violations.push(PortExitViolation {
+                        refdes: refdes.clone(),
+                        segment_id: seg_id.clone(),
+                        pose: pose_label.map(str::to_string),
+                        kind: "exit_into_owner_body".into(),
+                        actual_mm: probe_d1,
+                        required_mm: probe_d2,
+                        turn_angle_deg: None,
+                        point: [p1.x, p1.y, p1.z],
+                        message: format!(
+                            "port `{refdes}` exit_dir [{:.2}, {:.2}, {:.2}] points directly back into its own mounting body `{name}` — flip `exit_dir` outward into free space",
+                            dir.x, dir.y, dir.z
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // 2. For RingLug terminals, verify socket-wrench / nut access along `+stud_axis` above the lug pad.
+        let meta = port_opt
+            .map(|p| p.meta.clone())
+            .or_else(|| s.doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
+            .unwrap_or_default();
+        let lib_entry = connector_id.as_deref().and_then(lookup_connector);
+        let is_ring = lib_entry.is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad) || is_ring_lug_connector(&meta);
+        if is_ring && !seg_solids.is_empty() {
+            let stud_axis = pad_normal.and_then(unit_dir).or_else(|| ring_lug_expected_stud_axis(&meta));
+            if let Some(sa) = stud_axis {
+                let wrench_reach = lib_entry.map_or(24.0, |e| e.wrench_clearance_mm.max(20.0));
+                let probe_r = 4.0_f64;
+                let mut d = 10.0_f64;
+                'wrench: while d <= wrench_reach + 1e-6 {
+                    let q = node.position + sa * d;
+                    for &(sname, sbody, bb) in &seg_solids {
+                        if q.x < bb.min.x - probe_r
+                            || q.x > bb.max.x + probe_r
+                            || q.y < bb.min.y - probe_r
+                            || q.y > bb.max.y + probe_r
+                            || q.z < bb.min.z - probe_r
+                            || q.z > bb.max.z + probe_r
+                        {
+                            continue;
+                        }
+                        if sbody.contains(q) || sbody.face_and_dist_at(q, probe_r).is_some() {
+                            violations.push(PortExitViolation {
+                                refdes: refdes.clone(),
+                                segment_id: seg_id.clone(),
+                                pose: pose_label.map(str::to_string),
+                                kind: "ring_lug_bolt_access_blocked".into(),
+                                actual_mm: d,
+                                required_mm: wrench_reach,
+                                turn_angle_deg: None,
+                                point: [q.x, q.y, q.z],
+                                message: format!(
+                                    "ring-lug port `{refdes}` bolt/wrench access along stud axis [{:.0}, {:.0}, {:.0}] is blocked by cable `{sname}` at +{d:.1} mm above the stud pad (requires {wrench_reach:.0} mm overhead wrench clearance)",
+                                    sa.x, sa.y, sa.z
+                                ),
+                            });
+                            break 'wrench;
+                        }
+                    }
+                    d += 4.0;
+                }
+            }
+        }
+    }
+    Ok(violations)
+}
+
+/// Exact B-Rep check ensuring zero static midair floating breakouts (`> 25 mm` from all solid
+/// structure without a P-clamp within `60 mm`). Skipped when the document has zero non-harness solids.
+fn check_floating_breakouts(s: &mut Session, route: &EvaluatedHarnessRoute) -> Result<Vec<ClipAnchorViolation>> {
+    let ws = s.world_state()?;
+    let mut all_harness_bodies: BTreeSet<&str> = BTreeSet::new();
+    for r in ws.harness_routes.values() {
+        for b in &r.bodies {
+            all_harness_bodies.insert(b.as_str());
+        }
+    }
+    let frame_bodies: Vec<(&str, &solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = ws
+        .bodies
+        .iter()
+        .filter(|mb| !all_harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+        .filter_map(|mb| {
+            let bb = mb.body.exact_bounds().ok()?;
+            if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.name.as_str(), &mb.body, bb)) } else { None }
+        })
+        .collect();
+    if frame_bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut clip_positions: Vec<Vec3> = ws.harness_clips.values().map(|c| c.world_origin).collect();
+    for node in route.nodes.values() {
+        if matches!(node.kind, ResolvedNodeKind::Clip { .. }) {
+            clip_positions.push(node.position);
+        }
+    }
+
+    const MAX_BREAKOUT_STANDOFF_MM: f64 = 25.0;
+    const MAX_CLIP_SUPPORT_DIST_MM: f64 = 60.0;
+
+    let mut violations = Vec::new();
+    for (nid, node) in &route.nodes {
+        if !matches!(node.kind, ResolvedNodeKind::Branch { .. }) {
+            continue;
+        }
+        let incident: Vec<_> = route.segments.iter().filter(|seg| seg.from_node == *nid || seg.to_node == *nid).collect();
+        if incident.is_empty() || incident.iter().all(|seg| seg.is_dynamic) {
+            continue;
+        }
+        let pos = node.position;
+
+        // Exempt a degree-2 vertical port-exit bend immediately above a connector (`<= 30 mm` along exit_dir).
+        if incident.len() == 2 {
+            let is_port_exit_elbow = incident.iter().any(|seg| {
+                let other_id = if seg.from_node == *nid { &seg.to_node } else { &seg.from_node };
+                route.nodes.get(other_id).is_some_and(|other| {
+                    if let ResolvedNodeKind::Port { exit_dir, .. } = &other.kind
+                        && let Some(ed) = unit_dir(*exit_dir)
+                    {
+                        let delta = pos - other.position;
+                        let axial = delta.dot(ed);
+                        let lateral = (delta - ed * axial).length();
+                        axial > 0.0 && axial <= 30.0 && lateral <= 2.5
+                    } else {
+                        false
+                    }
+                })
+            });
+            if is_port_exit_elbow {
+                continue;
+            }
+        }
+
+        // Supported if a P-clamp sits within 60 mm of the breakout node.
+        if clip_positions.iter().any(|&cp| cp.distance(pos) <= MAX_CLIP_SUPPORT_DIST_MM + 1e-6) {
+            continue;
+        }
+
+        let mut nearest_dist = f64::INFINITY;
+        let mut nearest_body: Option<String> = None;
+        for &(name, body, bb) in &frame_bodies {
+            if body.contains(pos) {
+                nearest_dist = 0.0;
+                nearest_body = Some(name.to_string());
+                break;
+            }
+            let cap = nearest_dist.min(400.0);
+            if pos.x < bb.min.x - cap
+                || pos.x > bb.max.x + cap
+                || pos.y < bb.min.y - cap
+                || pos.y > bb.max.y + cap
+                || pos.z < bb.min.z - cap
+                || pos.z > bb.max.z + cap
+            {
+                continue;
+            }
+            if let Some((d, _)) = body.face_and_dist_at(pos, cap)
+                && d < nearest_dist
+            {
+                nearest_dist = d;
+                nearest_body = Some(name.to_string());
+            }
+        }
+
+        if nearest_dist > MAX_BREAKOUT_STANDOFF_MM + 1e-6 {
+            let reported_dist = if nearest_dist.is_finite() { nearest_dist } else { MAX_BREAKOUT_STANDOFF_MM + 1.0 };
+            violations.push(ClipAnchorViolation {
+                clip_tag: nid.clone(),
+                kind: "floating_breakout".into(),
+                distance_to_frame_mm: reported_dist,
+                max_reach_mm: MAX_BREAKOUT_STANDOFF_MM,
+                nearest_body: nearest_body.clone(),
+                clip_point: [pos.x, pos.y, pos.z],
+                bolt_point: None,
+                message: format!(
+                    "static breakout `{nid}` at [{:.1}, {:.1}, {:.1}] floats {:.1} mm from nearest solid structure{} with no P-clamp within {:.0} mm (max standoff {:.0} mm) — drop the trunk onto a chassis floor/wall corridor or add a bolted P-clamp",
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    reported_dist,
+                    nearest_body.as_deref().map_or(String::new(), |b| format!(" `{b}`")),
+                    MAX_CLIP_SUPPORT_DIST_MM,
+                    MAX_BREAKOUT_STANDOFF_MM
+                ),
+            });
+        }
+    }
+    Ok(violations)
+}
+
 fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "harness.check";
     let req: HarnessCheckParams = crate::schema::read(cmd, p)?;
@@ -2422,10 +2791,12 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if opts.check_port_exit {
             rep.port_exit_violations.extend(check_port_unplug_clearance(s, route, None)?);
+            rep.port_exit_violations.extend(check_port_direction_and_access(s, route, None)?);
         }
         if check_clip_anchoring {
             let (anchor_v, holes) = check_clip_anchoring_and_holes(s, route, clip_anchor_reach_mm, min_hole_edge_margin_mm)?;
             rep.clip_anchor_violations.extend(anchor_v);
+            rep.clip_anchor_violations.extend(check_floating_breakouts(s, route)?);
             rep.mounting_holes.extend(holes);
         }
         rep.recompute_ok();
@@ -2698,6 +3069,38 @@ fn guide_export(s: &mut Session, p: &Value) -> Result<Value> {
     let res =
         HarnessGuideExportResult { path: req.path, format: ext, wire_count: bom.wires.len(), connector_count: bom.connectors.len(), bytes: byte_len };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Standard Connector & Part-Side Port Library (`harness.library.list`)
+// ============================================================================
+
+fn library_list(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.library.list";
+    let req: HarnessLibraryListParams = crate::schema::read(cmd, p)?;
+    let filter_low = req.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+
+    let connectors: Vec<Value> = CONNECTOR_LIBRARY
+        .iter()
+        .filter(|entry| {
+            filter_low.as_ref().is_none_or(|f| entry.id.to_ascii_lowercase().contains(f) || entry.family.to_ascii_lowercase().contains(f))
+        })
+        .filter_map(|entry| serde_json::to_value(entry).ok())
+        .collect();
+
+    let part_ports = if let Some(ref path) = req.part_ports_path {
+        if path.trim().is_empty() || path.len() > MAX_PATH_BYTES {
+            return Err(bad(cmd, "`part_ports_path` must be a valid JSON file path"));
+        }
+        solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+        let text = solidcraft_io::vfs::read_to_string(path, MAX_WIREVIZ_BYTES).map_err(|e| bad(cmd, format!("reading `{path}`: {e}")))?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|e| bad(cmd, format!("parsing `{path}` as JSON: {e}")))?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    serde_json::to_value(HarnessLibraryListResult { connectors, part_ports }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
 }
 
 #[cfg(test)]

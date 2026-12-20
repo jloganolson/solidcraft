@@ -75,6 +75,12 @@ pub struct HarnessPortSpec {
     /// Optional plug-in / finger-access mating clearance forward of mating face (mm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mating_clearance: Option<Expr>,
+    /// Optional built-in connector library ID (e.g. `"ring_lug_m5"`, `"molex_microfit_3_0_rcpt"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_id: Option<String>,
+    /// Optional mounting/mating pad unit normal (for `FixedAxial`/`TangentToPad` DRC & lug orientation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_normal: Option<Dir>,
     /// Electrical and catalog metadata synced with WireViz.
     #[serde(default)]
     pub meta: ConnectorMeta,
@@ -90,6 +96,9 @@ impl Walk for HarnessPortSpec {
         if let Some(d) = &self.exit_dir {
             d.walk_exprs(f);
         }
+        if let Some(pn) = &self.pad_normal {
+            pn.walk_exprs(f);
+        }
         self.anchor.walk_exprs(f);
     }
 
@@ -101,6 +110,9 @@ impl Walk for HarnessPortSpec {
         }
         if let Some(d) = &mut self.exit_dir {
             d.walk_exprs_mut(f);
+        }
+        if let Some(pn) = &mut self.pad_normal {
+            pn.walk_exprs_mut(f);
         }
         self.anchor.walk_exprs_mut(f);
     }
@@ -561,6 +573,10 @@ pub struct EvaluatedHarnessPort {
     pub internal_length_mm: f64,
     /// Optional plug-in / finger-access withdrawal clearance along exit axis (mm).
     pub mating_clearance_mm: Option<f64>,
+    /// Optional built-in connector library ID.
+    pub connector_id: Option<String>,
+    /// Optional world-frame mounting/mating pad unit normal.
+    pub world_pad_normal: Option<Vec3>,
     /// Optional owning body name (ignored during clearance checks near port).
     pub owner_body: Option<String>,
     /// Connector metadata.
