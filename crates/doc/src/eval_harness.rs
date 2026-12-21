@@ -956,7 +956,7 @@ pub(crate) fn eval_harness_route(
                 if pk.slots.is_empty() || seg.arc_length_mm < 4.0 {
                     continue;
                 }
-                let r_outer = pk.enclosing_radius_mm.max(0.6) + 0.15 + cov.effective_wall_mm().clamp(0.45, 2.0);
+                let r_outer = pk.enclosing_radius_mm.max(0.6) + 0.95 + cov.effective_wall_mm().clamp(0.65, 2.0);
                 let rgb = cov
                     .color
                     .as_deref()
@@ -974,8 +974,8 @@ pub(crate) fn eval_harness_route(
                     continue;
                 }
                 let r_packed = pk.enclosing_radius_mm.max(0.6);
-                let wall_t = cov.effective_wall_mm().clamp(0.45, 2.0);
-                let r_inner = r_packed + 0.15;
+                let wall_t = cov.effective_wall_mm().clamp(0.65, 2.0);
+                let r_inner = r_packed + 0.95;
                 let r_outer = r_inner + wall_t;
                 if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 {
                     continue;

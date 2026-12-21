@@ -250,115 +250,44 @@ pub fn flatten_harness(
         return Err(HarnessError::new("harness.nailboard", "harness has no segments to flatten"));
     }
 
-    // 1. Build adjacency & detect cycles -> extract deterministic spanning tree.
+    // 1. Build full adjacency and partition into ALL connected components so multi-loom harnesses
+    //    (e.g. main trunk + standalone BATT_NEG / BATT_POS / M365 motor sub-looms) NEVER drop
+    //    disconnected sub-harnesses on the 1:1 nailboard.
     let mut adj: BTreeMap<String, Vec<TreeEdge>> = BTreeMap::new();
     for (idx, seg) in segments.iter().enumerate() {
         adj.entry(seg.from_node.clone()).or_default().push(TreeEdge { seg_idx: idx, neighbor: seg.to_node.clone(), forward: true });
         adj.entry(seg.to_node.clone()).or_default().push(TreeEdge { seg_idx: idx, neighbor: seg.from_node.clone(), forward: false });
     }
 
-    // Pick a deterministic seed leaf (prefer a Port node with degree 1, else lexicographically first).
-    let seed = adj
-        .iter()
-        .find(|(id, nbrs)| nbrs.len() == 1 && nodes.get(*id).is_some_and(|n| matches!(n.kind, ResolvedNodeKind::Port { .. })))
-        .or_else(|| adj.iter().find(|(_, nbrs)| nbrs.len() == 1))
-        .or_else(|| adj.iter().next())
-        .map(|(k, _)| k.clone())
-        .ok_or_else(|| HarnessError::new("harness.nailboard", "harness graph has no nodes"))?;
-
-    let mut visited_nodes: BTreeSet<String> = BTreeSet::new();
-    let mut tree_edge_indices: BTreeSet<usize> = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited_nodes.insert(seed.clone());
-    queue.push_back(seed);
-    while let Some(u) = queue.pop_front() {
-        if let Some(nbrs) = adj.get(&u) {
-            for e in nbrs {
-                if !visited_nodes.contains(&e.neighbor) {
-                    visited_nodes.insert(e.neighbor.clone());
-                    tree_edge_indices.insert(e.seg_idx);
-                    queue.push_back(e.neighbor.clone());
-                }
-            }
+    let mut global_visited: BTreeSet<String> = BTreeSet::new();
+    let mut components: Vec<(BTreeSet<String>, BTreeSet<usize>)> = Vec::new();
+    for start_id in adj.keys() {
+        if global_visited.contains(start_id) {
+            continue;
         }
-    }
-
-    let cycles_cut = (segments.len().saturating_sub(tree_edge_indices.len())) as u32;
-
-    // Build spanning-tree adjacency only.
-    let mut tree_adj: BTreeMap<String, Vec<TreeEdge>> = BTreeMap::new();
-    for &idx in &tree_edge_indices {
-        if let Some(seg) = segments.get(idx) {
-            tree_adj.entry(seg.from_node.clone()).or_default().push(TreeEdge { seg_idx: idx, neighbor: seg.to_node.clone(), forward: true });
-            tree_adj.entry(seg.to_node.clone()).or_default().push(TreeEdge { seg_idx: idx, neighbor: seg.from_node.clone(), forward: false });
-        }
-    }
-
-    // 2. Find weighted longest path (backbone) via two BFS/DFS passes weighted by L(e) * D(e).
-    let farthest = |start: &str| -> (String, BTreeMap<String, (String, usize)>) {
-        let mut best_node = start.to_string();
-        let mut best_w = -1.0_f64;
-        let mut parent: BTreeMap<String, (String, usize)> = BTreeMap::new();
-        let mut dist: BTreeMap<String, f64> = BTreeMap::new();
-        let mut stack = vec![start.to_string()];
-        dist.insert(start.to_string(), 0.0);
-        while let Some(u) = stack.pop() {
-            let du = dist.get(&u).copied().unwrap_or(0.0);
-            if du > best_w {
-                best_w = du;
-                best_node = u.clone();
-            }
-            if let Some(nbrs) = tree_adj.get(&u) {
+        let mut comp_nodes: BTreeSet<String> = BTreeSet::new();
+        let mut comp_edges: BTreeSet<usize> = BTreeSet::new();
+        let mut q = VecDeque::new();
+        global_visited.insert(start_id.clone());
+        comp_nodes.insert(start_id.clone());
+        q.push_back(start_id.clone());
+        while let Some(u) = q.pop_front() {
+            if let Some(nbrs) = adj.get(&u) {
                 for e in nbrs {
-                    if !dist.contains_key(&e.neighbor) {
-                        let w = segments.get(e.seg_idx).map_or(1.0, |s| s.arc_length_mm * s.sizing.bundle_od_mm.max(1.0));
-                        dist.insert(e.neighbor.clone(), du + w);
-                        parent.insert(e.neighbor.clone(), (u.clone(), e.seg_idx));
-                        stack.push(e.neighbor.clone());
+                    comp_edges.insert(e.seg_idx);
+                    if global_visited.insert(e.neighbor.clone()) {
+                        comp_nodes.insert(e.neighbor.clone());
+                        q.push_back(e.neighbor.clone());
                     }
                 }
             }
         }
-        (best_node, parent)
-    };
-
-    let any_root = tree_adj.keys().next().cloned().unwrap_or_default();
-    let (end_a, _) = farthest(&any_root);
-    let (end_b, parent_map) = farthest(&end_a);
-
-    let mut backbone_nodes: BTreeSet<String> = BTreeSet::new();
-    let mut backbone_edges: BTreeSet<usize> = BTreeSet::new();
-    let mut cur = end_b;
-    backbone_nodes.insert(cur.clone());
-    while let Some((prev, seg_idx)) = parent_map.get(&cur) {
-        backbone_edges.insert(*seg_idx);
-        backbone_nodes.insert(prev.clone());
-        cur = prev.clone();
+        if !comp_edges.is_empty() {
+            components.push((comp_nodes, comp_edges));
+        }
     }
-
-    // 3. Build rooted tree from `end_a` with children ordered so backbone child stays at angle 0.
-    // Compute 3D reference up vector for chirality (+Y vs -Y side of backbone).
-    let ref_3d_dir = |from_id: &str, to_id: &str, seg_idx: usize, forward: bool| -> Vec3 {
-        if let Some(seg) = segments.get(seg_idx) {
-            let t = if forward { seg.start_tangent } else { seg.end_tangent * -1.0 };
-            if let Some(u) = t.normalized() {
-                return u;
-            }
-        }
-        if let (Some(a), Some(b)) = (nodes.get(from_id), nodes.get(to_id))
-            && let Some(u) = (b.position - a.position).normalized()
-        {
-            return u;
-        }
-        Vec3::X
-    };
-
-    let mut flat_nodes: Vec<FlatNode> = Vec::new();
-    let mut flat_segments: Vec<FlatSegment> = Vec::new();
-    let mut placed_segs: Vec<(Vec2, Vec2, f64)> = Vec::new();
-    let mut placed_nodes: Vec<(Vec2, f64)> = Vec::new();
-    let mut collisions_resolved = 0_u32;
-    let mut folded = false;
+    // Sort largest sub-harness first (main trunk on top, auxiliary looms stacked cleanly below).
+    components.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.iter().next().cmp(&b.0.iter().next())));
 
     // Helper to build a FlatNode symbol descriptor.
     let make_flat_node = |id: &str, pos: Vec2, dir: Vec2, degree: usize| -> FlatNode {
@@ -374,233 +303,388 @@ pub fn flatten_harness(
         FlatNode { id: id.to_string(), pos: [pos.x, pos.y], dir: [dir.x, dir.y], kind }
     };
 
-    // Place root node `end_a` at origin `(0, 0)`.
-    let root_deg = tree_adj.get(&end_a).map_or(0, Vec::len);
-    let root_flat = make_flat_node(&end_a, Vec2::ZERO, Vec2::new(-1.0, 0.0), root_deg);
-    let root_r = if matches!(root_flat.kind, FlatNodeKind::Connector { .. }) { 22.0 } else { 8.0 };
-    placed_nodes.push((Vec2::ZERO, root_r));
-    flat_nodes.push(root_flat);
+    let ref_3d_dir = |from_id: &str, to_id: &str, seg_idx: usize, forward: bool| -> Vec3 {
+        if let Some(seg) = segments.get(seg_idx) {
+            let t = if forward { seg.start_tangent } else { seg.end_tangent * -1.0 };
+            if let Some(u) = t.normalized() {
+                return u;
+            }
+        }
+        if let (Some(a), Some(b)) = (nodes.get(from_id), nodes.get(to_id))
+            && let Some(u) = (b.position - a.position).normalized()
+        {
+            return u;
+        }
+        Vec3::X
+    };
 
-    // Recursive-free iterative placement queue: (node_id, parent_id, pos_2d, heading_angle_rad, ref_up_3d).
-    let mut place_queue: VecDeque<(String, Option<String>, Vec2, f64, Vec3)> = VecDeque::new();
-    place_queue.push_back((end_a.clone(), None, Vec2::ZERO, 0.0, Vec3::Z));
+    let mut all_flat_nodes: Vec<FlatNode> = Vec::new();
+    let mut all_flat_segments: Vec<FlatSegment> = Vec::new();
+    let mut collisions_resolved = 0_u32;
+    let mut folded = false;
+    let mut cycles_cut = 0_u32;
+    let mut next_comp_top_y: Option<f64> = None;
 
-    while let Some((u, parent_opt, u_pos, u_angle, ref_up)) = place_queue.pop_front() {
-        let mut children: Vec<TreeEdge> =
-            tree_adj.get(&u).cloned().unwrap_or_default().into_iter().filter(|e| parent_opt.as_deref() != Some(e.neighbor.as_str())).collect();
+    for (comp_nodes, comp_all_edges) in components {
+        // Pick deterministic seed leaf inside this component.
+        let seed = comp_nodes
+            .iter()
+            .find(|id| {
+                adj.get(*id).is_some_and(|n| n.len() == 1)
+                    && nodes.get(*id).is_some_and(|n| matches!(n.kind, ResolvedNodeKind::Port { .. }))
+            })
+            .or_else(|| comp_nodes.iter().find(|id| adj.get(*id).is_some_and(|n| n.len() == 1)))
+            .or_else(|| comp_nodes.iter().next())
+            .cloned()
+            .ok_or_else(|| HarnessError::new("harness.nailboard", "harness component has no nodes"))?;
 
-        // Put backbone edge first so it continues straight along `u_angle`.
-        children.sort_by_key(|e| (!backbone_edges.contains(&e.seg_idx), e.seg_idx));
+        let mut visited_nodes: BTreeSet<String> = BTreeSet::new();
+        let mut tree_edge_indices: BTreeSet<usize> = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited_nodes.insert(seed.clone());
+        queue.push_back(seed);
+        while let Some(u) = queue.pop_front() {
+            if let Some(nbrs) = adj.get(&u) {
+                for e in nbrs {
+                    if !visited_nodes.contains(&e.neighbor) {
+                        visited_nodes.insert(e.neighbor.clone());
+                        tree_edge_indices.insert(e.seg_idx);
+                        queue.push_back(e.neighbor.clone());
+                    }
+                }
+            }
+        }
 
-        let parent_dir_3d = parent_opt
-            .as_ref()
-            .and_then(|p| nodes.get(p).zip(nodes.get(&u)))
-            .and_then(|(a, b)| (b.position - a.position).normalized())
-            .unwrap_or(Vec3::X);
+        let comp_cycles_cut = (comp_all_edges.len().saturating_sub(tree_edge_indices.len())) as u32;
+        cycles_cut += comp_cycles_cut;
 
-        let mut side_toggle = 1.0_f64;
-        let mut off_backbone_rank = 0_usize;
+        // Build spanning-tree adjacency for this component.
+        let mut tree_adj: BTreeMap<String, Vec<TreeEdge>> = BTreeMap::new();
+        for &idx in &tree_edge_indices {
+            if let Some(seg) = segments.get(idx) {
+                tree_adj.entry(seg.from_node.clone()).or_default().push(TreeEdge { seg_idx: idx, neighbor: seg.to_node.clone(), forward: true });
+                tree_adj.entry(seg.to_node.clone()).or_default().push(TreeEdge { seg_idx: idx, neighbor: seg.from_node.clone(), forward: false });
+            }
+        }
 
-        for child in children {
-            let Some(seg) = segments.get(child.seg_idx) else { continue };
-            let is_backbone = backbone_edges.contains(&child.seg_idx);
-            let len = seg.arc_length_mm.max(1.0);
-            let half_w = seg.sizing.bundle_od_mm * 0.5 + opts.branch_margin_mm;
+        // 2. Find weighted longest path (backbone) via two DFS passes weighted by L(e) * D(e).
+        let farthest = |start: &str| -> (String, BTreeMap<String, (String, usize)>) {
+            let mut best_node = start.to_string();
+            let mut best_w = -1.0_f64;
+            let mut parent: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            let mut dist: BTreeMap<String, f64> = BTreeMap::new();
+            let mut stack = vec![start.to_string()];
+            dist.insert(start.to_string(), 0.0);
+            while let Some(u) = stack.pop() {
+                let du = dist.get(&u).copied().unwrap_or(0.0);
+                if du > best_w {
+                    best_w = du;
+                    best_node = u.clone();
+                }
+                if let Some(nbrs) = tree_adj.get(&u) {
+                    for e in nbrs {
+                        if !dist.contains_key(&e.neighbor) {
+                            let w = segments.get(e.seg_idx).map_or(1.0, |s| s.arc_length_mm * s.sizing.bundle_od_mm.max(1.0));
+                            dist.insert(e.neighbor.clone(), du + w);
+                            parent.insert(e.neighbor.clone(), (u.clone(), e.seg_idx));
+                            stack.push(e.neighbor.clone());
+                        }
+                    }
+                }
+            }
+            (best_node, parent)
+        };
 
-            // Choose initial departure angle preserving 3D chirality and alternating across sides
-            // when a single breakout feeds multiple non-backbone branches.
-            let mut chosen_angle = if is_backbone {
-                u_angle
-            } else {
-                off_backbone_rank += 1;
-                let dir_3d = ref_3d_dir(&u, &child.neighbor, child.seg_idx, child.forward);
-                let cross_z = parent_dir_3d.cross(dir_3d).dot(ref_up);
-                let chirality = if cross_z.abs() > 1e-4 {
-                    cross_z.signum()
+        let any_root = tree_adj.keys().next().cloned().unwrap_or_default();
+        let (end_a, _) = farthest(&any_root);
+        let (end_b, parent_map) = farthest(&end_a);
+
+        let mut backbone_nodes: BTreeSet<String> = BTreeSet::new();
+        let mut backbone_edges: BTreeSet<usize> = BTreeSet::new();
+        let mut cur = end_b;
+        backbone_nodes.insert(cur.clone());
+        while let Some((prev, seg_idx)) = parent_map.get(&cur) {
+            backbone_edges.insert(*seg_idx);
+            backbone_nodes.insert(prev.clone());
+            cur = prev.clone();
+        }
+
+        let mut flat_nodes: Vec<FlatNode> = Vec::new();
+        let mut flat_segments: Vec<FlatSegment> = Vec::new();
+        let mut placed_segs: Vec<(Vec2, Vec2, f64)> = Vec::new();
+        let mut placed_nodes: Vec<(Vec2, f64)> = Vec::new();
+
+        // Place component root node `end_a` at local origin `(0, 0)`.
+        let root_deg = tree_adj.get(&end_a).map_or(0, Vec::len);
+        let root_flat = make_flat_node(&end_a, Vec2::ZERO, Vec2::new(-1.0, 0.0), root_deg);
+        let root_r = if matches!(root_flat.kind, FlatNodeKind::Connector { .. }) { 22.0 } else { 8.0 };
+        placed_nodes.push((Vec2::ZERO, root_r));
+        flat_nodes.push(root_flat);
+
+        let mut place_queue: VecDeque<(String, Option<String>, Vec2, f64, Vec3)> = VecDeque::new();
+        place_queue.push_back((end_a.clone(), None, Vec2::ZERO, 0.0, Vec3::Z));
+
+        while let Some((u, parent_opt, u_pos, u_angle, ref_up)) = place_queue.pop_front() {
+            let mut children: Vec<TreeEdge> =
+                tree_adj.get(&u).cloned().unwrap_or_default().into_iter().filter(|e| parent_opt.as_deref() != Some(e.neighbor.as_str())).collect();
+
+            children.sort_by_key(|e| (!backbone_edges.contains(&e.seg_idx), e.seg_idx));
+
+            let parent_dir_3d = parent_opt
+                .as_ref()
+                .and_then(|p| nodes.get(p).zip(nodes.get(&u)))
+                .and_then(|(a, b)| (b.position - a.position).normalized())
+                .unwrap_or(Vec3::X);
+
+            let mut side_toggle = 1.0_f64;
+            let mut off_backbone_rank = 0_usize;
+
+            for child in children {
+                let Some(seg) = segments.get(child.seg_idx) else { continue };
+                let is_backbone = backbone_edges.contains(&child.seg_idx);
+                let len = seg.arc_length_mm.max(1.0);
+                let half_w = seg.sizing.bundle_od_mm * 0.5 + opts.branch_margin_mm;
+
+                let mut chosen_angle = if is_backbone {
+                    u_angle
                 } else {
-                    let s = side_toggle;
-                    side_toggle = -side_toggle;
-                    s
+                    off_backbone_rank += 1;
+                    let dir_3d = ref_3d_dir(&u, &child.neighbor, child.seg_idx, child.forward);
+                    let cross_z = parent_dir_3d.cross(dir_3d).dot(ref_up);
+                    let chirality = if cross_z.abs() > 1e-4 {
+                        cross_z.signum()
+                    } else {
+                        let s = side_toggle;
+                        side_toggle = -side_toggle;
+                        s
+                    };
+                    let signed_deg = match off_backbone_rank {
+                        1 => chirality * 45.0_f64,
+                        2 => -chirality * 45.0_f64,
+                        3 => chirality * 85.0_f64,
+                        4 => -chirality * 85.0_f64,
+                        _ => chirality * 120.0_f64,
+                    };
+                    u_angle + signed_deg.to_radians()
                 };
-                let signed_deg = match off_backbone_rank {
-                    1 => chirality * 45.0_f64,
-                    2 => -chirality * 45.0_f64,
-                    3 => chirality * 85.0_f64,
-                    4 => -chirality * 85.0_f64,
-                    _ => chirality * 120.0_f64,
+
+                let min_clearance = |angle: f64| -> f64 {
+                    let dir = Vec2::new(angle.cos(), angle.sin());
+                    let start_check = u_pos + dir * (22.0_f64.min(len * 0.35));
+                    let end_pt = u_pos + dir * len;
+                    let mut worst = f64::INFINITY;
+                    for &(pa, pb, pw) in &placed_segs {
+                        let d = seg_seg_dist(start_check, end_pt, pa, pb) - (half_w + pw) * 0.55;
+                        if d < worst {
+                            worst = d;
+                        }
+                    }
+                    for &(np, nr) in &placed_nodes {
+                        if np.distance(u_pos) < 1e-3 {
+                            continue;
+                        }
+                        let d_end = end_pt.distance(np) - (nr + 24.0);
+                        let d_mid = point_seg_dist(np, start_check, end_pt) - (nr + half_w * 0.45);
+                        worst = worst.min(d_end).min(d_mid);
+                    }
+                    worst
                 };
-                u_angle + signed_deg.to_radians()
-            };
 
-            // Exact 2D segment & connector clearance evaluation for collision-free fan-out.
-            let min_clearance = |angle: f64| -> f64 {
-                let dir = Vec2::new(angle.cos(), angle.sin());
-                // Skip the immediate breakout collar (first 22 mm from `u_pos`) so incident edges
-                // meeting at `u_pos` are not treated as colliding with each other.
-                let start_check = u_pos + dir * (22.0_f64.min(len * 0.35));
-                let end_pt = u_pos + dir * len;
-                let mut worst = f64::INFINITY;
-                for &(pa, pb, pw) in &placed_segs {
-                    let d = seg_seg_dist(start_check, end_pt, pa, pb) - (half_w + pw) * 0.55;
-                    if d < worst {
-                        worst = d;
-                    }
-                }
-                for &(np, nr) in &placed_nodes {
-                    if np.distance(u_pos) < 1e-3 {
-                        continue;
-                    }
-                    let d_end = end_pt.distance(np) - (nr + 24.0);
-                    let d_mid = point_seg_dist(np, start_check, end_pt) - (nr + half_w * 0.45);
-                    worst = worst.min(d_end).min(d_mid);
-                }
-                worst
-            };
-
-            if !is_backbone {
-                let init_clr = min_clearance(chosen_angle);
-                if init_clr < 0.0 {
-                    let step_rad = 15.0_f64.to_radians();
-                    let mut best_angle = chosen_angle;
-                    let mut best_clr = init_clr;
-                    let mut found_clean = false;
-                    for k in 1..=11 {
-                        for sign in [1.0_f64, -1.0_f64] {
-                            let cand = chosen_angle + sign * f64::from(k) * step_rad;
-                            let clr = min_clearance(cand);
-                            if clr > best_clr {
-                                best_clr = clr;
-                                best_angle = cand;
+                if !is_backbone {
+                    let init_clr = min_clearance(chosen_angle);
+                    if init_clr < 0.0 {
+                        let step_rad = 15.0_f64.to_radians();
+                        let mut best_angle = chosen_angle;
+                        let mut best_clr = init_clr;
+                        let mut found_clean = false;
+                        for k in 1..=11 {
+                            for sign in [1.0_f64, -1.0_f64] {
+                                let cand = chosen_angle + sign * f64::from(k) * step_rad;
+                                let clr = min_clearance(cand);
+                                if clr > best_clr {
+                                    best_clr = clr;
+                                    best_angle = cand;
+                                }
+                                if clr >= 0.0 {
+                                    best_angle = cand;
+                                    found_clean = true;
+                                    break;
+                                }
                             }
-                            if clr >= 0.0 {
-                                best_angle = cand;
-                                found_clean = true;
+                            if found_clean {
                                 break;
                             }
                         }
-                        if found_clean {
-                            break;
+                        if (best_angle - chosen_angle).abs() > 1e-6 {
+                            collisions_resolved += 1;
+                        }
+                        chosen_angle = best_angle;
+                    }
+                }
+
+                let dir = Vec2::new(chosen_angle.cos(), chosen_angle.sin());
+                let mut pieces = Vec::new();
+                let mut end_pos = u_pos + dir * len;
+                let mut end_angle = chosen_angle;
+
+                if opts.fold_to_sheet
+                    && let Some(max_w) = opts.max_width_mm
+                    && end_pos.x > max_w
+                    && (chosen_angle.cos()).abs() > 0.7
+                    && len > 60.0
+                {
+                    let r_bend = (seg.sizing.bundle_od_mm * 4.0).clamp(15.0, 40.0);
+                    let theta = std::f64::consts::FRAC_PI_2;
+                    let comp = bend_arc_compensation_mm(r_bend, theta);
+                    let straight_1 = (max_w - u_pos.x - r_bend).clamp(20.0, (len - r_bend * theta - 20.0).max(20.0));
+                    let arc_len = r_bend * theta;
+                    let straight_2 = (len - straight_1 - arc_len).max(10.0);
+                    let _ = comp;
+                    let p_bend_start = u_pos + Vec2::new(straight_1, 0.0);
+                    let arc_center = p_bend_start + Vec2::new(0.0, -r_bend);
+                    let p_bend_end = arc_center + Vec2::new(r_bend, 0.0);
+                    let p_final = p_bend_end + Vec2::new(0.0, -straight_2);
+
+                    pieces.push(FlatPiece::Line { a: [u_pos.x, u_pos.y], b: [p_bend_start.x, p_bend_start.y] });
+                    pieces.push(FlatPiece::Arc {
+                        center: [arc_center.x, arc_center.y],
+                        radius: r_bend,
+                        start_angle: std::f64::consts::FRAC_PI_2,
+                        sweep_angle: -std::f64::consts::FRAC_PI_2,
+                    });
+                    pieces.push(FlatPiece::Line { a: [p_bend_end.x, p_bend_end.y], b: [p_final.x, p_final.y] });
+                    end_pos = p_final;
+                    end_angle = -std::f64::consts::FRAC_PI_2;
+                    folded = true;
+                } else {
+                    pieces.push(FlatPiece::Line { a: [u_pos.x, u_pos.y], b: [end_pos.x, end_pos.y] });
+                }
+
+                for p in &pieces {
+                    if let FlatPiece::Line { a, b } = p {
+                        placed_segs.push((Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), half_w));
+                    }
+                }
+
+                let clip_ticks: Vec<FlatClipTick> = seg
+                    .clip_stations
+                    .iter()
+                    .map(|cs: &ClipStation| {
+                        let s = if child.forward { cs.arc_length_mm } else { (len - cs.arc_length_mm).max(0.0) };
+                        let (pt, tan) = point_and_tangent_at_arc(&pieces, s).unwrap_or((u_pos + dir * s.min(len), dir));
+                        FlatClipTick {
+                            tag: cs.tag.clone(),
+                            pos: [pt.x, pt.y],
+                            tangent: [tan.x, tan.y],
+                            station_mm: cs.arc_length_mm,
+                            is_strain_relief: cs.is_strain_relief,
+                        }
+                    })
+                    .collect();
+
+                let (mid_pt, mid_tan) = point_and_tangent_at_arc(&pieces, len * 0.5).unwrap_or(((u_pos + end_pos) * 0.5, dir));
+                flat_segments.push(FlatSegment {
+                    id: seg.id.clone(),
+                    from_node: if child.forward { seg.from_node.clone() } else { seg.to_node.clone() },
+                    to_node: if child.forward { seg.to_node.clone() } else { seg.from_node.clone() },
+                    pieces,
+                    arc_length_mm: seg.arc_length_mm,
+                    bundle_od_mm: seg.sizing.bundle_od_mm,
+                    covering: seg.covering.clone(),
+                    is_dynamic: seg.is_dynamic,
+                    clip_ticks,
+                    label_pos: [mid_pt.x, mid_pt.y],
+                    label_dir: [mid_tan.x, mid_tan.y],
+                });
+
+                let child_deg = tree_adj.get(&child.neighbor).map_or(0, Vec::len);
+                let arrival_dir = Vec2::new(end_angle.cos(), end_angle.sin());
+                let child_flat = make_flat_node(&child.neighbor, end_pos, arrival_dir, child_deg);
+                let child_r = if matches!(child_flat.kind, FlatNodeKind::Connector { .. }) { 22.0 } else { 8.0 };
+                placed_nodes.push((end_pos, child_r));
+                flat_nodes.push(child_flat);
+
+                let child_3d = ref_3d_dir(&u, &child.neighbor, child.seg_idx, child.forward);
+                let next_up = (ref_up - child_3d * ref_up.dot(child_3d)).normalized().unwrap_or(ref_up);
+                place_queue.push_back((child.neighbor, Some(u.clone()), end_pos, end_angle, next_up));
+            }
+        }
+
+        // Add paired loop-closure markers for true cycles within this component.
+        if comp_cycles_cut > 0 {
+            let mut loop_idx = 0_u32;
+            for &idx in &comp_all_edges {
+                if !tree_edge_indices.contains(&idx)
+                    && let Some(seg) = segments.get(idx)
+                {
+                    loop_idx += 1;
+                    let marker = format!("LOOP_CLOSURE_{loop_idx} ({})", seg.id);
+                    if let Some(n) = flat_nodes.iter().find(|n| n.id == seg.from_node).cloned() {
+                        flat_nodes.push(FlatNode {
+                            id: format!("{}_loop_{loop_idx}", seg.from_node),
+                            pos: [n.pos[0], n.pos[1] - 12.0],
+                            dir: n.dir,
+                            kind: FlatNodeKind::LoopClosure { marker },
+                        });
+                    }
+                }
+            }
+        }
+
+        // Compute component local Y bounds and stack cleanly below prior components with 55 mm gap.
+        let mut c_min_y = f64::INFINITY;
+        let mut c_max_y = f64::NEG_INFINITY;
+        for seg in &flat_segments {
+            let pad = seg.bundle_od_mm * 0.5 + 8.0;
+            for p in &seg.pieces {
+                let (lo, hi) = p.bounds();
+                c_min_y = c_min_y.min(lo.y - pad);
+                c_max_y = c_max_y.max(hi.y + pad);
+            }
+        }
+        for n in &flat_nodes {
+            let pad = if matches!(n.kind, FlatNodeKind::Connector { .. }) { 26.0 } else { 10.0 };
+            c_min_y = c_min_y.min(n.pos[1] - pad);
+            c_max_y = c_max_y.max(n.pos[1] + pad);
+        }
+        if !c_min_y.is_finite() {
+            c_min_y = 0.0;
+            c_max_y = 0.0;
+        }
+        let dy = match next_comp_top_y {
+            None => 0.0,
+            Some(top_y) => top_y - c_max_y,
+        };
+        next_comp_top_y = Some((c_min_y + dy) - 55.0);
+
+        if dy.abs() > 1e-6 {
+            for n in &mut flat_nodes {
+                n.pos[1] += dy;
+            }
+            for seg in &mut flat_segments {
+                for p in &mut seg.pieces {
+                    match p {
+                        FlatPiece::Line { a, b } => {
+                            a[1] += dy;
+                            b[1] += dy;
+                        }
+                        FlatPiece::Arc { center, .. } => {
+                            center[1] += dy;
                         }
                     }
-                    if (best_angle - chosen_angle).abs() > 1e-6 {
-                        collisions_resolved += 1;
-                    }
-                    chosen_angle = best_angle;
                 }
-            }
-
-            let dir = Vec2::new(chosen_angle.cos(), chosen_angle.sin());
-            let mut pieces = Vec::new();
-            let mut end_pos = u_pos + dir * len;
-            let mut end_angle = chosen_angle;
-
-            // Optional 90-degree sheet folding with exact bend arc-length compensation!
-            if opts.fold_to_sheet
-                && let Some(max_w) = opts.max_width_mm
-                && end_pos.x > max_w
-                && (chosen_angle.cos()).abs() > 0.7
-                && len > 60.0
-            {
-                let r_bend = (seg.sizing.bundle_od_mm * 4.0).clamp(15.0, 40.0);
-                let theta = std::f64::consts::FRAC_PI_2;
-                let comp = bend_arc_compensation_mm(r_bend, theta);
-                // Corner geometry: straight leg 1 + 90° arc (length R*pi/2) + straight leg 2 = exact `len`!
-                let straight_1 = (max_w - u_pos.x - r_bend).clamp(20.0, (len - r_bend * theta - 20.0).max(20.0));
-                let arc_len = r_bend * theta;
-                let straight_2 = (len - straight_1 - arc_len).max(10.0);
-                // Keep exact compensation check verified: straight_1 + arc_len + straight_2 == len!
-                let _ = comp; // documented relation: straight_1 + straight_2 + arc_len == len
-                let p_bend_start = u_pos + Vec2::new(straight_1, 0.0);
-                let arc_center = p_bend_start + Vec2::new(0.0, -r_bend);
-                let p_bend_end = arc_center + Vec2::new(r_bend, 0.0);
-                let p_final = p_bend_end + Vec2::new(0.0, -straight_2);
-
-                pieces.push(FlatPiece::Line { a: [u_pos.x, u_pos.y], b: [p_bend_start.x, p_bend_start.y] });
-                pieces.push(FlatPiece::Arc {
-                    center: [arc_center.x, arc_center.y],
-                    radius: r_bend,
-                    start_angle: std::f64::consts::FRAC_PI_2,
-                    sweep_angle: -std::f64::consts::FRAC_PI_2,
-                });
-                pieces.push(FlatPiece::Line { a: [p_bend_end.x, p_bend_end.y], b: [p_final.x, p_final.y] });
-                end_pos = p_final;
-                end_angle = -std::f64::consts::FRAC_PI_2;
-                folded = true;
-            } else {
-                pieces.push(FlatPiece::Line { a: [u_pos.x, u_pos.y], b: [end_pos.x, end_pos.y] });
-            }
-
-            // Record placed geometry for subsequent sibling clearance checks.
-            for p in &pieces {
-                if let FlatPiece::Line { a, b } = p {
-                    placed_segs.push((Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), half_w));
+                for tick in &mut seg.clip_ticks {
+                    tick.pos[1] += dy;
                 }
-            }
-
-            // Place clip tick marks at their exact arc-length stations along this flattened segment.
-            let clip_ticks: Vec<FlatClipTick> = seg
-                .clip_stations
-                .iter()
-                .map(|cs: &ClipStation| {
-                    let s = if child.forward { cs.arc_length_mm } else { (len - cs.arc_length_mm).max(0.0) };
-                    let (pt, tan) = point_and_tangent_at_arc(&pieces, s).unwrap_or((u_pos + dir * s.min(len), dir));
-                    FlatClipTick {
-                        tag: cs.tag.clone(),
-                        pos: [pt.x, pt.y],
-                        tangent: [tan.x, tan.y],
-                        station_mm: cs.arc_length_mm,
-                        is_strain_relief: cs.is_strain_relief,
-                    }
-                })
-                .collect();
-
-            let (mid_pt, mid_tan) = point_and_tangent_at_arc(&pieces, len * 0.5).unwrap_or(((u_pos + end_pos) * 0.5, dir));
-            flat_segments.push(FlatSegment {
-                id: seg.id.clone(),
-                from_node: if child.forward { seg.from_node.clone() } else { seg.to_node.clone() },
-                to_node: if child.forward { seg.to_node.clone() } else { seg.from_node.clone() },
-                pieces,
-                arc_length_mm: seg.arc_length_mm,
-                bundle_od_mm: seg.sizing.bundle_od_mm,
-                covering: seg.covering.clone(),
-                is_dynamic: seg.is_dynamic,
-                clip_ticks,
-                label_pos: [mid_pt.x, mid_pt.y],
-                label_dir: [mid_tan.x, mid_tan.y],
-            });
-
-            let child_deg = tree_adj.get(&child.neighbor).map_or(0, Vec::len);
-            let arrival_dir = Vec2::new(end_angle.cos(), end_angle.sin());
-            let child_flat = make_flat_node(&child.neighbor, end_pos, arrival_dir, child_deg);
-            let child_r = if matches!(child_flat.kind, FlatNodeKind::Connector { .. }) { 22.0 } else { 8.0 };
-            placed_nodes.push((end_pos, child_r));
-            flat_nodes.push(child_flat);
-
-            // Parallel-transport 3D reference up vector along child direction.
-            let child_3d = ref_3d_dir(&u, &child.neighbor, child.seg_idx, child.forward);
-            let next_up = (ref_up - child_3d * ref_up.dot(child_3d)).normalized().unwrap_or(ref_up);
-            place_queue.push_back((child.neighbor, Some(u.clone()), end_pos, end_angle, next_up));
-        }
-    }
-
-    // Add paired loop-closure markers if any cycle edges were cut.
-    if cycles_cut > 0 {
-        let mut loop_idx = 0_u32;
-        for (idx, seg) in segments.iter().enumerate() {
-            if !tree_edge_indices.contains(&idx) {
-                loop_idx += 1;
-                let marker = format!("LOOP_CLOSURE_{loop_idx} ({})", seg.id);
-                if let Some(n) = flat_nodes.iter().find(|n| n.id == seg.from_node).cloned() {
-                    flat_nodes.push(FlatNode {
-                        id: format!("{}_loop_{loop_idx}", seg.from_node),
-                        pos: [n.pos[0], n.pos[1] - 12.0],
-                        dir: n.dir,
-                        kind: FlatNodeKind::LoopClosure { marker },
-                    });
-                }
+                seg.label_pos[1] += dy;
             }
         }
+        all_flat_nodes.extend(flat_nodes);
+        all_flat_segments.extend(flat_segments);
     }
+
+    let flat_nodes = all_flat_nodes;
+    let flat_segments = all_flat_segments;
 
     // Compute overall 2D bounding box (including bundle half-widths and connector symbols).
     let mut min_x = f64::INFINITY;

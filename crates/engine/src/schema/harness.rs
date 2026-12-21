@@ -786,6 +786,9 @@ pub struct HarnessNailboardExportParams {
     /// Raster DPI for `.png` export (25..=600, default `150`).
     #[serde(default)]
     pub dpi: Option<u32>,
+    /// Cut-length round-up increment in mm (default `10.0`, matching `harness.bom` & `harness.guide.export`).
+    #[serde(default)]
+    pub round_up_mm: Option<f64>,
 }
 
 /// Result of `harness.nailboard.export`.

@@ -566,13 +566,13 @@ pub fn generate_build_guide_html(
         }
         if let Some(h) = t.strip_prefix("# ") {
             close_blocks(&mut body, &mut in_table, &mut in_list);
-            let _ = writeln!(body, "<h1>{}</h1>", html_escape(h));
+            let _ = writeln!(body, "<h1>{}</h1>", inline_md_to_html(h));
         } else if let Some(h) = t.strip_prefix("## ") {
             close_blocks(&mut body, &mut in_table, &mut in_list);
-            let _ = writeln!(body, "<h2>{}</h2>", html_escape(h));
+            let _ = writeln!(body, "<h2>{}</h2>", inline_md_to_html(h));
         } else if let Some(h) = t.strip_prefix("### ") {
             close_blocks(&mut body, &mut in_table, &mut in_list);
-            let _ = writeln!(body, "<h3>{}</h3>", html_escape(h));
+            let _ = writeln!(body, "<h3>{}</h3>", inline_md_to_html(h));
         } else if let Some(q) = t.strip_prefix("> ") {
             close_blocks(&mut body, &mut in_table, &mut in_list);
             let _ = writeln!(body, "<div class=\"callout\">{}</div>", inline_md_to_html(q));
@@ -668,11 +668,12 @@ fn html_escape(s: &str) -> String {
 
 fn inline_md_to_html(s: &str) -> String {
     let escaped = html_escape(s);
-    // Convert `code` and **bold** spans safely.
+    // Convert `code`, **bold**, and *italic* spans safely.
     let mut out = String::with_capacity(escaped.len() + 16);
     let mut chars = escaped.chars().peekable();
     let mut in_code = false;
     let mut in_bold = false;
+    let mut in_italic = false;
     while let Some(c) = chars.next() {
         if c == '`' {
             out.push_str(if in_code { "</code>" } else { "<code>" });
@@ -681,6 +682,9 @@ fn inline_md_to_html(s: &str) -> String {
             chars.next();
             out.push_str(if in_bold { "</strong>" } else { "<strong>" });
             in_bold = !in_bold;
+        } else if !in_code && c == '*' {
+            out.push_str(if in_italic { "</em>" } else { "<em>" });
+            in_italic = !in_italic;
         } else {
             out.push(c);
         }
@@ -690,6 +694,9 @@ fn inline_md_to_html(s: &str) -> String {
     }
     if in_bold {
         out.push_str("</strong>");
+    }
+    if in_italic {
+        out.push_str("</em>");
     }
     out
 }

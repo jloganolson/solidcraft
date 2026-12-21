@@ -215,9 +215,10 @@ pub fn build_nailboard_scene(
     // - Main Nailboard drawing zone: top half/two-thirds of the sheet!
     let margin = 15.0_f64;
     let bottom_band_h = 54.0_f64;
-    let row_h = 5.6_f64;
-    let wire_rows = if opts.include_wire_table { bom.wires.len().min(22) } else { 0 };
-    let conn_rows = if opts.include_pinout_tables { bom.connectors.len().min(18) } else { 0 };
+    let max_rows = bom.wires.len().max(bom.connectors.len());
+    let row_h = if max_rows > 30 { 4.6_f64 } else { 5.6_f64 };
+    let wire_rows = if opts.include_wire_table { bom.wires.len() } else { 0 };
+    let conn_rows = if opts.include_pinout_tables { bom.connectors.len() } else { 0 };
     let wire_table_h = if opts.include_wire_table { (wire_rows as f64 + 2.0) * row_h + 6.0 } else { 0.0 };
     let conn_table_h = if opts.include_pinout_tables { (conn_rows as f64 + 2.0) * row_h + 6.0 } else { 0.0 };
     let tables_band_h = wire_table_h.max(conn_table_h);
@@ -612,7 +613,7 @@ pub fn build_nailboard_scene(
         if let Some(it) = line_item(Vec2::new(x0, data_top), Vec2::new(x0 + wire_w, data_top), 0.3, None) {
             items.push(it);
         }
-        for (r_idx, w) in bom.wires.iter().take(22).enumerate() {
+        for (r_idx, w) in bom.wires.iter().enumerate() {
             let ry = data_top - (r_idx as f64) * row_h;
             let next_y = ry - row_h;
             if let Some(it) = line_item(Vec2::new(x0, next_y), Vec2::new(x0 + wire_w, next_y), 0.15, None) {
@@ -664,7 +665,7 @@ pub fn build_nailboard_scene(
         if let Some(it) = line_item(Vec2::new(conn_x0, data_top), Vec2::new(conn_x0 + conn_w, data_top), 0.3, None) {
             items.push(it);
         }
-        for (r_idx, c) in bom.connectors.iter().take(18).enumerate() {
+        for (r_idx, c) in bom.connectors.iter().enumerate() {
             let ry = data_top - (r_idx as f64) * row_h;
             let next_y = ry - row_h;
             if let Some(it) = line_item(Vec2::new(conn_x0, next_y), Vec2::new(conn_x0 + conn_w, next_y), 0.15, None) {

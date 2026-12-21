@@ -3626,7 +3626,8 @@ fn nailboard_export(s: &mut Session, p: &Value) -> Result<Value> {
 
     let routes = find_route(s, cmd, Some(&req.harness))?;
     let route = &routes[0];
-    let bom = build_bom_for_route(s, route, 5.0, None);
+    let round_up = req.round_up_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(10.0);
+    let bom = build_bom_for_route(s, route, round_up, None);
 
     let mut mpns = BTreeMap::new();
     for (k, c) in &s.doc.harness_netlist.connectors {
