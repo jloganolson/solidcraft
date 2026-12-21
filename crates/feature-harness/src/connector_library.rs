@@ -7,9 +7,12 @@
 //!
 //! All tables use static slices (`&[...]`), keeping compatibility with `xtask lists`.
 
+use std::sync::{OnceLock, RwLock};
+
 use serde::{Deserialize, Serialize};
 
 use crate::netlist::{ConnectorMeta, ContactPlating};
+use crate::{HarnessError, Result};
 
 /// Wire-exit kinematic constraint relative to the connector's mounting/mating pad normal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -509,6 +512,246 @@ pub const CONNECTOR_LIBRARY: &[ConnectorLibraryEntry] = &[
     },
 ];
 
+/// Owned crimp contact specification (used for both built-in and runtime user-loaded connectors).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnedCrimpContactSpec {
+    /// Manufacturer part number (or standard DIN/ring-lug class code).
+    pub mpn: String,
+    /// Thickest legal AWG (numerically smallest AWG, e.g. `20` for 20–24 AWG).
+    pub awg_min: u8,
+    /// Thinnest legal AWG (numerically largest AWG, e.g. `24` for 20–24 AWG).
+    pub awg_max: u8,
+    /// Maximum legal wire insulation outer diameter (mm) accepted by insulation grip / cavity.
+    pub max_od_mm: f64,
+    /// Contact surface plating.
+    #[serde(default = "default_tin_plating")]
+    pub plating: ContactPlating,
+}
+
+fn default_tin_plating() -> ContactPlating {
+    ContactPlating::Tin
+}
+
+fn default_fixed_axial() -> PortExitMode {
+    PortExitMode::FixedAxial
+}
+
+fn default_min_stub() -> f64 {
+    8.0
+}
+
+fn default_mating_clearance() -> f64 {
+    15.0
+}
+
+/// User-supplied custom connector family entry loaded at runtime from JSON (`harness.library.load`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomConnectorSpec {
+    /// Canonical stable library ID (e.g. `"deutsch_dt06_4s"`, `"amphenol_at06_2s"`).
+    pub id: String,
+    /// Human-readable connector family name.
+    pub family: String,
+    /// Gender / physical termination style.
+    pub gender: ConnectorGender,
+    /// Legal mating library IDs.
+    #[serde(default)]
+    pub mating_ids: Vec<String>,
+    /// Default contact surface plating.
+    #[serde(default = "default_tin_plating")]
+    pub default_plating: ContactPlating,
+    /// Wire-exit kinematic rule relative to `pad_normal`.
+    #[serde(default = "default_fixed_axial")]
+    pub exit_mode: PortExitMode,
+    /// Default minimum straight strain-relief stub length before bending (mm).
+    #[serde(default = "default_min_stub")]
+    pub min_stub_mm: f64,
+    /// Default axial plug-in / withdrawal clearance (mm; `0.0` for bolted lugs).
+    #[serde(default = "default_mating_clearance")]
+    pub mating_clearance_mm: f64,
+    /// Default overhead wrench / screwdriver access clearance along `pad_normal` (mm; `0.0` if none).
+    #[serde(default)]
+    pub wrench_clearance_mm: f64,
+    /// Approved crimp contacts / termination ranges.
+    #[serde(default)]
+    pub crimp_contacts: Vec<OwnedCrimpContactSpec>,
+}
+
+/// Resolved connector library entry (unified view over built-in static and runtime custom entries).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedConnectorEntry {
+    pub id: String,
+    pub family: String,
+    pub gender: ConnectorGender,
+    pub mating_ids: Vec<String>,
+    pub default_plating: ContactPlating,
+    pub exit_mode: PortExitMode,
+    pub min_stub_mm: f64,
+    pub mating_clearance_mm: f64,
+    pub wrench_clearance_mm: f64,
+    pub crimp_contacts: Vec<OwnedCrimpContactSpec>,
+    /// `"builtin"` or `"custom"`.
+    pub source: String,
+}
+
+impl ResolvedConnectorEntry {
+    /// Convert a built-in static library entry into an owned resolved entry.
+    pub fn from_static(e: &ConnectorLibraryEntry) -> Self {
+        Self {
+            id: e.id.to_string(),
+            family: e.family.to_string(),
+            gender: e.gender,
+            mating_ids: e.mating_ids.iter().map(|s| (*s).to_string()).collect(),
+            default_plating: e.default_plating,
+            exit_mode: e.exit_mode,
+            min_stub_mm: e.min_stub_mm,
+            mating_clearance_mm: e.mating_clearance_mm,
+            wrench_clearance_mm: e.wrench_clearance_mm,
+            crimp_contacts: e
+                .crimp_contacts
+                .iter()
+                .map(|c| OwnedCrimpContactSpec {
+                    mpn: c.mpn.to_string(),
+                    awg_min: c.awg_min,
+                    awg_max: c.awg_max,
+                    max_od_mm: c.max_od_mm,
+                    plating: c.plating,
+                })
+                .collect(),
+            source: "builtin".into(),
+        }
+    }
+
+    /// Overall legal AWG span `(thickest_awg_min, thinnest_awg_max)` across all approved contacts.
+    pub fn awg_range(&self) -> Option<(u8, u8)> {
+        let mut lo = u8::MAX;
+        let mut hi = 0_u8;
+        for c in &self.crimp_contacts {
+            lo = lo.min(c.awg_min);
+            hi = hi.max(c.awg_max);
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// True if at least one approved crimp contact accepts conductor gauge `awg`.
+    pub fn accepts_awg(&self, awg: u8) -> bool {
+        self.crimp_contacts.iter().any(|c| awg >= c.awg_min && awg <= c.awg_max)
+    }
+
+    /// Maximum legal wire jacket OD (mm) among approved crimp contacts accepting `awg`.
+    pub fn max_od_for_awg(&self, awg: u8) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for c in &self.crimp_contacts {
+            if awg >= c.awg_min && awg <= c.awg_max {
+                best = Some(best.map_or(c.max_od_mm, |b| b.max(c.max_od_mm)));
+            }
+        }
+        best
+    }
+
+    /// Default terminal MPN (first listed crimp contact).
+    pub fn default_terminal_mpn(&self) -> Option<&str> {
+        self.crimp_contacts.first().map(|c| c.mpn.as_str())
+    }
+}
+
+fn custom_registry() -> &'static RwLock<Vec<ResolvedConnectorEntry>> {
+    static REGISTRY: OnceLock<RwLock<Vec<ResolvedConnectorEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Register project-local custom connector entries into the runtime catalog.
+///
+/// Validates every entry, replaces any existing custom entry with matching case-insensitive `id`,
+/// and returns `(loaded_count, total_custom_count, loaded_ids)`.
+pub fn register_custom_connectors(entries: Vec<CustomConnectorSpec>, replace: bool) -> Result<(usize, usize, Vec<String>)> {
+    let mut validated: Vec<ResolvedConnectorEntry> = Vec::with_capacity(entries.len());
+    let mut ids: Vec<String> = Vec::with_capacity(entries.len());
+    for spec in entries {
+        let id = spec.id.trim().to_string();
+        let family = spec.family.trim().to_string();
+        if id.is_empty() {
+            return Err(HarnessError::new("harness.library.load", "custom connector `id` must be non-empty"));
+        }
+        if family.is_empty() {
+            return Err(HarnessError::new("harness.library.load", format!("custom connector `{id}` requires a non-empty `family`")));
+        }
+        if !spec.min_stub_mm.is_finite() || spec.min_stub_mm < 0.0 || spec.min_stub_mm > 200.0 {
+            return Err(HarnessError::new("harness.library.load", format!("custom connector `{id}` has invalid `min_stub_mm`")));
+        }
+        if !spec.mating_clearance_mm.is_finite() || spec.mating_clearance_mm < 0.0 || spec.mating_clearance_mm > 500.0 {
+            return Err(HarnessError::new("harness.library.load", format!("custom connector `{id}` has invalid `mating_clearance_mm`")));
+        }
+        if !spec.wrench_clearance_mm.is_finite() || spec.wrench_clearance_mm < 0.0 || spec.wrench_clearance_mm > 500.0 {
+            return Err(HarnessError::new("harness.library.load", format!("custom connector `{id}` has invalid `wrench_clearance_mm`")));
+        }
+        for c in &spec.crimp_contacts {
+            if c.mpn.trim().is_empty() {
+                return Err(HarnessError::new("harness.library.load", format!("custom connector `{id}` has a crimp contact with empty `mpn`")));
+            }
+            if c.awg_min > c.awg_max {
+                return Err(HarnessError::new(
+                    "harness.library.load",
+                    format!("custom connector `{id}` contact `{}` has awg_min ({}) > awg_max ({})", c.mpn, c.awg_min, c.awg_max),
+                ));
+            }
+            if !c.max_od_mm.is_finite() || c.max_od_mm <= 0.0 {
+                return Err(HarnessError::new(
+                    "harness.library.load",
+                    format!("custom connector `{id}` contact `{}` has invalid `max_od_mm`", c.mpn),
+                ));
+            }
+        }
+        ids.push(id.clone());
+        validated.push(ResolvedConnectorEntry {
+            id,
+            family,
+            gender: spec.gender,
+            mating_ids: spec.mating_ids,
+            default_plating: spec.default_plating,
+            exit_mode: spec.exit_mode,
+            min_stub_mm: spec.min_stub_mm,
+            mating_clearance_mm: spec.mating_clearance_mm,
+            wrench_clearance_mm: spec.wrench_clearance_mm,
+            crimp_contacts: spec.crimp_contacts,
+            source: "custom".into(),
+        });
+    }
+
+    let loaded = validated.len();
+    let mut guard = custom_registry().write().unwrap_or_else(|e| e.into_inner());
+    if replace {
+        guard.clear();
+    }
+    for entry in validated {
+        if let Some(existing) = guard.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
+            *existing = entry;
+        } else {
+            guard.push(entry);
+        }
+    }
+    let total_custom = guard.len();
+    Ok((loaded, total_custom, ids))
+}
+
+/// Remove all runtime-loaded custom connector entries (primarily for tests/reset).
+pub fn clear_custom_connectors() {
+    let mut guard = custom_registry().write().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+/// Return all available connector entries (custom runtime overrides + built-in catalog).
+pub fn all_connectors() -> Vec<ResolvedConnectorEntry> {
+    let custom = custom_registry().read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out: Vec<ResolvedConnectorEntry> = Vec::with_capacity(CONNECTOR_LIBRARY.len() + custom.len());
+    for b in CONNECTOR_LIBRARY {
+        if !custom.iter().any(|c| c.id.eq_ignore_ascii_case(b.id)) {
+            out.push(ResolvedConnectorEntry::from_static(b));
+        }
+    }
+    out.extend(custom);
+    out
+}
+
 /// Look up a built-in connector library entry by exact ID (case-insensitive).
 pub fn lookup_connector(id: &str) -> Option<&'static ConnectorLibraryEntry> {
     let key = id.trim();
@@ -516,6 +759,38 @@ pub fn lookup_connector(id: &str) -> Option<&'static ConnectorLibraryEntry> {
         return None;
     }
     CONNECTOR_LIBRARY.iter().find(|e| e.id.eq_ignore_ascii_case(key))
+}
+
+/// Look up a connector entry by exact ID (case-insensitive), checking runtime custom connectors first
+/// and falling back to the built-in static catalog.
+pub fn resolve_connector(id: &str) -> Option<ResolvedConnectorEntry> {
+    let key = id.trim();
+    if key.is_empty() {
+        return None;
+    }
+    {
+        let guard = custom_registry().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = guard.iter().find(|e| e.id.eq_ignore_ascii_case(key)) {
+            return Some(found.clone());
+        }
+    }
+    lookup_connector(key).map(ResolvedConnectorEntry::from_static)
+}
+
+/// Best-effort inference across custom runtime connectors and the built-in catalog from free-form [`ConnectorMeta`].
+pub fn resolve_connector_from_meta(meta: &ConnectorMeta) -> Option<ResolvedConnectorEntry> {
+    let low = format!("{} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or("")).to_ascii_lowercase();
+    {
+        let guard = custom_registry().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = guard.iter().find(|e| {
+            let eid = e.id.to_ascii_lowercase();
+            let efam = e.family.to_ascii_lowercase();
+            (!eid.is_empty() && low.contains(&eid)) || (!efam.is_empty() && low.contains(&efam))
+        }) {
+            return Some(found.clone());
+        }
+    }
+    infer_connector_from_meta(meta).map(ResolvedConnectorEntry::from_static)
 }
 
 /// Best-effort inference of a built-in connector library entry from free-form [`ConnectorMeta`]
@@ -568,7 +843,7 @@ pub fn infer_connector_from_meta(meta: &ConnectorMeta) -> Option<&'static Connec
         return lookup_connector("din46228_ferrule");
     }
     if low.contains("ring") || low.contains("lug") || low.contains("stud") {
-        if low.contains("3/8") || low.contains("6005") {
+        if low.contains("3/8") || low.contains("3_8") {
             return lookup_connector("ring_lug_3_8");
         }
         if low.contains("m8") || low.contains("5/16") {

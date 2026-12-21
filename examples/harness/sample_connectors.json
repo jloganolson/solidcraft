@@ -1,0 +1,44 @@
+{
+  "connectors": [
+    {
+      "id": "deutsch_dt06_4s",
+      "family": "TE Deutsch DT06-4S Sealed 4-Pin Plug",
+      "gender": "plug",
+      "exit_mode": "fixed_axial",
+      "default_plating": "nickel",
+      "min_stub_mm": 12.0,
+      "mating_clearance_mm": 26.0,
+      "wrench_clearance_mm": 0.0,
+      "mating_ids": ["deutsch_dt04_4p"],
+      "crimp_contacts": [
+        {
+          "mpn": "0462-201-16141",
+          "awg_min": 16,
+          "awg_max": 20,
+          "max_od_mm": 3.4,
+          "plating": "nickel"
+        }
+      ]
+    },
+    {
+      "id": "deutsch_dt04_4p",
+      "family": "TE Deutsch DT04-4P Sealed 4-Pin Receptacle",
+      "gender": "receptacle",
+      "exit_mode": "fixed_axial",
+      "default_plating": "nickel",
+      "min_stub_mm": 12.0,
+      "mating_clearance_mm": 26.0,
+      "wrench_clearance_mm": 0.0,
+      "mating_ids": ["deutsch_dt06_4s"],
+      "crimp_contacts": [
+        {
+          "mpn": "0460-202-16141",
+          "awg_min": 16,
+          "awg_max": 20,
+          "max_od_mm": 3.4,
+          "plating": "nickel"
+        }
+      ]
+    }
+  ]
+}

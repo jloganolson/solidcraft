@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use solidcraft_feature_harness::bundle_od::BundleWire;
-use solidcraft_feature_harness::connector_library::{PortExitMode, lookup_connector};
+use solidcraft_feature_harness::connector_library::{PortExitMode, resolve_connector};
 use solidcraft_feature_harness::drc::{is_ring_lug_connector, ring_lug_expected_stud_axis};
 use solidcraft_feature_harness::netlist::{ConnectorMeta, assign_wires_to_segments};
 use solidcraft_feature_harness::spline_graph::{
@@ -350,12 +350,7 @@ fn infer_ring_lug_stud_spec(connector_id: Option<&str>, meta: &ConnectorMeta) ->
     let cid = connector_id.unwrap_or("").to_ascii_lowercase();
     let meta_low = format!("{} {} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or(""), meta.notes).to_ascii_lowercase();
 
-    let is_3_8 = cid.contains("3_8")
-        || cid.contains("3/8")
-        || cid.contains("m10")
-        || meta_low.contains("3/8")
-        || meta_low.contains("m10")
-        || meta_low.contains("6005");
+    let is_3_8 = cid.contains("3_8") || cid.contains("3/8") || cid.contains("m10") || meta_low.contains("3/8") || meta_low.contains("m10");
     let is_m8 = cid.contains("m8") || cid.contains("5_16") || meta_low.contains("m8") || meta_low.contains("5/16");
     let is_m6 = cid.contains("m6") || cid.contains("1_4") || meta_low.contains("m6") || meta_low.contains("1/4");
     let is_m5 = cid.contains("m5") || meta_low.contains("m5");
@@ -447,6 +442,22 @@ fn ring_lug_sleeve_rgb(doc: &Document, refdes: &str, max_r: f64) -> [f32; 3] {
     }
 }
 
+/// Compute effective packed multi-wire conductor radius `(bundle_r_mm, wire_count)` at a port so
+/// multi-wire stacked ring-lug barrels & heat-shrink sleeves enclose ALL terminating conductors cleanly
+/// without any secondary wire peeking out the side of the sleeve taper.
+fn packed_port_wire_radius(radii: &[f64]) -> (f64, usize) {
+    if radii.is_empty() {
+        return (1.2, 0);
+    }
+    if radii.len() == 1 {
+        return (radii[0], 1);
+    }
+    let max_r = radii.iter().copied().fold(0.0_f64, f64::max);
+    let area_r = radii.iter().map(|r| r * r).sum::<f64>().sqrt() * 1.25;
+    let pair_r = if radii.len() == 2 { (radii[0] + radii[1]) * 0.98 } else { area_r };
+    (area_r.max(pair_r).max(max_r + 0.35).clamp(0.5, 6.2), radii.len())
+}
+
 /// Single source of truth for how far a port's 3D hardware solid (ring-lug barrel + heat-shrink
 /// sleeve, rectangular Molex/JST/KF301 housing, barrel plug, or grommet boot) extends along
 /// `exit_dir` from `origin` (mm). Both spline stub generation and 3D hardware builders share this
@@ -460,18 +471,16 @@ fn port_hardware_exit_extent_mm(
 ) -> (f64, bool, bool, bool) {
     let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
     let is_ring = connector_id
-        .as_deref()
-        .and_then(lookup_connector)
-        .is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
-        || is_ring_lug_connector(meta);
+        .and_then(resolve_connector)
+        .map_or_else(|| is_ring_lug_connector(meta), |e| e.exit_mode == PortExitMode::TangentToPad);
     let is_barrel = !is_ring && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
     let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
 
     let extent = if is_ring {
         let stud = infer_ring_lug_stud_spec(connector_id, meta);
-        let eff_wire_r = wire_r.clamp(0.5, 4.5);
+        let eff_wire_r = wire_r.clamp(0.5, 6.2);
         let barrel_start = stud.ring_or + 0.4;
-        let barrel_len = (eff_wire_r * 1.85).clamp(4.0, 7.5);
+        let barrel_len = (eff_wire_r * 1.85).clamp(4.0, 9.0);
         let sleeve_extra = (raw_stub_mm * 0.45).clamp(4.5, 9.5);
         barrel_start + barrel_len + sleeve_extra
     } else if is_rect {
@@ -485,10 +494,10 @@ fn port_hardware_exit_extent_mm(
     (extent, is_ring, is_barrel, is_rect)
 }
 
-/// Build realistic 3-part bolted RingLug hardware:
-/// 1. Flat stamped ring eye + transition tang + metallic crimp barrel (tin-plated copper/silver),
-/// 2. Concentric flat washer + 6-sided hex nut/bolt clamping on top of the ring eye,
-/// 3. Tapered color-coded heat-shrink insulation sleeve colinear with `exit_dir`.
+/// Build realistic 3-part bolted RingLug hardware (supports stacked multi-wire terminals):
+/// 1. Flat stamped ring eye(s) + transition tang + metallic crimp barrel (tin-plated copper/silver),
+/// 2. Concentric flat washer + 6-sided hex nut/bolt clamping on top of the ring-eye stack,
+/// 3. Tapered color-coded heat-shrink insulation sleeve sized to the true packed multi-wire radius.
 #[allow(clippy::too_many_arguments)]
 fn build_ring_lug_hardware(
     doc: &Document,
@@ -500,6 +509,7 @@ fn build_ring_lug_hardware(
     pad_normal: Option<Vec3>,
     stub_length_mm: f64,
     wire_r: f64,
+    wire_count: usize,
 ) -> Vec<(String, Body)> {
     let mut parts: Vec<(String, Body)> = Vec::new();
     let Some(e_dir) = unit_dir(exit_dir) else { return parts };
@@ -521,17 +531,20 @@ fn build_ring_lug_hardware(
     let ring_ir = stud.ring_ir;
     let ring_or = stud.ring_or;
     let tongue_t = stud.tongue_t;
+    let stack_layers = wire_count.clamp(1, 3) as f64;
+    let z_eye_bot = -tongue_t * 0.5;
+    let z_eye_top = z_eye_bot + tongue_t * stack_layers;
 
-    // Only the crimp barrel & heat-shrink insulation sleeve scale with the conductor's actual radius.
-    let eff_wire_r = wire_r.clamp(0.5, 4.5);
-    let barrel_r = (eff_wire_r + 0.45).clamp(1.6, 5.0);
-    let neck_w = (barrel_r * 1.9).clamp(3.4, ring_or * 1.65);
+    // Only the crimp barrel & heat-shrink insulation sleeve scale with the true packed conductor bundle radius.
+    let eff_wire_r = wire_r.clamp(0.5, 6.2);
+    let barrel_r = (eff_wire_r + 0.45).clamp(1.6, 6.6);
+    let neck_w = (barrel_r * 1.9).clamp(3.4, ring_or * 1.85);
     let barrel_start = ring_or + 0.4;
-    let barrel_len = (eff_wire_r * 1.85).clamp(4.0, 7.5);
+    let barrel_len = (eff_wire_r * 1.85).clamp(4.0, 9.0);
 
-    // 1. Flat ring eye + transition tang + metallic crimp barrel (unioned when possible).
+    // 1. Flat ring eye (stacked when >= 2 wires terminate on the same stud) + transition tang + metallic crimp barrel.
     let mut metal_solids = Vec::new();
-    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[annulus_region(ring_or, ring_ir)], -tongue_t * 0.5, tongue_t * 0.5)
+    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[annulus_region(ring_or, ring_ir)], z_eye_bot, z_eye_top)
         && let Some(eye) = v.pop()
     {
         metal_solids.push(eye);
@@ -539,7 +552,7 @@ fn build_ring_lug_hardware(
     let tang_x0 = (ring_or - 1.0).max(ring_ir + 0.35);
     let tang_x1 = barrel_start + 1.0;
     let tang_len = (tang_x1 - tang_x0).max(1.2);
-    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[rect_region_at(0.5 * (tang_x0 + tang_x1), 0.0, tang_len, neck_w)], -tongue_t * 0.5, tongue_t * 0.5)
+    if let Ok(mut v) = kernel::extrude(&tongue_plane, &[rect_region_at(0.5 * (tang_x0 + tang_x1), 0.0, tang_len, neck_w)], z_eye_bot, z_eye_top)
         && let Some(tang) = v.pop()
     {
         metal_solids.push(tang);
@@ -562,12 +575,12 @@ fn build_ring_lug_hardware(
         parts.push((String::new(), lug_body.with_color(lug_color)));
     }
 
-    // 2. Concentric flat washer + 6-sided hex nut/bolt head clamping down on `+stud_n` (exact stud size).
+    // 2. Concentric flat washer + 6-sided hex nut/bolt head clamping down on `+stud_n` atop the lug stack.
     let washer_r = stud.washer_r;
     let washer_h = (tongue_t * 0.65).clamp(0.6, 1.2);
     let hex_r = stud.af / 3.0_f64.sqrt();
     let nut_h = stud.nut_h;
-    let z_base = tongue_t * 0.5;
+    let z_base = z_eye_top;
     let mut fastener_solids = Vec::new();
     if let Ok(mut v) = kernel::extrude(&tongue_plane, &[annulus_region(washer_r, ring_ir * 0.92)], z_base, z_base + washer_h)
         && let Some(washer) = v.pop()
@@ -780,12 +793,12 @@ pub(crate) fn eval_harness_route(
     //     plug, or grommet boot) before any bend can begin. Capped to 42% of the shortest incident
     //     segment chord so short jumpers remain smooth, and stored back in `stub_length_mm` so both
     //     wire splines AND procedural hardware solids stay 100% geometrically locked.
-    let mut pre_port_wire_r: BTreeMap<String, f64> = BTreeMap::new();
+    let mut pre_port_wire_radii: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for rw in &routed_wires {
         let bw = BundleWire { gauge: rw.gauge, insulation: rw.insulation, od_override_mm: rw.od_override_mm, shielded: rw.shielded };
         let wr = (bw.effective_od_mm() * 0.5).max(0.4);
-        pre_port_wire_r.entry(rw.connection.from_refdes.clone()).and_modify(|r| *r = r.max(wr)).or_insert(wr);
-        pre_port_wire_r.entry(rw.connection.to_refdes.clone()).and_modify(|r| *r = r.max(wr)).or_insert(wr);
+        pre_port_wire_radii.entry(rw.connection.from_refdes.clone()).or_default().push(wr);
+        pre_port_wire_radii.entry(rw.connection.to_refdes.clone()).or_default().push(wr);
     }
     let mut node_min_chord: BTreeMap<String, f64> = BTreeMap::new();
     for seg in &spec.segments {
@@ -806,7 +819,7 @@ pub(crate) fn eval_harness_route(
                 .map(|p| p.meta.clone())
                 .or_else(|| doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
                 .unwrap_or_default();
-            let wr = pre_port_wire_r.get(refdes).copied().unwrap_or(1.2);
+            let (wr, _) = pre_port_wire_radii.get(refdes).map_or((1.2, 0), |v| packed_port_wire_radius(v));
             let (hw_exit, _, _, _) = port_hardware_exit_extent_mm(connector_id.as_deref(), &meta, *stub_length_mm, wr);
             let min_chord = node_min_chord.get(&node.id).copied().unwrap_or(100.0);
             let max_safe_stub = (min_chord * 0.44).max(*stub_length_mm);
@@ -1251,13 +1264,13 @@ pub(crate) fn eval_harness_route(
         .map(|mb| (mb.name.clone(), mb.body.clone()))
         .collect();
 
-    // Compute actual attached conductor radius per port refdes so RingLug barrels scale strictly
-    // with the crimped conductor OD (never inflated by outer PET sheathing wall thickness!).
-    let mut port_wire_radius: BTreeMap<String, f64> = BTreeMap::new();
+    // Compute actual attached conductor radii per port refdes so RingLug barrels & sleeves scale
+    // accurately for both single-wire and stacked multi-wire terminals (never inflated by PET sheathing!).
+    let mut port_wire_radii: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for w in &evaluated_wires {
         let wr = (w.od_mm * 0.5).max(0.25);
-        port_wire_radius.entry(w.from_refdes.clone()).and_modify(|r| *r = r.max(wr)).or_insert(wr);
-        port_wire_radius.entry(w.to_refdes.clone()).and_modify(|r| *r = r.max(wr)).or_insert(wr);
+        port_wire_radii.entry(w.from_refdes.clone()).or_default().push(wr);
+        port_wire_radii.entry(w.to_refdes.clone()).or_default().push(wr);
     }
 
     // Emit realistic 3D connector housing silhouettes (rectangular Molex/JST plug, ring lug, barrel plug,
@@ -1277,25 +1290,33 @@ pub(crate) fn eval_harness_route(
             let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
             let is_ring = connector_id
                 .as_deref()
-                .and_then(lookup_connector)
-                .is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
-                || is_ring_lug_connector(&meta);
+                .and_then(resolve_connector)
+                .map_or_else(|| is_ring_lug_connector(&meta), |e| e.exit_mode == PortExitMode::TangentToPad);
             let is_barrel = low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12");
             let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
 
             if is_ring {
-                let lug_wire_r = port_wire_radius.get(refdes).copied().unwrap_or(max_r);
+                let (lug_wire_r, wire_count) = port_wire_radii.get(refdes).map_or((max_r, 1), |v| packed_port_wire_radius(v));
                 let raw_stub = port_raw_stub_mm.get(refdes).copied().unwrap_or(*stub_length_mm);
                 // Keep sleeve end strictly inside the effective straight wire stub (`*stub_length_mm - 0.5`)
-                // so the conductor ALWAYS exits cleanly out the back of the tapered heat-shrink sleeve!
+                // so ALL terminating conductors ALWAYS exit cleanly out the back of the tapered heat-shrink sleeve!
                 let stud = infer_ring_lug_stud_spec(connector_id.as_deref(), &meta);
-                let eff_wr = lug_wire_r.clamp(0.5, 4.5);
-                let barrel_end = stud.ring_or + 0.4 + (eff_wr * 1.85).clamp(4.0, 7.5);
+                let eff_wr = lug_wire_r.clamp(0.5, 6.2);
+                let barrel_end = stud.ring_or + 0.4 + (eff_wr * 1.85).clamp(4.0, 9.0);
                 let max_sleeve_extra = (*stub_length_mm - barrel_end - 0.5).clamp(1.5, 9.5);
                 let clamped_stub_for_sleeve = raw_stub.min(max_sleeve_extra / 0.45);
-                for (suffix, body) in
-                    build_ring_lug_hardware(doc, refdes, connector_id.as_deref(), &meta, node.position, *exit_dir, *pad_normal, clamped_stub_for_sleeve, lug_wire_r)
-                {
+                for (suffix, body) in build_ring_lug_hardware(
+                    doc,
+                    refdes,
+                    connector_id.as_deref(),
+                    &meta,
+                    node.position,
+                    *exit_dir,
+                    *pad_normal,
+                    clamped_stub_for_sleeve,
+                    lug_wire_r,
+                    wire_count,
+                ) {
                     let body_name = format!("{}:port_{refdes}{suffix}", spec.name);
                     st.bodies.retain(|b| b.name != body_name);
                     let mut mb = ModelBody::new(body_name.clone(), body, f.id);

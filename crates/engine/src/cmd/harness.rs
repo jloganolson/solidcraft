@@ -21,7 +21,9 @@ use solidcraft_doc::harness::{
 use solidcraft_doc::{Dir, Expr, FeatureKind, Position};
 use solidcraft_feature_harness::auto_route::{AutoRouteRequest, ObstacleField, auto_route_segment};
 use solidcraft_feature_harness::build_guide::{BuildGuideContext, generate_build_guide_html, generate_build_guide_markdown};
-use solidcraft_feature_harness::connector_library::{CONNECTOR_LIBRARY, PortExitMode, lookup_connector};
+use solidcraft_feature_harness::connector_library::{
+    CustomConnectorSpec, PortExitMode, all_connectors, register_custom_connectors, resolve_connector,
+};
 use solidcraft_feature_harness::drc::{
     ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, EdgeProtectionViolation, FloatingWireViolation, KeepoutZone,
     PortExitViolation, check_dynamic_overstretch, check_keepouts_and_envelope, check_netlist_completeness, is_ring_lug_connector,
@@ -49,11 +51,12 @@ use crate::schema::harness::{
     AutoRoutedSegmentSummary, ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult,
     HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult, HarnessClipsSuggestParams,
     HarnessClipsSuggestResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult, HarnessLibraryListParams,
-    HarnessLibraryListResult, HarnessNailboardExportParams, HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult,
-    HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams,
-    HarnessPortListParams, HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams, HarnessRouteAutoResult, HarnessRouteCreateParams,
-    HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult,
-    HarnessWirevizSyncParams, HarnessWirevizSyncResult, KeepoutZoneParam, SegmentSummary, SuggestedClipStation, WirevizDiffEntry,
+    HarnessLibraryListResult, HarnessLibraryLoadParams, HarnessLibraryLoadResult, HarnessNailboardExportParams, HarnessNailboardExportResult,
+    HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams,
+    HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams,
+    HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteRelaxParams,
+    HarnessRouteRelaxResult, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams,
+    HarnessWirevizSyncResult, KeepoutZoneParam, SegmentSummary, SuggestedClipStation, WirevizDiffEntry,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -69,6 +72,7 @@ const ROUTE_CREATE_CONTRACT: TypedContract<HarnessRouteCreateParams> = TypedCont
 const ROUTE_EDIT_CONTRACT: TypedContract<HarnessRouteEditParams> = TypedContract::new();
 const ROUTE_DELETE_CONTRACT: TypedContract<HarnessRouteDeleteParams> = TypedContract::new();
 const ROUTE_AUTO_CONTRACT: TypedContract<HarnessRouteAutoParams> = TypedContract::new();
+const ROUTE_RELAX_CONTRACT: TypedContract<HarnessRouteRelaxParams> = TypedContract::new();
 const CLIPS_SUGGEST_CONTRACT: TypedContract<HarnessClipsSuggestParams> = TypedContract::new();
 const WIREVIZ_IMPORT_CONTRACT: TypedContract<HarnessWirevizImportParams> = TypedContract::new();
 const WIREVIZ_SYNC_CONTRACT: TypedContract<HarnessWirevizSyncParams> = TypedContract::new();
@@ -79,6 +83,7 @@ const GUIDE_CONTRACT: TypedContract<HarnessGuideExportParams> = TypedContract::n
 const NETLIST_SET_CONTRACT: TypedContract<HarnessNetlistSetParams> = TypedContract::new();
 const NETLIST_GET_CONTRACT: TypedContract<HarnessNetlistGetParams> = TypedContract::new();
 const LIBRARY_LIST_CONTRACT: TypedContract<HarnessLibraryListParams> = TypedContract::new();
+const LIBRARY_LOAD_CONTRACT: TypedContract<HarnessLibraryLoadParams> = TypedContract::new();
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_SWEEP_STEPS: usize = 500;
@@ -141,6 +146,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ROUTE_AUTO_CONTRACT)
         .output(output_schema_for::<HarnessRouteAutoResult>)
         .params("harness?: name|feature_id; segments?: [segment_id]; from?: port_refdes|[x,y,z]; to?: port_refdes|[x,y,z]; via_clips?: [tag]; keep_inside?: [outer_shell_volume_bodies]; keep_inside_bounds?: {name,min,max}; keepout_zones?: [{name,min,max,reason?}]; avoid_bodies?: [body_names]; wall_bodies?: [body_names]; avoid_existing_harnesses?: bool; emi_avoid_mm?: num; smooth_natural?: bool; clearance_mm?: num; bundle_od_mm?: num; grid_step_mm?: num; wall_hug_weight?: num; wall_hug_band_mm?: num; turn_penalty_mm?: num; apply?: bool → {harness, applied, routed_segments, clearance_hits, bend_violations, drc_ok}"),
+    CommandSpec::new("harness.route.relax", "Auto-Clock Lugs & Relax Bend Violations", crate::checked!("harness.route.relax", route_relax))
+        .icon("spline")
+        .contract(&ROUTE_RELAX_CONTRACT)
+        .output(output_schema_for::<HarnessRouteRelaxResult>)
+        .params("harness: name|feature_id; apply?: bool (default true); auto_clock_lugs?: bool (default true); relax_nodes?: bool (default true); max_iterations?: int (default 8); max_node_shift_mm?: num (default 18.0); clearance_mm?: num (default 2.0) → {harness, applied, iterations, bends_before, bends_after, wire_bends_before, wire_bends_after, lugs_clocked, nodes_adjusted, waypoints_adjusted}"),
     CommandSpec::new("harness.clips.suggest", "Suggest / Place Structural P-Clamps", crate::checked!("harness.clips.suggest", clips_suggest))
         .icon("point")
         .contract(&CLIPS_SUGGEST_CONTRACT)
@@ -205,6 +215,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIBRARY_LIST_CONTRACT)
         .output(output_schema_for::<HarnessLibraryListResult>)
         .params("filter?: string; part_ports_path?: path to PORTS.json/kicad_ports.json → {connectors: [...], part_ports?}"),
+    CommandSpec::new("harness.library.load", "Load Custom Project Connector Catalog", crate::checked!("harness.library.load", library_load))
+        .icon("import")
+        .noundo()
+        .contract(&LIBRARY_LOAD_CONTRACT)
+        .output(output_schema_for::<HarnessLibraryLoadResult>)
+        .params("path?: path to connectors.json; connectors?: [{id, family, gender, exit_mode?, default_plating?, min_stub_mm?, mating_clearance_mm?, wrench_clearance_mm?, mating_ids?, crimp_contacts: [...]}]; replace?: bool → {loaded, total_custom, total_connectors, ids}"),
 ];
 
 // ============================================================================
@@ -702,16 +718,16 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
 
     let connector_id = match req.connector_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(cid) => {
-            let entry = lookup_connector(cid)
+            let entry = resolve_connector(cid)
                 .ok_or_else(|| bad(cmd, format!("unknown `connector_id` `{cid}` — call `harness.library.list` to see valid library IDs")))?;
-            Some(entry.id.to_string())
+            Some(entry.id)
         }
         None => None,
     };
-    let lib_entry = connector_id.as_deref().and_then(lookup_connector);
+    let lib_entry = connector_id.as_deref().and_then(resolve_connector);
 
     let stub_length = match &req.stub_length {
-        None | Some(Value::Null) => match lib_entry {
+        None | Some(Value::Null) => match lib_entry.as_ref() {
             Some(e) => Expr::new(format!("{} mm", e.min_stub_mm)),
             None => Expr::new("12 mm"),
         },
@@ -722,16 +738,16 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => parse_expr_val(cmd, "internal_length", v)?,
     };
     let mating_clearance = match &req.mating_clearance {
-        None | Some(Value::Null) => lib_entry.filter(|e| e.mating_clearance_mm > 0.0).map(|e| Expr::new(format!("{} mm", e.mating_clearance_mm))),
+        None | Some(Value::Null) => lib_entry.as_ref().filter(|e| e.mating_clearance_mm > 0.0).map(|e| Expr::new(format!("{} mm", e.mating_clearance_mm))),
         Some(v) => Some(parse_expr_val(cmd, "mating_clearance", v)?),
     };
     let mut meta = ConnectorMeta::default();
     if let Some(ref mp) = req.meta {
         apply_meta_param(&mut meta, mp);
     }
-    if let Some(e) = lib_entry {
+    if let Some(ref e) = lib_entry {
         if meta.connector_type.is_empty() {
-            meta.connector_type = e.family.to_string();
+            meta.connector_type = e.family.clone();
         }
         if meta.plating.is_none() {
             meta.plating = Some(e.default_plating);
@@ -767,7 +783,7 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref mp) = req.meta {
             apply_meta_param(&mut entry.meta, mp);
         }
-        if let Some(e) = lib_entry {
+        if let Some(ref e) = lib_entry {
             if entry.meta.connector_type.is_empty() {
                 entry.meta.connector_type = e.family.to_string();
             }
@@ -840,14 +856,14 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
             if trimmed.is_empty() {
                 Some(None)
             } else {
-                let e = lookup_connector(trimmed)
+                let e = resolve_connector(trimmed)
                     .ok_or_else(|| bad(cmd, format!("unknown `connector_id` `{trimmed}` — call `harness.library.list` to see valid library IDs")))?;
-                Some(Some(e.id.to_string()))
+                Some(Some(e.id))
             }
         }
         Some(_) => return Err(bad(cmd, "`connector_id` must be a string or null")),
     };
-    let lib_entry = new_connector_id.as_ref().and_then(|opt| opt.as_deref()).and_then(lookup_connector);
+    let lib_entry = new_connector_id.as_ref().and_then(|opt| opt.as_deref()).and_then(resolve_connector);
 
     let updated_refdes = {
         let feat = s.doc_mut().feature_mut(fid).ok_or_else(|| bad(cmd, format!("unknown feature {fid}")))?;
@@ -889,7 +905,7 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref mp) = req.meta {
             apply_meta_param(&mut spec.meta, mp);
         }
-        if let Some(e) = lib_entry {
+        if let Some(ref e) = lib_entry {
             if spec.meta.connector_type.is_empty() {
                 spec.meta.connector_type = e.family.to_string();
             }
@@ -915,7 +931,7 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref mp) = req.meta {
             apply_meta_param(&mut entry.meta, mp);
         }
-        if let Some(e) = lib_entry {
+        if let Some(ref e) = lib_entry {
             if entry.meta.connector_type.is_empty() {
                 entry.meta.connector_type = e.family.to_string();
             }
@@ -2997,12 +3013,14 @@ fn check_port_direction_and_access(
             .map(|p| p.meta.clone())
             .or_else(|| s.doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
             .unwrap_or_default();
-        let lib_entry = connector_id.as_deref().and_then(lookup_connector);
-        let is_ring = lib_entry.is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad) || is_ring_lug_connector(&meta);
+        let lib_entry = connector_id.as_deref().and_then(resolve_connector);
+        let is_ring = lib_entry
+            .as_ref()
+            .map_or_else(|| is_ring_lug_connector(&meta), |e| e.exit_mode == PortExitMode::TangentToPad);
         if is_ring && !seg_solids.is_empty() {
             let stud_axis = pad_normal.and_then(unit_dir).or_else(|| ring_lug_expected_stud_axis(&meta));
             if let Some(sa) = stud_axis {
-                let wrench_reach = lib_entry.map_or(24.0, |e| e.wrench_clearance_mm.max(20.0));
+                let wrench_reach = lib_entry.as_ref().map_or(24.0, |e| e.wrench_clearance_mm.max(20.0));
                 let probe_r = 4.0_f64;
                 let mut d = 10.0_f64;
                 'wrench: while d <= wrench_reach + 1e-6 {
@@ -3044,7 +3062,7 @@ fn check_port_direction_and_access(
         //    WAGO, DC Barrel, Inline Fuses, Motor exits):
         //    - RingLug: ring eye bottom seating face (4 perimeter points around the stud shaft) must
         //      seat flush (`<= 1.0 mm`) on an actual solid terminal pad — catches floating nuts/washers
-        //      perched up on a threaded stud shaft (e.g., 1.5 mm above a Kilovac copper shoulder).
+        //      perched up on a threaded stud shaft (e.g. 1.5 mm above a contactor copper shoulder).
         //    - All other ports: port mating origin (or 1.5 mm inward along `-exit_dir`) must touch a
         //      real solid body (`<= 2.5 mm`) — catches floating Molex/JST/XT60/fuse plugs in mid-air.
         if !solids.is_empty() {
@@ -3082,7 +3100,7 @@ fn check_port_direction_and_access(
                 let side_u = stud_n.cross(dir).normalized().unwrap_or(Vec3::X);
                 // Nominal ring-eye mid-radius & tongue half-thickness (M4..3/8" range).
                 let meta_low = format!("{} {} {}", connector_id.as_deref().unwrap_or(""), meta.connector_type, meta.mpn).to_ascii_lowercase();
-                let (r_seat, half_t) = if meta_low.contains("3/8") || meta_low.contains("3_8") || meta_low.contains("6005") {
+                let (r_seat, half_t) = if meta_low.contains("3/8") || meta_low.contains("3_8") {
                     (6.8, 0.85)
                 } else if meta_low.contains("m8") || meta_low.contains("5/16") {
                     (5.6, 0.75)
@@ -3156,13 +3174,82 @@ fn check_port_direction_and_access(
                             node.position.x, node.position.y, node.position.z
                         ),
                     });
+                } else {
+                    // 3b. Universal Planar Face-Normal Alignment Check (non-RingLug ports):
+                    //     When a port sits directly on a flat planar housing/bulkhead face (`<= 1.2 mm`),
+                    //     its `exit_dir` must align with the face's outward normal (`<= 12°`) rather than
+                    //     stabbing out at a skewed diagonal (`12° < angle < 78°`). Right-angle PCB edge
+                    //     headers sitting on a horizontal board face while exiting horizontally (`~90°`,
+                    //     `>= 78°`) are intentionally exempt so zero false positives occur.
+                    let mut best_face: Option<(f64, &solidcraft_kernel::Body, usize)> = None;
+                    for &(_, body, bb) in &solids {
+                        let reach = 1.2_f64;
+                        let q = node.position;
+                        if q.x < bb.min.x - reach
+                            || q.x > bb.max.x + reach
+                            || q.y < bb.min.y - reach
+                            || q.y > bb.max.y + reach
+                            || q.z < bb.min.z - reach
+                            || q.z > bb.max.z + reach
+                        {
+                            continue;
+                        }
+                        if let Some((dist, fidx)) = body.face_and_dist_at(q, reach)
+                            && best_face.as_ref().is_none_or(|b| dist < b.0)
+                        {
+                            best_face = Some((dist, body, fidx));
+                        }
+                    }
+                    if let Some((_, fbody, fidx)) = best_face
+                        && let Ok(Some(n0_raw)) = fbody.face_normal_at(fidx, node.position)
+                        && let Some(n0) = n0_raw.normalized()
+                    {
+                        // Confirm the seating face is genuinely planar (not a curved fillet or cylindrical bore)
+                        // by comparing normals at two tangent offsets (`±0.8 mm`).
+                        let t1 = if n0.z.abs() < 0.9 { n0.cross(Vec3::Z) } else { n0.cross(Vec3::X) }.normalized().unwrap_or(Vec3::X);
+                        let t2 = n0.cross(t1).normalized().unwrap_or(Vec3::Y);
+                        let planar = fbody
+                            .face_normal_at(fidx, node.position + t1 * 0.8)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.normalized())
+                            .is_some_and(|n1| n1.dot(n0) > 0.999)
+                            && fbody
+                                .face_normal_at(fidx, node.position + t2 * 0.8)
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.normalized())
+                                .is_some_and(|n2| n2.dot(n0) > 0.999);
+                        if planar {
+                            let dot = dir.dot(n0).clamp(-1.0, 1.0);
+                            if dot > 0.0 {
+                                let angle_deg = dot.acos().to_degrees();
+                                if angle_deg > 12.0 && angle_deg < 78.0 {
+                                    violations.push(PortExitViolation {
+                                        refdes: refdes.clone(),
+                                        segment_id: seg_id.clone(),
+                                        pose: pose_label.map(str::to_string),
+                                        kind: "port_exit_not_face_normal".into(),
+                                        actual_mm: 0.0,
+                                        required_mm: 12.0,
+                                        turn_angle_deg: Some(angle_deg),
+                                        point: [node.position.x, node.position.y, node.position.z],
+                                        message: format!(
+                                            "port `{refdes}` exit_dir [{:.2}, {:.2}, {:.2}] is skewed {angle_deg:.1}° off its planar mounting face outward normal [{:.2}, {:.2}, {:.2}] (max 12.0°) — align `exit_dir` with the face normal",
+                                            dir.x, dir.y, dir.z, n0.x, n0.y, n0.z
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
         // 4. Universal Wire-vs-Own-Hardware Straight Exit Check (ALL port families):
         //    Verify every incident segment stays collinear with `exit_dir` across the port's
-        //    straight hardware exit zone (<= 10° angular deviation at `0.85 * stub_length_mm`),
+        //    straight hardware exit zone (<= 12.0° angular deviation at `0.85 * stub_length_mm`),
         //    so no wire can bend early inside a Molex/JST/KF301 housing, barrel plug, grommet,
         //    or ring-lug heat-shrink sleeve.
         if *stub_length_mm >= 3.0 {
@@ -3923,7 +4010,7 @@ fn guide_export(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 // ============================================================================
-// Standard Connector & Part-Side Port Library (`harness.library.list`)
+// Standard & Custom Connector Library (`harness.library.{list, load}`)
 // ============================================================================
 
 fn library_list(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -3931,8 +4018,8 @@ fn library_list(_s: &mut Session, p: &Value) -> Result<Value> {
     let req: HarnessLibraryListParams = crate::schema::read(cmd, p)?;
     let filter_low = req.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
 
-    let connectors: Vec<Value> = CONNECTOR_LIBRARY
-        .iter()
+    let connectors: Vec<Value> = all_connectors()
+        .into_iter()
         .filter(|entry| {
             filter_low.as_ref().is_none_or(|f| entry.id.to_ascii_lowercase().contains(f) || entry.family.to_ascii_lowercase().contains(f))
         })
@@ -3952,6 +4039,601 @@ fn library_list(_s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     serde_json::to_value(HarnessLibraryListResult { connectors, part_ports }).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+fn library_load(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.library.load";
+    let req: HarnessLibraryLoadParams = crate::schema::read(cmd, p)?;
+    let mut specs: Vec<CustomConnectorSpec> = Vec::new();
+
+    if let Some(ref path) = req.path {
+        if path.trim().is_empty() || path.len() > MAX_PATH_BYTES {
+            return Err(bad(cmd, "`path` must be a valid JSON file path"));
+        }
+        solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+        let text = solidcraft_io::vfs::read_to_string(path, MAX_WIREVIZ_BYTES).map_err(|e| bad(cmd, format!("reading `{path}`: {e}")))?;
+        let parsed: Value = serde_json::from_str(&text).map_err(|e| bad(cmd, format!("parsing `{path}` as JSON: {e}")))?;
+        let arr = if let Some(a) = parsed.as_array() {
+            a.clone()
+        } else if let Some(a) = parsed.get("connectors").and_then(Value::as_array) {
+            a.clone()
+        } else {
+            return Err(bad(cmd, format!("`{path}` must contain a JSON array or `{{\"connectors\": [...]}}`")));
+        };
+        for item in arr {
+            let spec: CustomConnectorSpec = serde_json::from_value(item).map_err(|e| bad(cmd, format!("invalid connector spec in `{path}`: {e}")))?;
+            specs.push(spec);
+        }
+    }
+    if let Some(inline) = req.connectors {
+        for item in inline {
+            let spec: CustomConnectorSpec = serde_json::from_value(item).map_err(|e| bad(cmd, format!("invalid inline connector spec: {e}")))?;
+            specs.push(spec);
+        }
+    }
+    if specs.is_empty() && req.replace != Some(true) {
+        return Err(bad(cmd, "supply `path` and/or `connectors` (or set `replace: true` to clear custom connectors)"));
+    }
+
+    let (loaded, total_custom, ids) = register_custom_connectors(specs, req.replace.unwrap_or(false))
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    let total_connectors = all_connectors().len();
+    serde_json::to_value(HarnessLibraryLoadResult { loaded, total_custom, total_connectors, ids })
+        .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+// ============================================================================
+// Deterministic Route Relaxation & Ring-Lug Auto-Clocking (`harness.route.relax`)
+// ============================================================================
+
+fn evaluate_route_bend_score(s: &mut Session, fid: u64) -> Result<(usize, usize, f64, Vec<solidcraft_feature_harness::drc::BendViolation>)> {
+    let ws = s.world_state()?;
+    let route = ws.harness_routes.get(&fid).ok_or_else(|| bad("harness.route.relax", "harness route did not evaluate"))?;
+    let opts = DrcOptions {
+        check_bend_radius: true,
+        check_clip_fill: false,
+        check_strain_relief: false,
+        check_plating_parity: false,
+        check_mates: false,
+        check_port_exit: false,
+        check_unsupported_spans: false,
+        check_emi: false,
+        ..DrcOptions::default()
+    };
+    let rep = run_drc(&route.segments, &route.nodes, &s.doc.harness_netlist, opts, None);
+    let wire_bends = check_individual_wire_bends(&route.wires, None);
+    let seg_cnt = rep.bend_violations.len();
+    let wire_cnt = wire_bends.len();
+    let mut all = rep.bend_violations;
+    all.extend(wire_bends);
+    let worst_margin = all.iter().map(|v| v.actual_radius_mm - v.required_radius_mm).fold(0.0_f64, f64::min);
+    Ok((seg_cnt, wire_cnt, worst_margin, all))
+}
+
+fn route_relax(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "harness.route.relax";
+    let req: HarnessRouteRelaxParams = crate::schema::read(cmd, p)?;
+    let fid = find_route_feature_id(s, cmd, &req.harness)?;
+    let apply = req.apply.unwrap_or(true);
+    let auto_clock = req.auto_clock_lugs.unwrap_or(true);
+    let relax_nodes = req.relax_nodes.unwrap_or(true);
+    let max_iters = req.max_iterations.unwrap_or(8).clamp(1, 25);
+    let max_shift = req.max_node_shift_mm.filter(|x| x.is_finite()).unwrap_or(18.0).clamp(0.0, 80.0);
+    let clearance_mm = req.clearance_mm.filter(|x| x.is_finite()).unwrap_or(2.0).clamp(0.0, 20.0);
+
+    // Snapshot original route + all port specs so `apply: false` cleanly restores exact document state.
+    let orig_route_spec = s
+        .doc
+        .features
+        .iter()
+        .find(|f| f.id == fid)
+        .and_then(|f| match &f.kind {
+            FeatureKind::HarnessRoute { spec } => Some(spec.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| bad(cmd, "harness route feature not found"))?;
+    let harness_name = orig_route_spec.name.clone();
+    let orig_ports: Vec<(u64, Box<HarnessPortSpec>)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::HarnessPort { spec } => Some((f.id, spec.clone())),
+            _ => None,
+        })
+        .collect();
+
+    // Snapshot original branch node & waypoint coordinates so total displacement stays bounded by `max_shift`.
+    let mut orig_node_pos: BTreeMap<String, Vec3> = BTreeMap::new();
+    let mut orig_seg_wps: BTreeMap<String, Vec<Vec3>> = BTreeMap::new();
+    {
+        let ws = s.world_state()?;
+        let route = ws.harness_routes.get(&fid).ok_or_else(|| bad(cmd, "harness route did not evaluate"))?;
+        for (nid, node) in &route.nodes {
+            orig_node_pos.insert(nid.clone(), node.position);
+        }
+        for seg in &orig_route_spec.segments {
+            let pts: Vec<Vec3> = seg
+                .waypoints
+                .iter()
+                .filter_map(|wp| match wp {
+                    RoutePoint::Position { pos } => Some(pos.0),
+                    RoutePoint::Geo { .. } => None,
+                })
+                .collect();
+            orig_seg_wps.insert(seg.id.clone(), pts);
+        }
+    }
+
+    // Collect non-harness solid bodies for fast B-Rep obstacle checks while shifting waypoints/branches.
+    let static_solids: Vec<(solidcraft_kernel::Body, solidcraft_geom::Aabb3)> = {
+        let ws = s.world_state()?;
+        let mut harness_bodies: BTreeSet<&str> = BTreeSet::new();
+        for r in ws.harness_routes.values() {
+            for b in &r.bodies {
+                harness_bodies.insert(b.as_str());
+            }
+        }
+        ws.bodies
+            .iter()
+            .filter(|mb| !harness_bodies.contains(mb.name.as_str()) && !mb.body.is_mesh())
+            .filter_map(|mb| {
+                let bb = mb.body.exact_bounds().ok()?;
+                if bb.min.is_finite() && bb.max.is_finite() && !bb.is_empty() { Some((mb.body.clone(), bb)) } else { None }
+            })
+            .collect()
+    };
+    let point_is_clear = |q: Vec3, req_clr: f64| -> bool {
+        for (body, bb) in &static_solids {
+            if q.x < bb.min.x - req_clr
+                || q.x > bb.max.x + req_clr
+                || q.y < bb.min.y - req_clr
+                || q.y > bb.max.y + req_clr
+                || q.z < bb.min.z - req_clr
+                || q.z > bb.max.z + req_clr
+            {
+                continue;
+            }
+            if body.contains(q) {
+                return false;
+            }
+            if req_clr > 0.0 && body.face_and_dist_at(q, req_clr).is_some() {
+                return false;
+            }
+        }
+        true
+    };
+
+    let (bends_before, wire_bends_before, mut cur_worst_margin, _) = evaluate_route_bend_score(s, fid)?;
+    let mut cur_seg_bends = bends_before;
+    let mut cur_wire_bends = wire_bends_before;
+    let mut lugs_clocked: Vec<Value> = Vec::new();
+    let mut nodes_adjusted_map: BTreeMap<String, (Vec3, Vec3, bool)> = BTreeMap::new();
+    let mut waypoints_adjusted_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    // Phase 1: Auto-Clock TangentToPad (RingLug) ports perpendicular to `pad_normal` toward their first branch/clip.
+    if auto_clock {
+        let lug_candidates: Vec<(String, Vec3, Vec3, Vec3)> = {
+            let ws = s.world_state()?;
+            let route = ws.harness_routes.get(&fid).ok_or_else(|| bad(cmd, "harness route did not evaluate"))?;
+            let mut out = Vec::new();
+            for node in route.nodes.values() {
+                let ResolvedNodeKind::Port { refdes, exit_dir, connector_id, pad_normal, .. } = &node.kind else { continue };
+                let meta = ws
+                    .harness_ports
+                    .values()
+                    .find(|p| p.refdes == *refdes)
+                    .map(|p| p.meta.clone())
+                    .or_else(|| s.doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
+                    .unwrap_or_default();
+                let is_ring = connector_id
+                    .as_deref()
+                    .and_then(resolve_connector)
+                    .map_or_else(|| is_ring_lug_connector(&meta), |e| e.exit_mode == PortExitMode::TangentToPad);
+                if !is_ring {
+                    continue;
+                }
+                let Some(cur_dir) = unit_dir(*exit_dir) else { continue };
+                let pn = pad_normal
+                    .and_then(unit_dir)
+                    .or_else(|| ring_lug_expected_stud_axis(&meta))
+                    .unwrap_or(Vec3::Z);
+                // Compute average vector toward the first clip/waypoint/opposite node on incident segments.
+                let mut target_sum = Vec3::ZERO;
+                let mut count = 0_usize;
+                for seg in &route.segments {
+                    let target_pt = if seg.from_node == node.id {
+                        seg.clip_stations
+                            .first()
+                            .and_then(|cs| ws.harness_clips.values().find(|c| c.tag == cs.tag).map(|c| c.world_origin))
+                            .or_else(|| route.nodes.get(&seg.to_node).map(|n| n.position))
+                    } else if seg.to_node == node.id {
+                        seg.clip_stations
+                            .last()
+                            .and_then(|cs| ws.harness_clips.values().find(|c| c.tag == cs.tag).map(|c| c.world_origin))
+                            .or_else(|| route.nodes.get(&seg.from_node).map(|n| n.position))
+                    } else {
+                        None
+                    };
+                    if let Some(tp) = target_pt {
+                        target_sum = target_sum + (tp - node.position);
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                let avg_vec = target_sum * (1.0 / (count as f64));
+                let proj = avg_vec - pn * avg_vec.dot(pn);
+                let Some(cand_dir) = proj.normalized() else { continue };
+                let ang_deg = cur_dir.dot(cand_dir).clamp(-1.0, 1.0).acos().to_degrees();
+                if ang_deg > 5.0 {
+                    // Reject directions that shoot directly into a solid wall outside the lug eye (10..18 mm).
+                    let clear_exit = [10.0_f64, 15.0, 20.0].iter().all(|&d| point_is_clear(node.position + cand_dir * d, 0.25));
+                    if clear_exit {
+                        out.push((refdes.clone(), cur_dir, cand_dir, pn));
+                    }
+                }
+            }
+            out
+        };
+
+        for (refdes, old_dir, new_dir, pn) in lug_candidates {
+            let Some(pfid) = s.doc.features.iter().find_map(|f| match &f.kind {
+                FeatureKind::HarnessPort { spec } if spec.refdes == refdes => Some(f.id),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let prev_port = s.doc.features.iter().find(|f| f.id == pfid).and_then(|f| match &f.kind {
+                FeatureKind::HarnessPort { spec } => Some(spec.clone()),
+                _ => None,
+            });
+            let Some(prev_spec) = prev_port else { continue };
+            let was_non_tangent = old_dir.dot(pn).abs() > 0.174;
+            let ang_deg = old_dir.dot(new_dir).clamp(-1.0, 1.0).acos().to_degrees();
+            let new_dir_spec = parse_dir_val(cmd, "exit_dir", &json!([new_dir.x, new_dir.y, new_dir.z]))?;
+            if let Some(feat) = s.doc_mut().feature_mut(pfid)
+                && let FeatureKind::HarnessPort { spec } = &mut feat.kind
+            {
+                spec.exit_dir = Some(new_dir_spec);
+                spec.flip_exit = false;
+            }
+            s.refresh();
+            let Ok((sb, wb, margin, _)) = evaluate_route_bend_score(s, fid) else {
+                if let Some(feat) = s.doc_mut().feature_mut(pfid)
+                    && let FeatureKind::HarnessPort { spec } = &mut feat.kind
+                {
+                    *spec = prev_spec;
+                }
+                s.refresh();
+                continue;
+            };
+            let improved = was_non_tangent
+                || (sb + wb < cur_seg_bends + cur_wire_bends)
+                || (sb + wb == cur_seg_bends + cur_wire_bends && margin > cur_worst_margin + 0.25)
+                || (ang_deg >= 15.0 && sb + wb <= cur_seg_bends + cur_wire_bends && margin >= cur_worst_margin - 0.5);
+            if improved {
+                cur_seg_bends = sb;
+                cur_wire_bends = wb;
+                cur_worst_margin = margin;
+                lugs_clocked.push(json!({
+                    "refdes": refdes,
+                    "old_exit_dir": [old_dir.x, old_dir.y, old_dir.z],
+                    "new_exit_dir": [new_dir.x, new_dir.y, new_dir.z],
+                    "angle_change_deg": (ang_deg * 10.0).round() / 10.0,
+                }));
+            } else {
+                if let Some(feat) = s.doc_mut().feature_mut(pfid)
+                    && let FeatureKind::HarnessPort { spec } = &mut feat.kind
+                {
+                    *spec = prev_spec;
+                }
+                s.refresh();
+            }
+        }
+    }
+
+    // Phase 2: Iterative greedy bend-violation relaxation (waypoints + branch tangents + branch node pull-back).
+    let mut iterations = 0_usize;
+    if relax_nodes {
+        for iter_idx in 1..=max_iters {
+            if cur_seg_bends + cur_wire_bends == 0 {
+                break;
+            }
+            iterations = iter_idx;
+            let mut made_progress = false;
+
+            let (_, _, _, viols) = evaluate_route_bend_score(s, fid)?;
+            let bad_seg_ids: BTreeSet<String> = viols.iter().map(|v| v.segment_id.clone()).collect();
+            if bad_seg_ids.is_empty() {
+                break;
+            }
+
+            // 2a. Waypoint de-kinking (prune waypoints crowding a port stub + Laplacian pull toward chord).
+            let wp_candidates: Vec<(String, Vec<Vec3>)> = {
+                let ws = s.world_state()?;
+                let route = ws.harness_routes.get(&fid).ok_or_else(|| bad(cmd, "harness route did not evaluate"))?;
+                let cur_spec = s.doc.features.iter().find(|f| f.id == fid).and_then(|f| match &f.kind {
+                    FeatureKind::HarnessRoute { spec } => Some(spec.clone()),
+                    _ => None,
+                });
+                let Some(spec) = cur_spec else { break };
+                let mut out = Vec::new();
+                for seg_spec in &spec.segments {
+                    if !bad_seg_ids.contains(&seg_spec.id) || seg_spec.waypoints.is_empty() {
+                        continue;
+                    }
+                    let Some(from_n) = route.nodes.get(&seg_spec.from) else { continue };
+                    let Some(to_n) = route.nodes.get(&seg_spec.to) else { continue };
+                    let from_stub = match &from_n.kind {
+                        ResolvedNodeKind::Port { stub_length_mm, .. } => *stub_length_mm,
+                        _ => 0.0,
+                    };
+                    let to_stub = match &to_n.kind {
+                        ResolvedNodeKind::Port { stub_length_mm, .. } => *stub_length_mm,
+                        _ => 0.0,
+                    };
+                    let mut pts: Vec<Vec3> = seg_spec
+                        .waypoints
+                        .iter()
+                        .filter_map(|w| match w {
+                            RoutePoint::Position { pos } => Some(pos.0),
+                            RoutePoint::Geo { .. } => None,
+                        })
+                        .collect();
+                    if pts.len() != seg_spec.waypoints.len() {
+                        continue;
+                    }
+                    // Drop waypoints sitting dangerously close to a port exit stub.
+                    pts.retain(|p| {
+                        let ok_from = from_stub <= 0.1 || p.distance(from_n.position) > (from_stub * 1.25).max(12.0);
+                        let ok_to = to_stub <= 0.1 || p.distance(to_n.position) > (to_stub * 1.25).max(12.0);
+                        ok_from && ok_to
+                    });
+                    // Apply one Laplacian relaxation step toward neighbors (clamped to `max_shift`).
+                    let orig_wps = orig_seg_wps.get(&seg_spec.id);
+                    // Candidate 1: drop waypoints crowding a port stub + Laplacian smooth remaining waypoints.
+                    let mut relaxed = pts.clone();
+                    for i in 0..pts.len() {
+                        let prev = if i == 0 { from_n.position } else { pts[i - 1] };
+                        let next = if i + 1 == pts.len() { to_n.position } else { pts[i + 1] };
+                        let mut cand = pts[i] * 0.55 + prev * 0.225 + next * 0.225;
+                        if let Some(orig) = orig_wps.and_then(|v| v.get(i)).copied() {
+                            let delta = cand - orig;
+                            let dlen = delta.length();
+                            if dlen > max_shift && dlen > 1e-6 {
+                                cand = orig + delta * (max_shift / dlen);
+                            }
+                        }
+                        if point_is_clear(cand, clearance_mm) {
+                            relaxed[i] = cand;
+                        }
+                    }
+                    out.push((seg_spec.id.clone(), relaxed));
+                    // Candidate 2: if a kinked waypoint can be pruned while keeping the chord clear of solids, test pruning it too!
+                    for drop_idx in 0..pts.len() {
+                        let prev = if drop_idx == 0 { from_n.position } else { pts[drop_idx - 1] };
+                        let next = if drop_idx + 1 == pts.len() { to_n.position } else { pts[drop_idx + 1] };
+                        let chord_clear = [0.2_f64, 0.4, 0.6, 0.8]
+                            .iter()
+                            .all(|&t| point_is_clear(prev + (next - prev) * t, clearance_mm));
+                        if chord_clear {
+                            let mut pruned = pts.clone();
+                            pruned.remove(drop_idx);
+                            out.push((seg_spec.id.clone(), pruned));
+                        }
+                    }
+                }
+                out
+            };
+
+            for (seg_id, new_wps) in wp_candidates {
+                let prev_spec = s.doc.features.iter().find(|f| f.id == fid).and_then(|f| match &f.kind {
+                    FeatureKind::HarnessRoute { spec } => Some(spec.clone()),
+                    _ => None,
+                });
+                let Some(prev_spec) = prev_spec else { continue };
+                let prev_len = prev_spec.segments.iter().find(|sg| sg.id == seg_id).map_or(0, |sg| sg.waypoints.len());
+                if let Some(feat) = s.doc_mut().feature_mut(fid)
+                    && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+                    && let Some(sg) = spec.segments.iter_mut().find(|sg| sg.id == seg_id)
+                {
+                    sg.waypoints = new_wps.iter().map(|&p| RoutePoint::Position { pos: Position(p) }).collect();
+                }
+                s.refresh();
+                let Ok((sb, wb, margin, _)) = evaluate_route_bend_score(s, fid) else {
+                    if let Some(feat) = s.doc_mut().feature_mut(fid)
+                        && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+                    {
+                        *spec = prev_spec;
+                    }
+                    s.refresh();
+                    continue;
+                };
+                if (sb + wb < cur_seg_bends + cur_wire_bends) || (sb + wb == cur_seg_bends + cur_wire_bends && margin > cur_worst_margin + 0.15) {
+                    cur_seg_bends = sb;
+                    cur_wire_bends = wb;
+                    cur_worst_margin = margin;
+                    let orig_len = orig_seg_wps.get(&seg_id).map_or(prev_len, Vec::len);
+                    waypoints_adjusted_map.insert(seg_id, (orig_len, new_wps.len()));
+                    made_progress = true;
+                } else {
+                    if let Some(feat) = s.doc_mut().feature_mut(fid)
+                        && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+                    {
+                        *spec = prev_spec;
+                    }
+                    s.refresh();
+                }
+            }
+
+            if cur_seg_bends + cur_wire_bends == 0 {
+                break;
+            }
+
+            // 2b. Branch node tangent alignment & gentle pull-back along violating port exit rays.
+            let branch_moves: Vec<(String, Vec3, Option<Vec3>)> = {
+                let ws = s.world_state()?;
+                let route = ws.harness_routes.get(&fid).ok_or_else(|| bad(cmd, "harness route did not evaluate"))?;
+                let cur_spec = s.doc.features.iter().find(|f| f.id == fid).and_then(|f| match &f.kind {
+                    FeatureKind::HarnessRoute { spec } => Some(spec.clone()),
+                    _ => None,
+                });
+                let Some(spec) = cur_spec else { break };
+                let mut out = Vec::new();
+                for n_spec in &spec.nodes {
+                    if !matches!(n_spec.kind, RouteNodeKind::Branch { .. }) {
+                        continue;
+                    }
+                    let incident: Vec<&solidcraft_feature_harness::spline_graph::EvaluatedSegment> =
+                        route.segments.iter().filter(|sg| sg.from_node == n_spec.id || sg.to_node == n_spec.id).collect();
+                    if !incident.iter().any(|sg| bad_seg_ids.contains(&sg.id)) {
+                        continue;
+                    }
+                    let Some(cur_node) = route.nodes.get(&n_spec.id) else { continue };
+                    let Some(orig_pos) = orig_node_pos.get(&n_spec.id).copied() else { continue };
+
+                    // Compute smooth tangent & gentle pull-back away from tight violating port exits.
+                    let mut shift = Vec3::ZERO;
+                    let mut tan_acc = Vec3::ZERO;
+                    for sg in &incident {
+                        let is_bad = bad_seg_ids.contains(&sg.id);
+                        let other_id = if sg.from_node == n_spec.id { &sg.to_node } else { &sg.from_node };
+                        let Some(other) = route.nodes.get(other_id) else { continue };
+                        let chord = other.position - cur_node.position;
+                        if let Some(cu) = chord.normalized() {
+                            let w = if is_bad { 2.0 } else { 1.0 };
+                            if sg.to_node == n_spec.id {
+                                tan_acc = tan_acc - cu * w;
+                            } else {
+                                tan_acc = tan_acc + cu * w;
+                            }
+                        }
+                        if is_bad
+                            && let ResolvedNodeKind::Port { exit_dir, stub_length_mm, .. } = &other.kind
+                            && let Some(ed) = unit_dir(*exit_dir)
+                        {
+                            // Pull branch gently along the port's exit ray to open up the turning radius.
+                            let rel = cur_node.position - other.position;
+                            let along = rel.dot(ed).max(*stub_length_mm + 16.0);
+                            let ray_pt = other.position + ed * (along + 4.5);
+                            shift = shift + (ray_pt - cur_node.position) * 0.35 + ed * 2.5;
+                        }
+                    }
+                    let mut cand_pos = cur_node.position + shift;
+                    let total_delta = cand_pos - orig_pos;
+                    let td_len = total_delta.length();
+                    if td_len > max_shift && td_len > 1e-6 {
+                        cand_pos = orig_pos + total_delta * (max_shift / td_len);
+                    }
+                    if !point_is_clear(cand_pos, clearance_mm) {
+                        cand_pos = cur_node.position;
+                    }
+                    let new_tan = tan_acc.normalized();
+                    if cand_pos.distance(cur_node.position) > 0.25 || new_tan.is_some() {
+                        out.push((n_spec.id.clone(), cand_pos, new_tan));
+                    }
+                }
+                out
+            };
+
+            for (nid, cand_pos, cand_tan) in branch_moves {
+                let prev_spec = s.doc.features.iter().find(|f| f.id == fid).and_then(|f| match &f.kind {
+                    FeatureKind::HarnessRoute { spec } => Some(spec.clone()),
+                    _ => None,
+                });
+                let Some(prev_spec) = prev_spec else { continue };
+                let cand_tan_dir = cand_tan.and_then(|t| parse_dir_val(cmd, "tangent", &json!([t.x, t.y, t.z])).ok());
+                if let Some(feat) = s.doc_mut().feature_mut(fid)
+                    && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+                    && let Some(ns) = spec.nodes.iter_mut().find(|n| n.id == nid)
+                    && let RouteNodeKind::Branch { position, tangent } = &mut ns.kind
+                {
+                    *position = RoutePoint::Position { pos: Position(cand_pos) };
+                    if let Some(td) = cand_tan_dir {
+                        *tangent = Some(td);
+                    }
+                }
+                s.refresh();
+                let Ok((sb, wb, margin, _)) = evaluate_route_bend_score(s, fid) else {
+                    if let Some(feat) = s.doc_mut().feature_mut(fid)
+                        && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+                    {
+                        *spec = prev_spec;
+                    }
+                    s.refresh();
+                    continue;
+                };
+                if (sb + wb < cur_seg_bends + cur_wire_bends) || (sb + wb == cur_seg_bends + cur_wire_bends && margin > cur_worst_margin + 0.15) {
+                    cur_seg_bends = sb;
+                    cur_wire_bends = wb;
+                    cur_worst_margin = margin;
+                    let orig_pos = orig_node_pos.get(&nid).copied().unwrap_or(cand_pos);
+                    nodes_adjusted_map.insert(nid, (orig_pos, cand_pos, cand_tan.is_some()));
+                    made_progress = true;
+                } else {
+                    if let Some(feat) = s.doc_mut().feature_mut(fid)
+                        && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+                    {
+                        *spec = prev_spec;
+                    }
+                    s.refresh();
+                }
+            }
+
+            if !made_progress {
+                break;
+            }
+        }
+    }
+
+    // If `apply == false`, restore exact original route & port specs cleanly.
+    if !apply {
+        if let Some(feat) = s.doc_mut().feature_mut(fid)
+            && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
+        {
+            *spec = orig_route_spec;
+        }
+        for (pfid, pspec) in orig_ports {
+            if let Some(feat) = s.doc_mut().feature_mut(pfid)
+                && let FeatureKind::HarnessPort { spec } = &mut feat.kind
+            {
+                *spec = pspec;
+            }
+        }
+        s.refresh();
+    }
+
+    let nodes_adjusted: Vec<Value> = nodes_adjusted_map
+        .into_iter()
+        .map(|(id, (old_p, new_p, tan_upd))| {
+            json!({
+                "id": id,
+                "old_position": [old_p.x, old_p.y, old_p.z],
+                "new_position": [new_p.x, new_p.y, new_p.z],
+                "tangent_updated": tan_upd,
+            })
+        })
+        .collect();
+    let waypoints_adjusted: Vec<Value> = waypoints_adjusted_map
+        .into_iter()
+        .map(|(segment, (before, after))| json!({"segment": segment, "waypoints_before": before, "waypoints_after": after}))
+        .collect();
+
+    serde_json::to_value(HarnessRouteRelaxResult {
+        harness: harness_name,
+        applied: apply,
+        iterations,
+        bends_before,
+        bends_after: cur_seg_bends,
+        wire_bends_before,
+        wire_bends_after: cur_wire_bends,
+        lugs_clocked,
+        nodes_adjusted,
+        waypoints_adjusted,
+    })
+    .map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
 }
 
 #[cfg(test)]

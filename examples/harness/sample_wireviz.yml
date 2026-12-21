@@ -1,0 +1,34 @@
+# Open-source example WireViz harness: Sealed Sensor & Telemetry Whip
+metadata:
+  title: Sealed Field Sensor Telemetry Harness
+  pn: EX-WV-SENS-001
+  revision: A
+
+connectors:
+  J_CTRL:
+    type: TE Deutsch DT06-4S Sealed 4-Pin Plug
+    mpn: DT06-4S-CE02
+    pincount: 4
+    pinlabels: [24V, GND, CAN_H, CAN_L]
+    color: GY
+  J_IMU:
+    type: TE Deutsch DT04-4P Sealed 4-Pin Receptacle
+    mpn: DT04-4P-CE02
+    pincount: 4
+    pinlabels: [24V, GND, CAN_H, CAN_L]
+    color: GY
+
+cables:
+  W_TELEM:
+    gauge: 18 AWG
+    wirecount: 4
+    colors: [RD, BK, YE, GN]
+    length: 0.35
+    type: PTFE 600V
+    notes: Twisted CAN pair + 24V sensor supply
+
+connections:
+  -
+    - J_CTRL: [1-4]
+    - W_TELEM: [1-4]
+    - J_IMU: [1-4]

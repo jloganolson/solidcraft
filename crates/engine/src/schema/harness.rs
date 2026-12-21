@@ -362,7 +362,7 @@ pub struct HarnessRouteDeleteParams {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct KeepoutZoneParam {
-    /// Human-readable label (e.g. `"PCB_PDB_TOP_SERVICE"`, `"DV6S_HEATSINK"`, `"CHASSIS_FLOOR"`).
+    /// Human-readable label (e.g. `"PCB_PDB_TOP_SERVICE"`, `"MOTOR_DRIVER_HEATSINK"`, `"CHASSIS_FLOOR"`).
     pub name: String,
     /// Minimum corner `[x, y, z]` (mm).
     pub min: [f64; 3],
@@ -904,4 +904,69 @@ pub struct HarnessLibraryListResult {
     pub connectors: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_ports: Option<Value>,
+}
+
+/// Parameters for `harness.library.load` (load project-local custom connector entries from JSON or inline array).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessLibraryLoadParams {
+    /// Optional path to a JSON file containing `[...]` or `{"connectors": [...]}` of custom connector specs.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional inline array of custom connector specs `{id, family, gender, exit_mode?, default_plating?, min_stub_mm?, mating_clearance_mm?, wrench_clearance_mm?, mating_ids?, crimp_contacts: [{mpn, awg_min, awg_max, max_od_mm, plating?}]}`.
+    #[serde(default)]
+    pub connectors: Option<Vec<Value>>,
+    /// If `true`, clears previously loaded custom connectors before loading (built-in catalog is always retained unless overridden by ID).
+    #[serde(default)]
+    pub replace: Option<bool>,
+}
+
+/// Result of `harness.library.load`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessLibraryLoadResult {
+    pub loaded: usize,
+    pub total_custom: usize,
+    pub total_connectors: usize,
+    pub ids: Vec<String>,
+}
+
+/// Parameters for `harness.route.relax` (deterministic auto-clocking of RingLugs + iterative bend-violation relaxation).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HarnessRouteRelaxParams {
+    /// Harness route name or feature ID.
+    pub harness: Value,
+    /// Apply changes to the document (`true`, default) or run read-only dry-run preview (`false`).
+    #[serde(default)]
+    pub apply: Option<bool>,
+    /// Auto-clock `TangentToPad` (RingLug) `exit_dir` vectors perpendicular to `pad_normal` toward their first branch/clip (`true`, default).
+    #[serde(default)]
+    pub auto_clock_lugs: Option<bool>,
+    /// Iteratively relax sharp waypoints, branch tangents, and branch node offsets to eliminate bend violations (`true`, default).
+    #[serde(default)]
+    pub relax_nodes: Option<bool>,
+    /// Maximum greedy relaxation iterations (default `8`, clamped `1..=25`).
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+    /// Maximum total displacement of any branch node or waypoint from its starting coordinate in mm (default `18.0`, clamped `0.0..=80.0`).
+    #[serde(default)]
+    pub max_node_shift_mm: Option<f64>,
+    /// Minimum clearance from non-harness solid geometry when shifting nodes/waypoints (default `2.0` mm).
+    #[serde(default)]
+    pub clearance_mm: Option<f64>,
+}
+
+/// Result of `harness.route.relax`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessRouteRelaxResult {
+    pub harness: String,
+    pub applied: bool,
+    pub iterations: usize,
+    pub bends_before: usize,
+    pub bends_after: usize,
+    pub wire_bends_before: usize,
+    pub wire_bends_after: usize,
+    pub lugs_clocked: Vec<Value>,
+    pub nodes_adjusted: Vec<Value>,
+    pub waypoints_adjusted: Vec<Value>,
 }

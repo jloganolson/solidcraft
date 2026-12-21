@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use solidcraft_math::prelude::*;
 
 use crate::bend_check::{BendCertification, certify_spans_bend_radius, eval_cubic};
-use crate::connector_library::{PortExitMode, infer_connector_from_meta, lookup_connector};
-use crate::drc::{is_ring_lug_connector, ring_lug_expected_stud_axis};
+use crate::connector_library::{PortExitMode, resolve_connector, resolve_connector_from_meta};
+use crate::drc::is_ring_lug_connector;
 use crate::netlist::{ConnectorMeta, HarnessNetlist, RoutedWire};
 use crate::spline_graph::{CenterlinePiece, EvaluatedSegment, ResolvedNode, ResolvedNodeKind, cubic_arc_length, unit_dir};
 use crate::wire_table::jacket_od_mm;
@@ -157,10 +157,11 @@ pub fn canonical_normal_frame(t: Vec3) -> (Vec3, Vec3) {
 
 /// Compute local 2D `(row_x, row_y)` pin-cavity offset (mm) for a 1-based `pin` on a connector.
 pub fn pin_cavity_local_offset_mm(connector_id: Option<&str>, meta: &ConnectorMeta, pin: u32) -> (f64, f64) {
-    let cid = connector_id
-        .and_then(lookup_connector)
-        .or_else(|| infer_connector_from_meta(meta))
+    let cid_owned = connector_id
+        .and_then(resolve_connector)
+        .or_else(|| resolve_connector_from_meta(meta))
         .map(|e| e.id);
+    let cid = cid_owned.as_deref();
     let pincount = meta.pincount.max(pin).max(1);
     let idx = pin.saturating_sub(1);
 
@@ -2197,9 +2198,9 @@ pub fn iec_wire_rgb(code: &str) -> [f32; 3] {
 
 /// Helper to check whether a port represents a ring lug (used for pin-cavity centering).
 pub fn is_ring_port(connector_id: Option<&str>, meta: &ConnectorMeta) -> bool {
-    connector_id.and_then(lookup_connector).is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
-        || is_ring_lug_connector(meta)
-        || ring_lug_expected_stud_axis(meta).is_some() && is_ring_lug_connector(meta)
+    connector_id
+        .and_then(resolve_connector)
+        .map_or_else(|| is_ring_lug_connector(meta), |e| e.exit_mode == PortExitMode::TangentToPad)
 }
 
 #[cfg(test)]

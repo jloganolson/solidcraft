@@ -1,0 +1,44 @@
+{
+  "commands": [
+    {"command": "harness.library.load", "params": {"path": "examples/harness/sample_connectors.json"}},
+    {"command": "harness.wireviz.import", "params": {"path": "examples/harness/sample_wireviz.yml", "merge_mode": "replace"}},
+
+    {"command": "solid.box", "params": {"corner": [0, -30, 0], "length": 240, "width": 60, "height": 4, "operation": "new", "body_name": "SensorTray"}},
+    {"command": "solid.box", "params": {"corner": [8, -12, 4], "length": 16, "width": 24, "height": 22, "operation": "new", "body_name": "ControllerBulkhead"}},
+    {"command": "solid.box", "params": {"corner": [216, -12, 4], "length": 16, "width": 24, "height": 22, "operation": "new", "body_name": "ImuBulkhead"}},
+
+    {"command": "harness.port.create", "params": {
+      "refdes": "J_CTRL",
+      "connector_id": "deutsch_dt06_4s",
+      "anchor": [24, 0, 16],
+      "exit_dir": [1, 0, 0],
+      "pad_normal": [1, 0, 0]
+    }},
+    {"command": "harness.port.create", "params": {
+      "refdes": "J_IMU",
+      "connector_id": "deutsch_dt04_4p",
+      "anchor": [216, 0, 16],
+      "exit_dir": [-1, 0, 0],
+      "pad_normal": [-1, 0, 0]
+    }},
+
+    {"command": "harness.clip.create", "params": {"tag": "CL_TRAY_1", "anchor": {"face": [88, 0, 4],  "body": "SensorTray"}, "axis": [1, 0, 0], "normal_offset": "12 mm", "max_bundle_od": "12 mm"}},
+    {"command": "harness.clip.create", "params": {"tag": "CL_TRAY_2", "anchor": {"face": [152, 0, 4], "body": "SensorTray"}, "axis": [1, 0, 0], "normal_offset": "12 mm", "max_bundle_od": "12 mm"}},
+
+    {"command": "harness.route.create", "params": {
+      "name": "Field_Sensor_Whip",
+      "wire_mode": "individual",
+      "sheath_mode": "peeled",
+      "nodes": [
+        {"id": "p_ctrl", "kind": "port", "refdes": "J_CTRL"},
+        {"id": "p_imu",  "kind": "port", "refdes": "J_IMU"}
+      ],
+      "segments": [
+        {"id": "s_telem", "from": "p_ctrl", "to": "p_imu", "clips": ["CL_TRAY_1", "CL_TRAY_2"], "lay_mode": "twisted", "covering": {"kind": "pet_braid", "wall_mm": 0.4}, "min_bend_factor": 4.0}
+      ]
+    }},
+
+    {"command": "harness.check", "params": {"harness": "Field_Sensor_Whip", "check_clearance": false}},
+    {"command": "harness.bom", "params": {"harness": "Field_Sensor_Whip"}}
+  ]
+}

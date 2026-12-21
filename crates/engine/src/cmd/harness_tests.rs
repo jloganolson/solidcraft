@@ -774,7 +774,7 @@ fn harness_breakout_collars_ring_lug_hardware_library_and_floating_breakout_drc(
         "harness.netlist.set",
         json!({
             "connectors": {
-                "LUG_A": {"type": "Kilovac M5 Ring Lug", "pincount": 1, "plating": "tin"},
+                "LUG_A": {"type": "Main Contactor M5 Ring Lug", "pincount": 1, "plating": "tin"},
                 "LUG_B": {"type": "BF1 M5 Ring Lug", "pincount": 1, "plating": "tin"},
                 "J_MF_BAD": {"type": "Molex Micro-Fit 3.0", "pincount": 2, "plating": "tin"}
             },
@@ -1185,7 +1185,7 @@ fn harness_robotics_best_practice_drc_and_clips_suggest() {
 #[test]
 fn harness_drc_catches_floating_ring_lug_and_molex_ports_and_protects_exit_stubs() {
     let mut s = Session::default();
-    // Contactor copper pad top at Z = 20.0 mm + thin M5 stud rising to Z = 28.0 mm (simulating Kilovac LEV100!).
+    // Contactor copper pad top at Z = 20.0 mm + thin M5 stud rising to Z = 28.0 mm.
     run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 160, "width": 60, "height": 4, "operation": "new", "body_name": "BasePlate"}));
     run(&mut s, "solid.box", json!({"corner": [12, -8, 4], "length": 16, "width": 16, "height": 16, "operation": "new", "body_name": "CopperPad"}));
     run(&mut s, "solid.box", json!({"corner": [18, -2, 20], "length": 4, "width": 4, "height": 8, "operation": "new", "body_name": "ThinStudShaft"}));
@@ -1234,4 +1234,230 @@ fn harness_drc_catches_floating_ring_lug_and_molex_ports_and_protects_exit_stubs
     run(&mut s, "harness.port.edit", json!({"refdes": "J_MOLEX", "anchor": [132, 0, 16.0]}));
     let good = run(&mut s, "harness.check", json!({"harness": "H_SEAT", "check_clearance": false}));
     assert_eq!(good["ok"], true, "flush-seated ring lug + Molex must pass ALL DRC checks cleanly: {good}");
+}
+
+#[test]
+fn harness_drc_catches_skewed_port_exit_not_face_normal() {
+    let mut s = Session::default();
+    // Base plate + vertical housing block (X=10..30, Y=-10..10, Z=4..24) + right-angle PCB board (X=120..160, Y=-15..15, Z=4..6).
+    run(&mut s, "solid.box", json!({"corner": [0, -25, 0], "length": 170, "width": 50, "height": 4, "operation": "new", "body_name": "Floor"}));
+    run(&mut s, "solid.box", json!({"corner": [10, -10, 4], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "FuseHolder"}));
+    run(&mut s, "solid.box", json!({"corner": [120, -15, 4], "length": 40, "width": 30, "height": 2, "operation": "new", "body_name": "PcbBoard"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "FUSE_OUT": {"type": "Inline Fuse Lead", "pincount": 1, "plating": "tin"},
+                "J_PCB_RA": {"type": "Molex Mini-Fit Jr 2P Right-Angle", "pincount": 2, "plating": "tin"}
+            },
+            "cables": {"W_FUSE": {"gauge": "16 AWG", "colors": ["RD"], "insulation": "ptfe"}},
+            "connections": [{"from": "FUSE_OUT:1", "cable": "W_FUSE:1", "to": "J_PCB_RA:1"}]
+        }),
+    );
+
+    // 1. FUSE_OUT sits on the +X planar face (normal = [+1, 0, 0]) but exits skewed 39 deg diagonally!
+    //    J_PCB_RA sits on the top horizontal face of PcbBoard (normal = [0, 0, +1]) exiting horizontally [-1, 0, 0] (90 deg right-angle header -> MUST NOT false-positive!).
+    run(&mut s, "harness.port.create", json!({"refdes": "FUSE_OUT", "anchor": [30, 0, 14], "exit_dir": [0.78, 0.625, 0.0], "stub_length": "8 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_PCB_RA", "anchor": [124, 0, 6.0], "exit_dir": [-1, 0, 0], "stub_length": "8 mm"}));
+    run(&mut s, "harness.clip.create", json!({"tag": "CL_F1", "anchor": {"face": [75, 0, 4], "body": "Floor"}, "axis": [1, 0, 0], "normal_offset": "10 mm"}));
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_NORMAL",
+            "nodes": [
+                {"id": "p1", "kind": "port", "refdes": "FUSE_OUT"},
+                {"id": "p2", "kind": "port", "refdes": "J_PCB_RA"}
+            ],
+            "segments": [{"id": "s_fuse", "from": "p1", "to": "p2", "clips": ["CL_F1"], "min_bend_factor": 2.0}]
+        }),
+    );
+
+    let bad = run(&mut s, "harness.check", json!({"harness": "H_NORMAL", "check_clearance": false}));
+    assert_eq!(bad["ok"], false, "39-degree skewed planar wall exit must fail DRC: {bad}");
+    let pv = bad["port_exit_violations"].as_array().unwrap();
+    assert!(
+        pv.iter().any(|v| v["refdes"] == "FUSE_OUT" && v["kind"] == "port_exit_not_face_normal"),
+        "expected port_exit_not_face_normal on FUSE_OUT: {bad}"
+    );
+    assert!(
+        !pv.iter().any(|v| v["refdes"] == "J_PCB_RA" && v["kind"] == "port_exit_not_face_normal"),
+        "right-angle PCB header (~90 deg to board face) must NOT false-positive: {bad}"
+    );
+
+    // 2. Align FUSE_OUT exit_dir cleanly with its planar face normal [+1, 0, 0] -> must pass!
+    run(&mut s, "harness.port.edit", json!({"refdes": "FUSE_OUT", "exit_dir": [1, 0, 0]}));
+    let good = run(&mut s, "harness.check", json!({"harness": "H_NORMAL", "check_clearance": false}));
+    assert_eq!(good["ok"], true, "face-normal aligned exit must pass DRC: {good}");
+}
+
+#[test]
+fn harness_route_relax_auto_clocks_lug_and_heals_bend_violations() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 180, "width": 60, "height": 4, "operation": "new", "body_name": "ChassisBase"}));
+    run(&mut s, "solid.box", json!({"corner": [12, -8, 4], "length": 16, "width": 16, "height": 12, "operation": "new", "body_name": "StudPad1"}));
+    run(&mut s, "solid.box", json!({"corner": [148, -8, 4], "length": 16, "width": 16, "height": 12, "operation": "new", "body_name": "StudPad2"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "LUG_1": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"},
+                "LUG_2": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"}
+            },
+            "cables": {"W_HV": {"gauge": "10 AWG", "colors": ["RD"], "insulation": "silicone"}},
+            "connections": [{"from": "LUG_1:1", "cable": "W_HV:1", "to": "LUG_2:1"}]
+        }),
+    );
+
+    // Deliberately clock LUG_1 sideways (+Y) while destination is straight along +X, AND add a kinked waypoint right behind the exit!
+    run(&mut s, "harness.port.create", json!({"refdes": "LUG_1", "connector_id": "ring_lug_m5", "anchor": [20, 0, 16.65], "exit_dir": [0, 1, 0], "pad_normal": [0, 0, 1], "stub_length": "12 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "LUG_2", "connector_id": "ring_lug_m5", "anchor": [156, 0, 16.65], "exit_dir": [-1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "12 mm"}));
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_RELAX",
+            "nodes": [
+                {"id": "p1", "kind": "port", "refdes": "LUG_1"},
+                {"id": "b_mid", "kind": "branch", "position": [88, 2, 18]},
+                {"id": "p2", "kind": "port", "refdes": "LUG_2"}
+            ],
+            "segments": [
+                {"id": "s1", "from": "p1", "to": "b_mid", "waypoints": [[30, 8, 18], [52, -14, 18]], "min_bend_factor": 4.0},
+                {"id": "s2", "from": "b_mid", "to": "p2", "min_bend_factor": 4.0}
+            ]
+        }),
+    );
+
+    // 1. Dry-run preview (`apply: false`) must report improvement without mutating the document.
+    let dry = run(&mut s, "harness.route.relax", json!({"harness": "H_RELAX", "apply": false}));
+    assert!(dry["bends_before"].as_u64().unwrap() > 0, "expected initial bend violations before relax: {dry}");
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["bends_after"], 0, "relax solver should eliminate all bends in preview: {dry}");
+    assert!(!dry["lugs_clocked"].as_array().unwrap().is_empty(), "expected LUG_1 to be auto-clocked: {dry}");
+
+    // Confirm document was untouched by dry-run.
+    let still_bad = run(&mut s, "harness.check", json!({"harness": "H_RELAX", "check_clearance": false, "check_unsupported_spans": false}));
+    assert!(!still_bad["bend_violations"].as_array().unwrap().is_empty(), "dry-run must not mutate document");
+
+    // 2. Apply relaxation (`apply: true`) -> bends drop to 0 and stay healed in `harness.check`!
+    let applied = run(&mut s, "harness.route.relax", json!({"harness": "H_RELAX", "apply": true}));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["bends_after"], 0, "applied relax must achieve 0 segment bend violations: {applied}");
+    let after_chk = run(&mut s, "harness.check", json!({"harness": "H_RELAX", "check_clearance": false, "check_unsupported_spans": false}));
+    assert!(after_chk["bend_violations"].as_array().unwrap().is_empty(), "post-relax DRC must report 0 bend violations: {after_chk}");
+}
+
+#[test]
+fn harness_library_load_registers_custom_connector_for_drc_and_ports() {
+    let mut s = Session::default();
+    let loaded = run(
+        &mut s,
+        "harness.library.load",
+        json!({
+            "connectors": [
+                {
+                    "id": "deutsch_dt06_4s_custom",
+                    "family": "TE Deutsch DT06-4S Sealed Plug",
+                    "gender": "plug",
+                    "exit_mode": "fixed_axial",
+                    "default_plating": "nickel",
+                    "min_stub_mm": 14.0,
+                    "mating_clearance_mm": 28.0,
+                    "crimp_contacts": [
+                        {"mpn": "0462-201-16141", "awg_min": 16, "awg_max": 20, "max_od_mm": 3.40, "plating": "nickel"}
+                    ]
+                }
+            ]
+        }),
+    );
+    assert_eq!(loaded["loaded"], 1, "expected 1 custom connector loaded: {loaded}");
+
+    let listed = run(&mut s, "harness.library.list", json!({"filter": "deutsch_dt06_4s_custom"}));
+    let conns = listed["connectors"].as_array().unwrap();
+    assert_eq!(conns.len(), 1, "custom connector must appear in harness.library.list: {listed}");
+    assert_eq!(conns[0]["source"], "custom");
+
+    run(&mut s, "solid.box", json!({"corner": [0, -20, 0], "length": 140, "width": 40, "height": 4, "operation": "new", "body_name": "MountPlate"}));
+    run(&mut s, "solid.box", json!({"corner": [8, -8, 4], "length": 12, "width": 16, "height": 16, "operation": "new", "body_name": "BulkheadA"}));
+    run(&mut s, "solid.box", json!({"corner": [120, -8, 4], "length": 12, "width": 16, "height": 16, "operation": "new", "body_name": "BulkheadB"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "J_DT1": {"type": "Deutsch DT06-4S", "pincount": 4, "plating": "nickel"},
+                "J_DT2": {"type": "Deutsch DT06-4S", "pincount": 4, "plating": "nickel"}
+            },
+            "cables": {"W_TOO_THIN": {"gauge": "26 AWG", "colors": ["WH"]}},
+            "connections": [{"from": "J_DT1:1", "cable": "W_TOO_THIN:1", "to": "J_DT2:1"}]
+        }),
+    );
+    run(&mut s, "harness.port.create", json!({"refdes": "J_DT1", "connector_id": "deutsch_dt06_4s_custom", "anchor": [20, 0, 12], "exit_dir": [1, 0, 0]}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_DT2", "connector_id": "deutsch_dt06_4s_custom", "anchor": [120, 0, 12], "exit_dir": [-1, 0, 0]}));
+    run(&mut s, "harness.route.create", json!({
+        "name": "H_CUSTOM",
+        "nodes": [{"id": "a", "kind": "port", "refdes": "J_DT1"}, {"id": "b", "kind": "port", "refdes": "J_DT2"}],
+        "segments": [{"id": "s1", "from": "a", "to": "b"}]
+    }));
+
+    // 26 AWG must fail the custom connector's 16-20 AWG crimp window!
+    let bad = run(&mut s, "harness.check", json!({"harness": "H_CUSTOM", "check_clearance": false, "check_unsupported_spans": false}));
+    let pv = bad["port_exit_violations"].as_array().unwrap();
+    assert!(
+        pv.iter().any(|v| v["refdes"] == "J_DT1" && v["kind"] == "crimp_awg_mismatch"),
+        "custom connector catalog must enforce 16-20 AWG limit in DRC: {bad}"
+    );
+}
+
+#[test]
+fn harness_multi_wire_ring_lug_builds_stacked_lug_and_passes_drc() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -25, 0], "length": 140, "width": 50, "height": 4, "operation": "new", "body_name": "Chassis"}));
+    run(&mut s, "solid.box", json!({"corner": [12, -8, 4], "length": 16, "width": 16, "height": 14, "operation": "new", "body_name": "ContactorPad"}));
+    run(&mut s, "solid.box", json!({"corner": [112, -8, 4], "length": 16, "width": 16, "height": 14, "operation": "new", "body_name": "DestPad"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "STUD_MAIN": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"},
+                "STUD_DEST": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"}
+            },
+            "cables": {
+                "W_MAIN_10": {"gauge": "10 AWG", "colors": ["RD"], "insulation": "silicone"},
+                "W_SENSE_16": {"gauge": "16 AWG", "colors": ["YE"], "insulation": "ptfe"}
+            },
+            "connections": [
+                {"from": "STUD_MAIN:1", "cable": "W_MAIN_10:1", "to": "STUD_DEST:1"},
+                {"from": "STUD_MAIN:2", "cable": "W_SENSE_16:1", "to": "STUD_DEST:2"}
+            ]
+        }),
+    );
+
+    run(&mut s, "harness.port.create", json!({"refdes": "STUD_MAIN", "connector_id": "ring_lug_m5", "anchor": [20, 0, 18.65], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1]}));
+    run(&mut s, "harness.port.create", json!({"refdes": "STUD_DEST", "connector_id": "ring_lug_m5", "anchor": [120, 0, 18.65], "exit_dir": [-1, 0, 0], "pad_normal": [0, 0, 1]}));
+    run(&mut s, "harness.clip.create", json!({"tag": "CL_MW", "anchor": {"face": [70, 0, 4], "body": "Chassis"}, "axis": [1, 0, 0], "normal_offset": "14 mm"}));
+    let route = run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_STACK",
+            "nodes": [
+                {"id": "p1", "kind": "port", "refdes": "STUD_MAIN"},
+                {"id": "p2", "kind": "port", "refdes": "STUD_DEST"}
+            ],
+            "segments": [{"id": "s1", "from": "p1", "to": "p2", "clips": ["CL_MW"], "min_bend_factor": 2.0}]
+        }),
+    );
+    let bodies = route["bodies"].as_array().unwrap();
+    assert!(bodies.iter().any(|b| b == "H_STACK:port_STUD_MAIN_sleeve"), "expected stacked lug heat-shrink sleeve: {route}");
+    let chk = run(&mut s, "harness.check", json!({"harness": "H_STACK", "check_clearance": false}));
+    assert_eq!(chk["ok"], true, "multi-wire stacked RingLug must pass ALL DRC checks: {chk}");
 }

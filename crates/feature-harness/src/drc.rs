@@ -19,29 +19,33 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_math::prelude::*;
 
-use crate::connector_library::{PortExitMode, infer_connector_from_meta, lookup_connector};
+use crate::connector_library::{PortExitMode, resolve_connector, resolve_connector_from_meta};
 use crate::netlist::{ConnectorMeta, HarnessNetlist, RoutedWire, assign_wires_to_segments};
 use crate::spline_graph::{EvaluatedSegment, ResolvedNode, ResolvedNodeKind};
 use crate::wire_table::jacket_od_mm;
 
 /// True when connector metadata represents a bolted ring-lug / stud terminal.
+/// Uses token matching for `lug`/`lugs` so words like `plug` are never misclassified as ring lugs.
 pub fn is_ring_lug_connector(meta: &ConnectorMeta) -> bool {
     let low = format!("{} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or("")).to_ascii_lowercase();
-    low.contains("ring") || low.contains("stud") || low.contains("lug")
+    if low.contains("ring") || low.contains("stud") {
+        return true;
+    }
+    low.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == "lug" || tok == "lugs")
 }
 
 /// Expected bolt / stud axis normal to the flat ring-lug pad, or `None` when a generic
 /// side-mounted stud allows arbitrary exit directions without a fixed axis.
 ///
-/// - Default top-mounted horizontal stud pads (Wurth, BF1, Kilovac, IXYS, Battery): `Some(Vec3::Z)`.
-/// - Side-mounted Y-facing studs (e.g. Blue Sea 6005, `stud_axis:y`): `Some(Vec3::Y)`.
+/// - Default top-mounted horizontal stud pads (contactor, fuse, diode, battery): `Some(Vec3::Z)`.
+/// - Side-mounted Y-facing studs (`stud_axis:y`): `Some(Vec3::Y)`.
 /// - Side-mounted X-facing studs (`stud_axis:x`): `Some(Vec3::X)`.
 pub fn ring_lug_expected_stud_axis(meta: &ConnectorMeta) -> Option<Vec3> {
     let low = format!("{} {} {} {}", meta.connector_type, meta.mpn, meta.subtype.as_deref().unwrap_or(""), meta.notes).to_ascii_lowercase();
     if low.contains("stud_axis:x") || low.contains("stud_axis:-x") {
         return Some(Vec3::X);
     }
-    if low.contains("stud_axis:y") || low.contains("stud_axis:-y") || low.contains("6005") {
+    if low.contains("stud_axis:y") || low.contains("stud_axis:-y") {
         return Some(Vec3::Y);
     }
     if low.contains("stud_axis:z") || low.contains("stud_axis:-z") {
@@ -267,7 +271,7 @@ pub struct ClipMountingHole {
 /// Axis-aligned 3D keepout or stay-inside envelope zone (mm).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeepoutZone {
-    /// Human-readable label (e.g. `"PCB_PDB_TOP_SERVICE"`, `"DV6S_HEATSINK_THERMAL"`, `"CHASSIS_FLOOR"`).
+    /// Human-readable label (e.g. `"PCB_PDB_TOP_SERVICE"`, `"MOTOR_DRIVER_HEATSINK_THERMAL"`, `"CHASSIS_FLOOR"`).
     pub name: String,
     /// Minimum corner `[x, y, z]` (mm).
     pub min: [f64; 3],
@@ -817,8 +821,8 @@ pub fn run_drc(
             let meta_opt = netlist.connectors.get(refdes).map(|c| &c.meta);
             let lib_entry = connector_id
                 .as_deref()
-                .and_then(lookup_connector)
-                .or_else(|| meta_opt.and_then(infer_connector_from_meta));
+                .and_then(resolve_connector)
+                .or_else(|| meta_opt.and_then(resolve_connector_from_meta));
             let seg_id = segments
                 .iter()
                 .find(|s| s.from_node == node.id || s.to_node == node.id)
@@ -827,13 +831,14 @@ pub fn run_drc(
 
             // 6c-i. Exit-direction kinematics against `pad_normal` + `exit_mode`.
             if let Some(exit_u) = exit_dir.normalized() {
-                let is_ring = lib_entry.is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
-                    || meta_opt.is_some_and(is_ring_lug_connector);
+                let is_ring = lib_entry
+                    .as_ref()
+                    .map_or_else(|| meta_opt.is_some_and(is_ring_lug_connector), |e| e.exit_mode == PortExitMode::TangentToPad);
 
                 if let Some(pn_raw) = pad_normal
                     && let Some(pn) = pn_raw.normalized()
                 {
-                    let mode = lib_entry.map(|e| e.exit_mode).unwrap_or(if is_ring {
+                    let mode = lib_entry.as_ref().map(|e| e.exit_mode).unwrap_or(if is_ring {
                         PortExitMode::TangentToPad
                     } else {
                         PortExitMode::FixedAxial
@@ -1634,14 +1639,14 @@ mod tests {
                 },
             },
         );
-        // 4. Side-mounted Blue Sea 6005 stud (pad_normal = +Y) exiting vertically -Z (LEGAL!).
+        // 4. Side-mounted 3/8" disconnect stud (pad_normal = +Y) exiting vertically -Z (LEGAL!).
         nodes.insert(
-            "p_6005".into(),
+            "p_disc".into(),
             ResolvedNode {
-                id: "p_6005".into(),
+                id: "p_disc".into(),
                 position: Vec3::new(160.0, 60.0, 120.0),
                 kind: ResolvedNodeKind::Port {
-                    refdes: "SW_6005".into(),
+                    refdes: "SW_DISC".into(),
                     exit_dir: Vec3::new(0.0, 0.0, -1.0),
                     stub_length_mm: 14.0,
                     internal_length_mm: 10.0,
@@ -1668,10 +1673,10 @@ mod tests {
             },
         );
         net.connectors.insert(
-            "SW_6005".into(),
+            "SW_DISC".into(),
             LogicalConnector {
-                refdes: "SW_6005".into(),
-                meta: ConnectorMeta { connector_type: "Blue Sea 6005 3/8 Stud".into(), ..Default::default() },
+                refdes: "SW_DISC".into(),
+                meta: ConnectorMeta { connector_type: "Main Disconnect 3/8 Stud".into(), notes: "stud_axis:y".into(), ..Default::default() },
             },
         );
         net.cables.insert(
@@ -1746,8 +1751,8 @@ mod tests {
             "horizontal M5 ring lug must pass: {rep:?}"
         );
         assert!(
-            !rep.port_exit_violations.iter().any(|v| v.refdes == "SW_6005" && v.kind == "ring_lug_non_tangent_exit"),
-            "side-mounted Blue Sea 6005 exiting -Z tangent to Y-stud pad must pass: {rep:?}"
+            !rep.port_exit_violations.iter().any(|v| v.refdes == "SW_DISC" && v.kind == "ring_lug_non_tangent_exit"),
+            "side-mounted disconnect switch exiting -Z tangent to Y-stud pad must pass: {rep:?}"
         );
         assert!(
             rep.port_exit_violations.iter().any(|v| v.refdes == "J_MF" && v.kind == "crimp_awg_mismatch"),
@@ -1857,9 +1862,9 @@ mod tests {
             },
         );
         net.cables.insert(
-            "W_DV6_CAN".into(),
+            "W_MOTOR_CAN".into(),
             LogicalCable {
-                id: "W_DV6_CAN".into(),
+                id: "W_MOTOR_CAN".into(),
                 gauge: WireGauge::Awg(26),
                 insulation: InsulationType::Silicone,
                 declared_length_m: None,
@@ -1889,7 +1894,7 @@ mod tests {
         net.connections.push(NetConnection {
             from_refdes: "CAN_A".into(),
             from_pin: 1,
-            cable_id: "W_DV6_CAN".into(),
+            cable_id: "W_MOTOR_CAN".into(),
             wire_index: 1,
             to_refdes: "CAN_B".into(),
             to_pin: 1,

@@ -152,12 +152,12 @@ fn place_label_no_overlap(
     y_min: f64,
     y_max: f64,
 ) -> (f64, f64) {
-    let sy = (height + 3.0).max(5.2);
-    let sx = (width * 0.45).clamp(18.0, 52.0);
+    let sy = (height + 2.8).max(5.0);
+    let sx = (width * 0.42).clamp(14.0, 44.0);
     let hi_x = (x_max - width).max(x_min);
-    // Spiral search outward up to ±10 vertical rows and ±4 horizontal shifts so dense multi-branch
-    // zones never stack labels on top of each other or on top of bundle geometry.
-    for ring in 0..=10_i32 {
+    // Wide spiral search outward up to ±24 rows and ±8 horizontal columns so dense multi-branch
+    // connector clusters (15+ breakouts) never stack labels on top of each other or on bundle lines.
+    for ring in 0..=24_i32 {
         let mut cands: Vec<(f64, f64)> = Vec::new();
         if ring == 0 {
             cands.push((0.0, 0.0));
@@ -165,13 +165,13 @@ fn place_label_no_overlap(
             let r = f64::from(ring);
             cands.push((0.0, r * sy));
             cands.push((0.0, -r * sy));
-            if ring <= 4 {
+            if ring <= 8 {
                 cands.push((r * sx, 0.0));
                 cands.push((-r * sx, 0.0));
             }
-            for hx in 1..=ring.min(4) {
+            for hx in 1..=ring.min(8) {
                 let fx = f64::from(hx) * sx;
-                let fy = f64::from(ring - hx + 1) * sy;
+                let fy = f64::from((ring - hx + 1).max(1)) * sy;
                 cands.push((fx, fy));
                 cands.push((-fx, fy));
                 cands.push((fx, -fy));
@@ -192,6 +192,19 @@ fn place_label_no_overlap(
     let cy = y.clamp(y_min, y_max);
     placed.push(LabelBox::from_text(cx, cy, width, height));
     (cx, cy)
+}
+
+/// Draw a subtle thin leader line from `anchor` to the closest edge of a displaced label box
+/// whenever dense-cluster repulsion shifted the label more than `threshold_mm` from its target.
+fn add_leader_if_displaced(items: &mut Vec<Item>, anchor: Vec2, lx: f64, ly: f64, width: f64, height: f64, threshold_mm: f64) {
+    let target_x = anchor.x.clamp(lx, lx + width);
+    let target_y = anchor.y.clamp(ly, ly + height);
+    let dist = (target_x - anchor.x).hypot(target_y - anchor.y);
+    if dist > threshold_mm
+        && let Some(it) = line_item(anchor, Vec2::new(target_x, target_y), 0.14, None)
+    {
+        items.push(it);
+    }
 }
 
 /// Build a validated `solidcraft_geom::paper::Scene` for a 1:1 (or scaled) factory nailboard.
@@ -308,25 +321,6 @@ pub fn build_nailboard_scene(
     let lbl_y_min = draw_y0 - 4.0;
     let lbl_y_max = draw_y1 - 4.0;
 
-    // Pre-register every bundle corridor segment as obstacle boxes so text labels stay clear of wires!
-    for seg in &flat.segments {
-        let half_w = (seg.bundle_od_mm * 0.5 * eff_scale).clamp(1.2, 18.0) + 2.2;
-        for piece in &seg.pieces {
-            if let FlatPiece::Line { a, b } = piece {
-                let pa = to_sheet(*a);
-                let pb = to_sheet(*b);
-                let len = (pb.x - pa.x).hypot(pb.y - pa.y);
-                let steps = (len / 18.0).ceil().clamp(1.0, 40.0) as usize;
-                for k in 0..=steps {
-                    let t = (k as f64) / (steps as f64);
-                    let px = pa.x + (pb.x - pa.x) * t;
-                    let py = pa.y + (pb.y - pa.y) * t;
-                    placed_labels.push(LabelBox { x0: px - half_w, y0: py - half_w, x1: px + half_w, y1: py + half_w });
-                }
-            }
-        }
-    }
-
     // Pre-register every cable segment corridor as tight bounding boxes along its centerline so text dodges lines!
     for seg in &flat.segments {
         let half_w = (seg.bundle_od_mm * 0.5 * eff_scale).clamp(1.2, 18.0) + 2.6;
@@ -334,7 +328,7 @@ pub fn build_nailboard_scene(
             if let FlatPiece::Line { a, b } = piece {
                 let pa = to_sheet(*a);
                 let pb = to_sheet(*b);
-                let len = ((pb.x - pa.x).powi(2) + (pb.y - pa.y).powi(2)).sqrt();
+                let len = (pb.x - pa.x).hypot(pb.y - pa.y);
                 let steps = ((len / 14.0).ceil() as usize).clamp(2, 40);
                 for i in 0..steps {
                     let t0 = (i as f64) / (steps as f64);
@@ -390,12 +384,14 @@ pub fn build_nailboard_scene(
                             place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
                         let (mx, my) =
                             place_label_no_overlap(&mut placed_labels, mpn_x, mpn_y_pref, est_mpn, 2.0, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
+                        add_leader_if_displaced(&mut node_items, pt, rx, ry, est_ref, 2.8, 12.0);
                         add_text(&mut node_items, &ref_lbl, Vec2::new(rx, ry), 2.8, 0.0);
                         add_text(&mut node_items, mpn, Vec2::new(mx, my), 2.0, 0.0);
                     } else {
                         let ref_y_pref = if below { pt.y - bh * 0.5 - 5.2 } else { pt.y + bh * 0.5 + 3.0 };
                         let (rx, ry) =
                             place_label_no_overlap(&mut placed_labels, label_x, ref_y_pref, est_ref, 2.8, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
+                        add_leader_if_displaced(&mut node_items, pt, rx, ry, est_ref, 2.8, 12.0);
                         add_text(&mut node_items, &ref_lbl, Vec2::new(rx, ry), 2.8, 0.0);
                     }
                 }
@@ -541,6 +537,7 @@ pub fn build_nailboard_scene(
                 let clamped_x = raw_x.clamp(lbl_x_min, (lbl_x_max - est_w).max(lbl_x_min));
                 let (lx, ly) =
                     place_label_no_overlap(&mut placed_labels, clamped_x, lbl_y, est_w, 2.2, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
+                add_leader_if_displaced(&mut dim_items, pt, lx, ly, est_w, 2.2, 12.0);
                 add_text(&mut dim_items, &lbl, Vec2::new(lx, ly), 2.2, 0.0);
             }
 
@@ -574,12 +571,7 @@ pub fn build_nailboard_scene(
             let clamped_x = raw_x.clamp(lbl_x_min, (lbl_x_max - est_w).max(lbl_x_min));
             let (lx, ly) =
                 place_label_no_overlap(&mut placed_labels, clamped_x, text_y, est_w, font_h, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
-            let lbl_anchor = Vec2::new(lx + est_w * 0.5, ly + font_h * 0.5);
-            if (lbl_anchor.x - mp.x).hypot(lbl_anchor.y - mp.y) > 14.0
-                && let Some(it) = line_item(mp, Vec2::new(lx.clamp(mp.x - 10.0, mp.x + 10.0), ly), 0.12, None)
-            {
-                dim_items.push(it);
-            }
+            add_leader_if_displaced(&mut dim_items, mp, lx, ly, est_w, font_h, 13.0);
             add_text(&mut dim_items, &callout, Vec2::new(lx, ly), font_h, 0.0);
         }
 

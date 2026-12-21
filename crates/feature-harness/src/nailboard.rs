@@ -251,7 +251,7 @@ pub fn flatten_harness(
     }
 
     // 1. Build full adjacency and partition into ALL connected components so multi-loom harnesses
-    //    (e.g. main trunk + standalone BATT_NEG / BATT_POS / M365 motor sub-looms) NEVER drop
+    //    (e.g. main trunk + standalone BATT_NEG / BATT_POS / hub-motor sub-looms) NEVER drop
     //    disconnected sub-harnesses on the 1:1 nailboard.
     let mut adj: BTreeMap<String, Vec<TreeEdge>> = BTreeMap::new();
     for (idx, seg) in segments.iter().enumerate() {

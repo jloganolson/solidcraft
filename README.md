@@ -1,3 +1,5 @@
+> **Fork Notice (`feat/native-harness`):** This community fork of [`tangency-labs/solidcraft`](https://github.com/tangency-labs/solidcraft) (licensed under MIT OR Apache-2.0) adds a **Native 3D Wire & Cable Harness Engine** (`harness.*` CLI & MCP commands, 15-check aerospace/robotics DRC, deterministic `harness.route.auto` + `harness.route.relax`, runtime custom connector catalogs, WireViz bi-directional sync, 1:1 nailboard & build-guide export) plus the bundled AI agent skill ([`skills/solidcraft-harness/SKILL.md`](skills/solidcraft-harness/SKILL.md)). See [`docs/harness.md`](docs/harness.md) and [`examples/harness/`](examples/harness/) to get started. Per [`LICENSE-BRAND`](LICENSE-BRAND), this fork is an independent derivative project and is not affiliated with or endorsed by Tangency Labs.
+
 <p align="center">
   <img src="assets/icons/app/linux/exports/hicolor/256x256/apps/io.tangencylabs.solidcraft.png" width="96" height="96" alt="SolidCraft" />
 </p>

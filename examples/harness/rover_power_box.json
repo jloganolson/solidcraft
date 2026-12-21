@@ -1,0 +1,96 @@
+{
+  "commands": [
+    {"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 360, "width": 220, "height": 4, "operation": "new", "body_name": "ChassisDeck"}},
+    {"command": "solid.box", "params": {"corner": [0, 0, 4], "length": 360, "width": 4, "height": 58, "operation": "new", "body_name": "RearWall"}},
+    {"command": "solid.box", "params": {"corner": [18, 36, 4], "length": 90, "width": 120, "height": 22, "operation": "new", "body_name": "BatteryPack"}},
+    {"command": "solid.box", "params": {"corner": [40, 146, 26], "length": 16, "width": 16, "height": 4, "operation": "new", "body_name": "BattPosPad"}},
+    {"command": "solid.box", "params": {"corner": [78, 146, 26], "length": 16, "width": 16, "height": 4, "operation": "new", "body_name": "BattNegPad"}},
+    {"command": "solid.box", "params": {"corner": [146, 134, 4], "length": 44, "width": 32, "height": 24, "operation": "new", "body_name": "MainContactor"}},
+    {"command": "solid.box", "params": {"corner": [256, 124, 4], "length": 72, "width": 52, "height": 26, "operation": "new", "body_name": "MotorDriver"}},
+    {"command": "solid.box", "params": {"corner": [248, 28, 4], "length": 82, "width": 56, "height": 16, "operation": "new", "body_name": "ComputeBoard"}},
+
+    {"command": "harness.netlist.set", "params": {
+      "metadata": {
+        "title": "24V Rover Power & Telemetry Harness",
+        "pn": "EX-ROVER-PWR-001",
+        "revision": "A"
+      },
+      "connectors": {
+        "BATT_POS": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"},
+        "BATT_NEG": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"},
+        "CONT_IN":  {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"},
+        "CONT_OUT": {"type": "M5 Ring Lug", "pincount": 1, "plating": "tin"},
+        "DRV_PWR":  {"type": "Amass XT90", "pincount": 2, "plating": "gold"},
+        "DRV_CAN":  {"type": "JST-PH 2P", "pincount": 2, "plating": "tin"},
+        "CPU_PWR":  {"type": "Molex Mini-Fit BMI Receptacle", "pincount": 2, "plating": "tin"},
+        "CPU_CAN":  {"type": "JST-PH 2P", "pincount": 2, "plating": "tin"}
+      },
+      "cables": {
+        "W_BATT_POS": {"gauge": "10 AWG", "colors": ["RD"], "insulation": "silicone"},
+        "W_CONT_DRV": {"gauge": "10 AWG", "colors": ["RD"], "insulation": "silicone"},
+        "W_BATT_NEG": {"gauge": "10 AWG", "colors": ["BK"], "insulation": "silicone"},
+        "W_CPU_24V":  {"gauge": "16 AWG", "colors": ["RD", "BK"], "insulation": "ptfe"},
+        "W_DRV_CAN":  {"gauge": "24 AWG", "colors": ["YE", "GN"], "insulation": "ptfe"}
+      },
+      "connections": [
+        {"from": "BATT_POS:1", "cable": "W_BATT_POS:1", "to": "CONT_IN:1"},
+        {"from": "CONT_OUT:1", "cable": "W_CONT_DRV:1", "to": "DRV_PWR:1"},
+        {"from": "BATT_NEG:1", "cable": "W_BATT_NEG:1", "to": "DRV_PWR:2"},
+        {"from": "CONT_OUT:2", "cable": "W_CPU_24V:1",  "to": "CPU_PWR:1"},
+        {"from": "BATT_NEG:2", "cable": "W_CPU_24V:2",  "to": "CPU_PWR:2"},
+        {"from": "DRV_CAN:1",  "cable": "W_DRV_CAN:1",  "to": "CPU_CAN:1"},
+        {"from": "DRV_CAN:2",  "cable": "W_DRV_CAN:2",  "to": "CPU_CAN:2"}
+      ]
+    }},
+
+    {"command": "harness.port.create", "params": {"refdes": "BATT_POS", "connector_id": "ring_lug_m5", "anchor": [48, 154, 30.6], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1]}},
+    {"command": "harness.port.create", "params": {"refdes": "BATT_NEG", "connector_id": "ring_lug_m5", "anchor": [86, 154, 30.6], "exit_dir": [0.85, 0.527, 0], "pad_normal": [0, 0, 1]}},
+    {"command": "harness.port.create", "params": {"refdes": "CONT_IN",  "connector_id": "ring_lug_m5", "anchor": [156, 150, 28.6], "exit_dir": [-1, 0, 0], "pad_normal": [0, 0, 1]}},
+    {"command": "harness.port.create", "params": {"refdes": "CONT_OUT", "connector_id": "ring_lug_m5", "anchor": [180, 150, 28.6], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1]}},
+    {"command": "harness.port.create", "params": {"refdes": "DRV_PWR",  "connector_id": "amass_xt90",  "anchor": [256, 152, 22], "exit_dir": [-1, 0, 0], "pad_normal": [-1, 0, 0]}},
+    {"command": "harness.port.create", "params": {"refdes": "DRV_CAN",  "connector_id": "jst_ph", "anchor": [292, 124, 14], "exit_dir": [0, -1, 0], "pad_normal": [0, -1, 0]}},
+    {"command": "harness.port.create", "params": {"refdes": "CPU_PWR",  "connector_id": "molex_minifit_bmi_rcpt", "anchor": [248, 56, 14], "exit_dir": [-1, 0, 0], "pad_normal": [-1, 0, 0]}},
+    {"command": "harness.port.create", "params": {"refdes": "CPU_CAN",  "connector_id": "jst_ph", "anchor": [292, 84, 14], "exit_dir": [0, 1, 0], "pad_normal": [0, 1, 0]}},
+
+    {"command": "harness.clip.create", "params": {"tag": "CL_PWR1", "anchor": {"face": [132, 182, 4], "body": "ChassisDeck"}, "axis": [0.95, 0.31, 0], "normal_offset": "19 mm", "max_bundle_od": "16 mm"}},
+    {"command": "harness.clip.create", "params": {"tag": "CL_PWR2", "anchor": {"face": [204, 174, 4], "body": "ChassisDeck"}, "axis": [0.93, -0.37, 0], "normal_offset": "18 mm", "max_bundle_od": "16 mm"}},
+    {"command": "harness.clip.create", "params": {"tag": "CL_CPU",  "anchor": {"face": [210, 56, 4],  "body": "ChassisDeck"}, "axis": [1, 0, 0], "normal_offset": "10 mm", "max_bundle_od": "12 mm"}},
+    {"command": "harness.clip.create", "params": {"tag": "CL_CAN",  "anchor": {"face": [292, 104, 4], "body": "ChassisDeck"}, "axis": [0, -1, 0], "normal_offset": "10 mm", "max_bundle_od": "8 mm"}},
+
+    {"command": "harness.route.create", "params": {
+      "name": "Rover_Power_Harness",
+      "wire_mode": "individual",
+      "sheath_mode": "peeled",
+      "nodes": [
+        {"id": "p_bpos", "kind": "port", "refdes": "BATT_POS"},
+        {"id": "p_bneg", "kind": "port", "refdes": "BATT_NEG"},
+        {"id": "p_cin",  "kind": "port", "refdes": "CONT_IN"},
+        {"id": "p_cout", "kind": "port", "refdes": "CONT_OUT"},
+        {"id": "p_dpwr", "kind": "port", "refdes": "DRV_PWR"},
+        {"id": "p_dcan", "kind": "port", "refdes": "DRV_CAN"},
+        {"id": "p_cpwr", "kind": "port", "refdes": "CPU_PWR"},
+        {"id": "p_ccan", "kind": "port", "refdes": "CPU_CAN"},
+        {"id": "b_neg",  "kind": "branch", "position": [168, 184, 22], "tangent": [1, 0, 0]},
+        {"id": "b_cpu",  "kind": "branch", "position": [172, 92, 18], "tangent": [0.35, -0.937, 0]}
+      ],
+      "segments": [
+        {"id": "s_batt_cont", "from": "p_bpos", "to": "p_cin",  "min_bend_factor": 2.0},
+        {"id": "s_neg_a",     "from": "p_bneg", "to": "b_neg",  "clips": ["CL_PWR1"], "min_bend_factor": 2.0},
+        {"id": "s_neg_b",     "from": "b_neg",  "to": "p_dpwr", "clips": ["CL_PWR2"], "covering": {"kind": "pet_braid", "wall_mm": 0.4}, "min_bend_factor": 2.0},
+        {"id": "s_cout_drv",  "from": "p_cout", "to": "p_dpwr", "min_bend_factor": 2.0},
+        {"id": "s_cout_bcpu", "from": "p_cout", "to": "b_cpu",  "min_bend_factor": 2.0},
+        {"id": "s_neg_bcpu",  "from": "b_neg",  "to": "b_cpu",  "min_bend_factor": 2.0},
+        {"id": "s_cpu_pwr",   "from": "b_cpu",  "to": "p_cpwr", "clips": ["CL_CPU"], "covering": {"kind": "pet_braid", "wall_mm": 0.4}, "min_bend_factor": 2.0},
+        {"id": "s_can",       "from": "p_dcan", "to": "p_ccan", "clips": ["CL_CAN"], "lay_mode": "twisted", "min_bend_factor": 2.0}
+      ]
+    }},
+
+    {"command": "harness.route.relax", "params": {"harness": "Rover_Power_Harness", "apply": true}},
+    {"command": "harness.check", "params": {
+      "harness": "Rover_Power_Harness",
+      "check_clearance": false,
+      "keep_inside_bounds": {"name": "ROVER_ENCLOSURE", "min": [0, 0, 0], "max": [360, 220, 90]}
+    }},
+    {"command": "harness.bom", "params": {"harness": "Rover_Power_Harness"}}
+  ]
+}
