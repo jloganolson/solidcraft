@@ -3121,9 +3121,24 @@ fn check_port_direction_and_access(
                     });
                 }
             } else {
-                let d0 = min_dist_to_solids(node.position, 8.0);
-                let d_in = min_dist_to_solids(node.position - dir * 1.5, 8.0);
-                let seat_gap = d0.min(d_in);
+                // Probe both the mating center and the 4 mating-collar perimeter points
+                // (radius 2.2 mm orthogonal to `exit_dir`) so hollow cylindrical sockets
+                // (e.g. 5.5 mm DC barrel jacks or circular M8/M12 receptacles) are measured
+                // against their real mating bore/rim rather than empty bore air, while any
+                // plug floating > 2.5 mm off its header face still fails cleanly.
+                let ref_up = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+                let u_ax = dir.cross(ref_up).normalized().unwrap_or(Vec3::X);
+                let v_ax = dir.cross(u_ax).normalized().unwrap_or(Vec3::Y);
+                let mut seat_gap = min_dist_to_solids(node.position, 8.0)
+                    .min(min_dist_to_solids(node.position - dir * 1.5, 8.0));
+                for &probe in &[
+                    node.position + u_ax * 2.2,
+                    node.position - u_ax * 2.2,
+                    node.position + v_ax * 2.2,
+                    node.position - v_ax * 2.2,
+                ] {
+                    seat_gap = seat_gap.min(min_dist_to_solids(probe, 8.0));
+                }
                 let max_port_gap = 2.5_f64;
                 if seat_gap > max_port_gap {
                     let gap_rep = if seat_gap.is_finite() { seat_gap } else { 8.0 };
