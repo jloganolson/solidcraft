@@ -447,6 +447,44 @@ fn ring_lug_sleeve_rgb(doc: &Document, refdes: &str, max_r: f64) -> [f32; 3] {
     }
 }
 
+/// Single source of truth for how far a port's 3D hardware solid (ring-lug barrel + heat-shrink
+/// sleeve, rectangular Molex/JST/KF301 housing, barrel plug, or grommet boot) extends along
+/// `exit_dir` from `origin` (mm). Both spline stub generation and 3D hardware builders share this
+/// exact geometry so NO wire on ANY connector family can bend inside or burst out the side wall
+/// of its own connector housing, crimp barrel, or heat-shrink sleeve.
+fn port_hardware_exit_extent_mm(
+    connector_id: Option<&str>,
+    meta: &ConnectorMeta,
+    raw_stub_mm: f64,
+    wire_r: f64,
+) -> (f64, bool, bool, bool) {
+    let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
+    let is_ring = connector_id
+        .as_deref()
+        .and_then(lookup_connector)
+        .is_some_and(|e| e.exit_mode == PortExitMode::TangentToPad)
+        || is_ring_lug_connector(meta);
+    let is_barrel = !is_ring && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
+    let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
+
+    let extent = if is_ring {
+        let stud = infer_ring_lug_stud_spec(connector_id, meta);
+        let eff_wire_r = wire_r.clamp(0.5, 4.5);
+        let barrel_start = stud.ring_or + 0.4;
+        let barrel_len = (eff_wire_r * 1.85).clamp(4.0, 7.5);
+        let sleeve_extra = (raw_stub_mm * 0.45).clamp(4.5, 9.5);
+        barrel_start + barrel_len + sleeve_extra
+    } else if is_rect {
+        let depth = (raw_stub_mm * 0.55).clamp(6.0, 11.0);
+        depth * 0.55
+    } else if is_barrel {
+        (raw_stub_mm * 0.75).clamp(8.0, 15.0)
+    } else {
+        (raw_stub_mm * 0.48).clamp(4.5, 10.0)
+    };
+    (extent, is_ring, is_barrel, is_rect)
+}
+
 /// Build realistic 3-part bolted RingLug hardware:
 /// 1. Flat stamped ring eye + transition tang + metallic crimp barrel (tin-plated copper/silver),
 /// 2. Concentric flat washer + 6-sided hex nut/bolt clamping on top of the ring eye,
@@ -735,6 +773,47 @@ pub(crate) fn eval_harness_route(
     // 2. Assign logical wires from `doc.harness_netlist` across segments by shortest path on graph.
     let edges: Vec<(String, String, String)> = spec.segments.iter().map(|s| (s.id.clone(), s.from.clone(), s.to.clone())).collect();
     let (routed_wires, wires_by_segment) = assign_wires_to_segments(&doc.harness_netlist, &port_nodes, &edges, spec.netlist_filter.as_deref());
+
+    // 2b. Universal Port Hardware Exit-Extent Coupling:
+    //     Ensure every routed port's straight wire stub clears the FULL axial length of its own
+    //     3D hardware solid (ring-lug barrel + heat-shrink sleeve, Molex/JST/KF301 housing, barrel
+    //     plug, or grommet boot) before any bend can begin. Capped to 42% of the shortest incident
+    //     segment chord so short jumpers remain smooth, and stored back in `stub_length_mm` so both
+    //     wire splines AND procedural hardware solids stay 100% geometrically locked.
+    let mut pre_port_wire_r: BTreeMap<String, f64> = BTreeMap::new();
+    for rw in &routed_wires {
+        let bw = BundleWire { gauge: rw.gauge, insulation: rw.insulation, od_override_mm: rw.od_override_mm, shielded: rw.shielded };
+        let wr = (bw.effective_od_mm() * 0.5).max(0.4);
+        pre_port_wire_r.entry(rw.connection.from_refdes.clone()).and_modify(|r| *r = r.max(wr)).or_insert(wr);
+        pre_port_wire_r.entry(rw.connection.to_refdes.clone()).and_modify(|r| *r = r.max(wr)).or_insert(wr);
+    }
+    let mut node_min_chord: BTreeMap<String, f64> = BTreeMap::new();
+    for seg in &spec.segments {
+        if let (Some(a), Some(b)) = (resolved_nodes.get(&seg.from), resolved_nodes.get(&seg.to)) {
+            let d = a.position.distance(b.position);
+            node_min_chord.entry(seg.from.clone()).and_modify(|m| *m = m.min(d)).or_insert(d);
+            node_min_chord.entry(seg.to.clone()).and_modify(|m| *m = m.min(d)).or_insert(d);
+        }
+    }
+    let mut port_raw_stub_mm: BTreeMap<String, f64> = BTreeMap::new();
+    for node in resolved_nodes.values_mut() {
+        if let ResolvedNodeKind::Port { refdes, stub_length_mm, connector_id, .. } = &mut node.kind {
+            port_raw_stub_mm.insert(refdes.clone(), *stub_length_mm);
+            let meta = st
+                .harness_ports
+                .values()
+                .find(|p| p.refdes == *refdes)
+                .map(|p| p.meta.clone())
+                .or_else(|| doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
+                .unwrap_or_default();
+            let wr = pre_port_wire_r.get(refdes).copied().unwrap_or(1.2);
+            let (hw_exit, _, _, _) = port_hardware_exit_extent_mm(connector_id.as_deref(), &meta, *stub_length_mm, wr);
+            let min_chord = node_min_chord.get(&node.id).copied().unwrap_or(100.0);
+            let max_safe_stub = (min_chord * 0.44).max(*stub_length_mm);
+            let target_stub = (*stub_length_mm).max(hw_exit + 1.0).min(max_safe_stub);
+            *stub_length_mm = target_stub;
+        }
+    }
 
     // 3. Build `SegmentInput`s with resolved interior clips, waypoints, and wire bundles.
     let packing_override = match &spec.packing_factor {
@@ -1206,8 +1285,16 @@ pub(crate) fn eval_harness_route(
 
             if is_ring {
                 let lug_wire_r = port_wire_radius.get(refdes).copied().unwrap_or(max_r);
+                let raw_stub = port_raw_stub_mm.get(refdes).copied().unwrap_or(*stub_length_mm);
+                // Keep sleeve end strictly inside the effective straight wire stub (`*stub_length_mm - 0.5`)
+                // so the conductor ALWAYS exits cleanly out the back of the tapered heat-shrink sleeve!
+                let stud = infer_ring_lug_stud_spec(connector_id.as_deref(), &meta);
+                let eff_wr = lug_wire_r.clamp(0.5, 4.5);
+                let barrel_end = stud.ring_or + 0.4 + (eff_wr * 1.85).clamp(4.0, 7.5);
+                let max_sleeve_extra = (*stub_length_mm - barrel_end - 0.5).clamp(1.5, 9.5);
+                let clamped_stub_for_sleeve = raw_stub.min(max_sleeve_extra / 0.45);
                 for (suffix, body) in
-                    build_ring_lug_hardware(doc, refdes, connector_id.as_deref(), &meta, node.position, *exit_dir, *pad_normal, *stub_length_mm, lug_wire_r)
+                    build_ring_lug_hardware(doc, refdes, connector_id.as_deref(), &meta, node.position, *exit_dir, *pad_normal, clamped_stub_for_sleeve, lug_wire_r)
                 {
                     let body_name = format!("{}:port_{refdes}{suffix}", spec.name);
                     st.bodies.retain(|b| b.name != body_name);
@@ -1220,6 +1307,7 @@ pub(crate) fn eval_harness_route(
                 continue;
             }
 
+            let raw_stub = port_raw_stub_mm.get(refdes).copied().unwrap_or(*stub_length_mm);
             let solid_opt = if let Some(plane) = Plane::from_normal(node.position, *exit_dir) {
                 if is_rect {
                     let pins = meta.pincount.max(2);
@@ -1227,13 +1315,13 @@ pub(crate) fn eval_harness_route(
                     let pitch = if low.contains("jst") || low.contains("ph") { 2.2 } else { 4.2 };
                     let w = (f64::from(cols) * pitch + 2.6).clamp(max_r * 2.1, 34.0);
                     let h = (f64::from(rows) * pitch + 2.4).clamp(max_r * 1.9, 14.0);
-                    let depth = (stub_length_mm * 0.55).clamp(6.0, 11.0);
+                    let depth = (raw_stub * 0.55).clamp(6.0, 11.0).min((*stub_length_mm - 0.5).max(3.0) / 0.55);
                     kernel::extrude(&plane, &[rect_region(w, h)], -depth * 0.45, depth * 0.55).ok().and_then(|mut v| v.pop())
                 } else if is_barrel {
-                    let len = (stub_length_mm * 0.75).clamp(8.0, 15.0);
+                    let len = (raw_stub * 0.75).clamp(8.0, 15.0).min((*stub_length_mm - 0.5).max(4.0));
                     kernel::extrude(&plane, &[circle_region((max_r + 2.0).clamp(4.5, 6.5))], -2.0, len).ok().and_then(|mut v| v.pop())
                 } else {
-                    let boot_len = (stub_length_mm * 0.48).clamp(4.5, 10.0);
+                    let boot_len = (raw_stub * 0.48).clamp(4.5, 10.0).min((*stub_length_mm - 0.5).max(3.0));
                     kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len).ok().and_then(|mut v| v.pop())
                 }
             } else {

@@ -104,6 +104,11 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
         "solid.box",
         json!({"corner": [0, 0, "spine_z"], "length": 80, "width": 80, "height": 20, "operation": "new", "body_name": "SpinePlate"}),
     );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [120, 30, 115], "length": 15, "width": 20, "height": 20, "operation": "new", "body_name": "BayBmiMount"}),
+    );
 
     // 1. Import WireViz netlist.
     let imp = run(&mut s, "harness.wireviz.import", json!({"path": yml_path.to_string_lossy()}));
@@ -637,8 +642,10 @@ fn harness_auto_route_avoids_battery_inside_outer_shell_e2e() {
 #[test]
 fn harness_drc_catches_floating_overhanging_clips_molex_hard_turn_and_unplug_blocker() {
     let mut s = Session::default();
-    // Real sheet-metal belly floor: X=0..220, Y=0..140, Z=0..4 (4 mm steel plate).
+    // Real sheet-metal belly floor: X=0..220, Y=0..140, Z=0..4 (4 mm steel plate) + header standoffs.
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 220, "width": 140, "height": 4, "operation": "new", "body_name": "BellyFloor"}));
+    run(&mut s, "solid.box", json!({"corner": [32, 62, 4], "length": 16, "width": 16, "height": 10, "operation": "new", "body_name": "HeaderA"}));
+    run(&mut s, "solid.box", json!({"corner": [190, 62, 4], "length": 12, "width": 16, "height": 14, "operation": "new", "body_name": "HeaderB"}));
     // Blocking wall placed right in front of J_BLOCKED's exit axis!
     run(&mut s, "solid.box", json!({"corner": [205, 50, 10], "length": 10, "width": 40, "height": 40, "operation": "new", "body_name": "BlockerWall"}));
 
@@ -755,8 +762,11 @@ fn harness_breakout_collars_ring_lug_hardware_library_and_floating_breakout_drc(
     let filt = run(&mut s, "harness.library.list", json!({"filter": "ring_lug"}));
     assert_eq!(filt["connectors"].as_array().unwrap().len(), 4);
 
-    // 2. Chassis floor plate: X=0..240, Y=0..160, Z=0..6.
+    // 2. Chassis floor plate: X=0..240, Y=0..160, Z=0..6 + physical stud pads & PCB header box.
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 240, "width": 160, "height": 6, "operation": "new", "body_name": "ChassisFloor"}));
+    run(&mut s, "solid.box", json!({"corner": [22, 32, 6], "length": 16, "width": 16, "height": 13.4, "operation": "new", "body_name": "StudPadA"}));
+    run(&mut s, "solid.box", json!({"corner": [192, 32, 6], "length": 16, "width": 16, "height": 13.4, "operation": "new", "body_name": "StudPadB"}));
+    run(&mut s, "solid.box", json!({"corner": [112, 112, 6], "length": 16, "width": 16, "height": 14.0, "operation": "new", "body_name": "PcbHeaderMF"}));
 
     // 3. Author netlist with illegal 16 AWG wire into Molex Micro-Fit 3.0 + valid 10 AWG ring-lug power run.
     run(
@@ -1081,8 +1091,12 @@ fn ring_lug_stud_size_governs_hex_nut_independent_of_wire_awg() {
 #[test]
 fn harness_robotics_best_practice_drc_and_clips_suggest() {
     let mut s = Session::default();
-    // Create a flat 260 x 140 x 3 mm steel floor deck at Z = 0..3 mm.
+    // Create a flat 260 x 140 x 3 mm steel floor deck at Z = 0..3 mm + stud/header pads.
     run(&mut s, "solid.box", json!({"corner": [0, -70, 0], "length": 260, "width": 140, "height": 3, "operation": "new", "body_name": "Steel_Deck"}));
+    run(&mut s, "solid.box", json!({"corner": [12, -8, 3], "length": 16, "width": 16, "height": 8.4, "operation": "new", "body_name": "StudPad_JA"}));
+    run(&mut s, "solid.box", json!({"corner": [232, -8, 3], "length": 16, "width": 16, "height": 8.4, "operation": "new", "body_name": "StudPad_JB"}));
+    run(&mut s, "solid.box", json!({"corner": [12, 28, 3], "length": 12, "width": 14, "height": 7.0, "operation": "new", "body_name": "PcbCan_A"}));
+    run(&mut s, "solid.box", json!({"corner": [236, 28, 3], "length": 12, "width": 14, "height": 7.0, "operation": "new", "body_name": "PcbCan_B"}));
 
     run(
         &mut s,
@@ -1166,4 +1180,58 @@ fn harness_robotics_best_practice_drc_and_clips_suggest() {
         }),
     );
     assert_eq!(good["ok"], true, "clamped floor-hugging separated harness must pass ALL checks: {good}");
+}
+
+#[test]
+fn harness_drc_catches_floating_ring_lug_and_molex_ports_and_protects_exit_stubs() {
+    let mut s = Session::default();
+    // Contactor copper pad top at Z = 20.0 mm + thin M5 stud rising to Z = 28.0 mm (simulating Kilovac LEV100!).
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 160, "width": 60, "height": 4, "operation": "new", "body_name": "BasePlate"}));
+    run(&mut s, "solid.box", json!({"corner": [12, -8, 4], "length": 16, "width": 16, "height": 16, "operation": "new", "body_name": "CopperPad"}));
+    run(&mut s, "solid.box", json!({"corner": [18, -2, 20], "length": 4, "width": 4, "height": 8, "operation": "new", "body_name": "ThinStudShaft"}));
+    run(&mut s, "solid.box", json!({"corner": [132, -8, 4], "length": 16, "width": 16, "height": 16, "operation": "new", "body_name": "PcbMolexHeader"}));
+
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "LEV_A1": {"type": "Ring Lug M5 (Contactor)", "pincount": 1, "plating": "tin"},
+                "J_MOLEX": {"type": "Molex Mini-Fit Jr 2P", "mpn": "39-01-2020", "pincount": 2, "plating": "tin"}
+            },
+            "cables": {"W_TEST": {"gauge": "16 AWG", "colors": ["RD"], "insulation": "ptfe"}},
+            "connections": [{"from": "LEV_A1:1", "cable": "W_TEST:1", "to": "J_MOLEX:1"}]
+        }),
+    );
+
+    // 1. Place LEV_A1 floating 2.2 mm up on ThinStudShaft (Z = 22.85 -> bottom at 22.2 vs CopperPad top 20.0)
+    //    with a short 6 mm stub (smaller than the ~17 mm barrel+sleeve!) AND J_MOLEX floating 6 mm off PcbMolexHeader!
+    run(&mut s, "harness.port.create", json!({"refdes": "LEV_A1", "connector_id": "ring_lug_m5", "anchor": [20, 0, 22.85], "exit_dir": [1, 0, 0], "pad_normal": [0, 0, 1], "stub_length": "6 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J_MOLEX", "anchor": [126, 0, 16.0], "exit_dir": [-1, 0, 0], "stub_length": "6 mm"}));
+    run(&mut s, "harness.clip.create", json!({"tag": "CL_MID", "anchor": {"face": [80, 0, 4], "body": "BasePlate"}, "axis": [1, 0, 0], "normal_offset": "14 mm", "is_strain_relief": true}));
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_SEAT",
+            "nodes": [
+                {"id": "p1", "kind": "port", "refdes": "LEV_A1"},
+                {"id": "p2", "kind": "port", "refdes": "J_MOLEX"}
+            ],
+            "segments": [{"id": "s_main", "from": "p1", "to": "p2", "clips": ["CL_MID"], "min_bend_factor": 2.0}]
+        }),
+    );
+
+    let bad = run(&mut s, "harness.check", json!({"harness": "H_SEAT", "check_clearance": false}));
+    assert_eq!(bad["ok"], false, "floating ring lug & floating Molex must fail DRC: {bad}");
+    let pv = bad["port_exit_violations"].as_array().unwrap();
+    assert!(pv.iter().any(|v| v["refdes"] == "LEV_A1" && v["kind"] == "port_floating"), "must catch floating ring lug on stud shaft: {bad}");
+    assert!(pv.iter().any(|v| v["refdes"] == "J_MOLEX" && v["kind"] == "port_floating"), "must catch floating Molex plug: {bad}");
+    assert!(!pv.iter().any(|v| v["kind"] == "wire_exits_side_of_housing"), "auto exit-extent coupling must keep wire straight out of heat-shrink barrel: {bad}");
+
+    // 2. Seat BOTH ports flush onto their physical faces (LEV_A1 at Z = 20.65 -> bottom flush on Z = 20.0; J_MOLEX at X = 132.0)!
+    run(&mut s, "harness.port.edit", json!({"refdes": "LEV_A1", "anchor": [20, 0, 20.65]}));
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_MOLEX", "anchor": [132, 0, 16.0]}));
+    let good = run(&mut s, "harness.check", json!({"harness": "H_SEAT", "check_clearance": false}));
+    assert_eq!(good["ok"], true, "flush-seated ring lug + Molex must pass ALL DRC checks cleanly: {good}");
 }

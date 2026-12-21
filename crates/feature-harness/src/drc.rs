@@ -189,7 +189,8 @@ pub struct PortExitViolation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<String>,
     /// Violation kind (`"short_breakout_turn"`, `"short_stub"`, `"unplug_blocked"`,
-    /// `"ring_lug_non_tangent_exit"`, `"exit_into_owner_body"`, or `"ring_lug_bolt_access_blocked"`).
+    /// `"ring_lug_non_tangent_exit"`, `"exit_into_owner_body"`, `"ring_lug_bolt_access_blocked"`,
+    /// `"port_floating"`, or `"wire_exits_side_of_housing"`).
     pub kind: String,
     /// Measured straight exit run or unplug clearance (mm).
     pub actual_mm: f64,

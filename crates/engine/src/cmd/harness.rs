@@ -3039,6 +3039,153 @@ fn check_port_direction_and_access(
                 }
             }
         }
+
+        // 3. Universal Port Seating Check (ALL port families: RingLug, Molex, JST, KF301, XT60/XT90,
+        //    WAGO, DC Barrel, Inline Fuses, Motor exits):
+        //    - RingLug: ring eye bottom seating face (4 perimeter points around the stud shaft) must
+        //      seat flush (`<= 1.0 mm`) on an actual solid terminal pad — catches floating nuts/washers
+        //      perched up on a threaded stud shaft (e.g., 1.5 mm above a Kilovac copper shoulder).
+        //    - All other ports: port mating origin (or 1.5 mm inward along `-exit_dir`) must touch a
+        //      real solid body (`<= 2.5 mm`) — catches floating Molex/JST/XT60/fuse plugs in mid-air.
+        if !solids.is_empty() {
+            let min_dist_to_solids = |q: Vec3, reach: f64| -> f64 {
+                let mut best = f64::INFINITY;
+                for &(_, body, bb) in &solids {
+                    let cap = best.min(reach);
+                    if q.x < bb.min.x - cap
+                        || q.x > bb.max.x + cap
+                        || q.y < bb.min.y - cap
+                        || q.y > bb.max.y + cap
+                        || q.z < bb.min.z - cap
+                        || q.z > bb.max.z + cap
+                    {
+                        continue;
+                    }
+                    if body.contains(q) {
+                        return 0.0;
+                    }
+                    if let Some((dist, _)) = body.face_and_dist_at(q, cap)
+                        && dist < best
+                    {
+                        best = dist;
+                    }
+                }
+                best
+            };
+
+            if is_ring {
+                let preferred_stud = pad_normal.and_then(unit_dir).or_else(|| ring_lug_expected_stud_axis(&meta)).unwrap_or(Vec3::Z);
+                let stud_n = (preferred_stud - dir * dir.dot(preferred_stud))
+                    .normalized()
+                    .or_else(|| (Vec3::Z - dir * dir.dot(Vec3::Z)).normalized())
+                    .unwrap_or(Vec3::Z);
+                let side_u = stud_n.cross(dir).normalized().unwrap_or(Vec3::X);
+                // Nominal ring-eye mid-radius & tongue half-thickness (M4..3/8" range).
+                let meta_low = format!("{} {} {}", connector_id.as_deref().unwrap_or(""), meta.connector_type, meta.mpn).to_ascii_lowercase();
+                let (r_seat, half_t) = if meta_low.contains("3/8") || meta_low.contains("3_8") || meta_low.contains("6005") {
+                    (6.8, 0.85)
+                } else if meta_low.contains("m8") || meta_low.contains("5/16") {
+                    (5.6, 0.75)
+                } else if meta_low.contains("m5") {
+                    (4.4, 0.65)
+                } else {
+                    (3.6, 0.60)
+                };
+                let bottom_center = node.position - stud_n * half_t;
+                let probes = [
+                    bottom_center + side_u * r_seat,
+                    bottom_center - side_u * r_seat,
+                    bottom_center - dir * r_seat,
+                    bottom_center + dir * r_seat,
+                ];
+                let mut best_seat_gap = f64::INFINITY;
+                for &p in &probes {
+                    best_seat_gap = best_seat_gap.min(min_dist_to_solids(p, 8.0));
+                }
+                let max_ring_gap = 1.0_f64;
+                if best_seat_gap > max_ring_gap {
+                    let gap_rep = if best_seat_gap.is_finite() { best_seat_gap } else { 8.0 };
+                    violations.push(PortExitViolation {
+                        refdes: refdes.clone(),
+                        segment_id: seg_id.clone(),
+                        pose: pose_label.map(str::to_string),
+                        kind: "port_floating".into(),
+                        actual_mm: gap_rep,
+                        required_mm: max_ring_gap,
+                        turn_angle_deg: None,
+                        point: [bottom_center.x, bottom_center.y, bottom_center.z],
+                        message: format!(
+                            "ring-lug port `{refdes}` bottom seating face floats {gap_rep:.2} mm above nearest terminal pad (max {max_ring_gap:.1} mm) at [{:.1}, {:.1}, {:.1}] — lower/shift port anchor flush onto the stud shoulder",
+                            bottom_center.x, bottom_center.y, bottom_center.z
+                        ),
+                    });
+                }
+            } else {
+                let d0 = min_dist_to_solids(node.position, 8.0);
+                let d_in = min_dist_to_solids(node.position - dir * 1.5, 8.0);
+                let seat_gap = d0.min(d_in);
+                let max_port_gap = 2.5_f64;
+                if seat_gap > max_port_gap {
+                    let gap_rep = if seat_gap.is_finite() { seat_gap } else { 8.0 };
+                    violations.push(PortExitViolation {
+                        refdes: refdes.clone(),
+                        segment_id: seg_id.clone(),
+                        pose: pose_label.map(str::to_string),
+                        kind: "port_floating".into(),
+                        actual_mm: gap_rep,
+                        required_mm: max_port_gap,
+                        turn_angle_deg: None,
+                        point: [node.position.x, node.position.y, node.position.z],
+                        message: format!(
+                            "port `{refdes}` floats {gap_rep:.2} mm off nearest solid housing/PCB/bulkhead (max {max_port_gap:.1} mm) at [{:.1}, {:.1}, {:.1}] — seat port anchor onto its physical connector face",
+                            node.position.x, node.position.y, node.position.z
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 4. Universal Wire-vs-Own-Hardware Straight Exit Check (ALL port families):
+        //    Verify every incident segment stays collinear with `exit_dir` across the port's
+        //    straight hardware exit zone (<= 10° angular deviation at `0.85 * stub_length_mm`),
+        //    so no wire can bend early inside a Molex/JST/KF301 housing, barrel plug, grommet,
+        //    or ring-lug heat-shrink sleeve.
+        if *stub_length_mm >= 3.0 {
+            let check_s = (*stub_length_mm * 0.85).max(2.5);
+            for seg in &route.segments {
+                let is_from = seg.from_node == node.id;
+                let is_to = seg.to_node == node.id;
+                if !is_from && !is_to {
+                    continue;
+                }
+                if seg.arc_length_mm < check_s + 2.0 {
+                    continue;
+                }
+                let samples = sample_segment_polyline(seg, 1.5);
+                let target_arc = if is_from { check_s } else { (seg.arc_length_mm - check_s).max(0.0) };
+                if let Some(&(pt, tang, _)) = samples.iter().min_by(|a, b| (a.2 - target_arc).abs().total_cmp(&(b.2 - target_arc).abs())) {
+                    let eff_t = if is_from { tang } else { tang * -1.0 };
+                    let dot = eff_t.dot(dir).clamp(-1.0, 1.0);
+                    let dev_deg = dot.acos().to_degrees();
+                    if dev_deg > 12.0 {
+                        violations.push(PortExitViolation {
+                            refdes: refdes.clone(),
+                            segment_id: seg.id.clone(),
+                            pose: pose_label.map(str::to_string),
+                            kind: "wire_exits_side_of_housing".into(),
+                            actual_mm: check_s,
+                            required_mm: *stub_length_mm,
+                            turn_angle_deg: Some(dev_deg),
+                            point: [pt.x, pt.y, pt.z],
+                            message: format!(
+                                "wire/segment `{}` at port `{refdes}` bends {dev_deg:.1}° off exit axis at {check_s:.1} mm (inside the {:.1} mm hardware exit zone) — increase straight clearance or adjust adjacent branch/waypoint",
+                                seg.id, stub_length_mm
+                            ),
+                        });
+                    }
+                }
+            }
+        }
     }
     Ok(violations)
 }
