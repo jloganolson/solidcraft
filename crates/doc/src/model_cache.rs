@@ -1644,6 +1644,14 @@ impl Model {
         {
             return Err(bad("saved model: member records need reevaluation"));
         }
+        if doc.features.iter().any(|f| {
+            matches!(
+                f.kind,
+                FeatureKind::HarnessPort { .. } | FeatureKind::HarnessClip { .. } | FeatureKind::HarnessRoute { .. }
+            )
+        }) {
+            return Err(bad("saved model: harness runtime metadata needs reevaluation"));
+        }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
         // the originating feature before any retained certificate can be used for an export.

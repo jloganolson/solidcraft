@@ -2668,58 +2668,62 @@ fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearan
             })
             .collect();
         if !sheath_list.is_empty() && !wire_segments.is_empty() {
-            let all_wire_names: Vec<String> = wire_segments.keys().cloned().collect();
-            let all_sheath_names: Vec<String> = sheath_list.iter().map(|(s, _)| s.clone()).collect();
-            let sheath_seg_map: BTreeMap<String, String> = sheath_list.into_iter().collect();
             let seg_endpoints: BTreeMap<&str, (&str, &str)> = route
                 .segments
                 .iter()
                 .map(|seg| (seg.id.as_str(), (seg.from_node.as_str(), seg.to_node.as_str())))
                 .collect();
-            let reply = super::interference::interference(
-                s,
-                &json!({ "bodies": all_wire_names, "against": all_sheath_names }),
-            )?;
-            for o in reply.get("interferences").and_then(Value::as_array).into_iter().flatten() {
-                let a = get_str(o, "a");
-                let b = get_str(o, "b");
-                let (wb, sb) = if wire_segments.contains_key(&a) { (a, b) } else { (b, a) };
-                let Some(seg_id) = sheath_seg_map.get(&sb) else { continue };
-                let Some(w_segs) = wire_segments.get(&wb) else { continue };
-                if w_segs.contains(seg_id.as_str()) {
-                    // Wire belongs inside this sheath — expected.
+            // Filter per sheath BEFORE calling OCCT interference so wires inside their own sheath
+            // (or sharing a flush Y-branch endpoint with it) never trigger redundant NURBS booleans!
+            for (sb, seg_id) in &sheath_list {
+                let sheath_ends = seg_endpoints.get(seg_id.as_str()).copied();
+                let foreign_wires: Vec<String> = wire_segments
+                    .iter()
+                    .filter(|(_, w_segs)| {
+                        if w_segs.contains(seg_id.as_str()) {
+                            return false;
+                        }
+                        if let Some((sa, sb_node)) = sheath_ends {
+                            let shares_node = w_segs.iter().any(|&ws_id| {
+                                seg_endpoints
+                                    .get(ws_id)
+                                    .is_some_and(|&(wa, wb_node)| sa == wa || sa == wb_node || sb_node == wa || sb_node == wb_node)
+                            });
+                            if shares_node {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .map(|(wb, _)| wb.clone())
+                    .collect();
+                if foreign_wires.is_empty() {
                     continue;
                 }
-                let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(0.0);
-                if vol < 0.25 {
-                    continue;
-                }
-                let center = parse_point3(o.get("center"));
-                // Excuse flush Y-junction collar overlap ONLY when the sheath's segment shares a branch
-                // node with one of the wire's own segments AND the overlap center sits at that junction.
-                if let (Some(c), Some(&(sa, sb_node))) = (center, seg_endpoints.get(seg_id.as_str())) {
-                    let at_shared_branch = w_segs.iter().any(|&ws_id| {
-                        seg_endpoints.get(ws_id).is_some_and(|&(wa, wb_node)| {
-                            [sa, sb_node].into_iter().any(|shared| {
-                                (shared == wa || shared == wb_node)
-                                    && route.nodes.get(shared).is_some_and(|n| (n.position - c).length() <= 35.0)
-                            })
-                        })
-                    });
-                    if at_shared_branch {
+                let reply = super::interference::interference(
+                    s,
+                    &json!({ "bodies": [sb], "against": foreign_wires }),
+                )?;
+                for o in reply.get("interferences").and_then(Value::as_array).into_iter().flatten() {
+                    let a = get_str(o, "a");
+                    let b = get_str(o, "b");
+                    let wb = if a == *sb { b } else { a };
+                    let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(0.0);
+                    if vol < 0.25 {
                         continue;
                     }
+                    let center = parse_point3(o.get("center"));
+                    hits.push(ClearanceHit {
+                        harness_body: wb,
+                        other_body: sb.clone(),
+                        pose: pose_label.map(str::to_string),
+                        distance_mm: 0.0,
+                        required_clearance_mm: clearance_mm,
+                        overlap: true,
+                        volume_mm3: Some(vol),
+                        point: center.map(|c| [c.x, c.y, c.z]),
+                    });
                 }
-                hits.push(ClearanceHit {
-                    harness_body: wb,
-                    other_body: sb,
-                    pose: pose_label.map(str::to_string),
-                    distance_mm: 0.0,
-                    required_clearance_mm: clearance_mm,
-                    overlap: true,
-                    volume_mm3: Some(vol),
-                    point: center.map(|c| [c.x, c.y, c.z]),
-                });
             }
         }
     }
