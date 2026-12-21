@@ -51,7 +51,7 @@ fn infer_termination_style(connector_type: &str, mpn: &str, terminal_mpn: &str) 
         TerminationStyle::Bullet
     } else if low.contains("quick") || low.contains("spade") || low.contains("faston") || low.contains("520151") || low.contains("520183") || low.contains("omron") || low.contains("v-15g") {
         TerminationStyle::QuickDisconnect
-    } else if low.contains("potted") || low.contains("flying lead") || low.contains("factory") || low.contains("hub motor") {
+    } else if low.contains("potted") || low.contains("flying lead") || low.contains("factory") || low.contains("hub motor") || low.contains("integral-axle") || low.contains("hollow-axle") {
         TerminationStyle::FactoryPotted
     } else if low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") || low.contains("kf301") {
         TerminationStyle::ScrewFerrule
