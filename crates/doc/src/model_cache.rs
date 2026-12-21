@@ -793,6 +793,14 @@ impl Model {
         if has_legacy_names(doc) {
             return Some("the design still uses legacy face or edge names");
         }
+        if doc.features.iter().any(|f| {
+            matches!(
+                f.kind,
+                FeatureKind::HarnessPort { .. } | FeatureKind::HarnessClip { .. } | FeatureKind::HarnessRoute { .. }
+            )
+        }) {
+            return Some("the design contains harness features whose runtime metadata is rebuilt on open");
+        }
         if self.results.iter().any(|r| {
             r.error.is_none()
                 && r.import_report.as_ref().is_some_and(|report| {

@@ -1461,3 +1461,75 @@ fn harness_multi_wire_ring_lug_builds_stacked_lug_and_passes_drc() {
     let chk = run(&mut s, "harness.check", json!({"harness": "H_STACK", "check_clearance": false}));
     assert_eq!(chk["ok"], true, "multi-wire stacked RingLug must pass ALL DRC checks: {chk}");
 }
+
+#[test]
+fn drc_catches_foreign_sheath_clip_and_undersized_clip_standoff() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 180, "width": 120, "height": 5, "operation": "new", "body_name": "Wall"}));
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "J1": {"type": "Generic 1P", "pincount": 1, "plating": "tin"},
+                "J2": {"type": "Generic 1P", "pincount": 1, "plating": "tin"},
+                "J3": {"type": "Generic 1P", "pincount": 1, "plating": "tin"},
+                "J4": {"type": "Generic 1P", "pincount": 1, "plating": "tin"}
+            },
+            "cables": {
+                "W_TRUNK": {"gauge": "8 AWG", "colors": ["RD"], "insulation": "silicone"},
+                "W_CROSS": {"gauge": "16 AWG", "colors": ["YE"], "insulation": "ptfe"}
+            },
+            "connections": [
+                {"from": "J1:1", "cable": "W_TRUNK:1", "to": "J2:1"},
+                {"from": "J3:1", "cable": "W_CROSS:1", "to": "J4:1"}
+            ]
+        }),
+    );
+    // Trunk runs along X at Z=15 with a thick PET braid; W_CROSS cuts straight across it at the same Z=15!
+    run(&mut s, "harness.port.create", json!({"refdes": "J1", "anchor": [20, 60, 15], "exit_dir": [1, 0, 0], "pad_normal": [1, 0, 0]}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J2", "anchor": [160, 60, 15], "exit_dir": [-1, 0, 0], "pad_normal": [-1, 0, 0]}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J3", "anchor": [90, 20, 9.5], "exit_dir": [0, 1, 0], "pad_normal": [0, 1, 0]}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J4", "anchor": [90, 100, 9.5], "exit_dir": [0, -1, 0], "pad_normal": [0, -1, 0]}));
+    // Undersized standoff clip: 8 AWG (6.0 mm OD) + 2x0.5 mm braid = 7.0 mm OD (r=3.5 mm), but normal_offset is only 2.2 mm!
+    run(
+        &mut s,
+        "harness.clip.create",
+        json!({"tag": "CL_LOW", "anchor": {"face": [60, 60, 5], "body": "Wall"}, "axis": [1, 0, 0], "normal_offset": "2.2 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_CLIP",
+            "wire_mode": "individual",
+            "sheath_mode": "solid",
+            "nodes": [
+                {"id": "J1", "kind": "port", "refdes": "J1"},
+                {"id": "J2", "kind": "port", "refdes": "J2"},
+                {"id": "J3", "kind": "port", "refdes": "J3"},
+                {"id": "J4", "kind": "port", "refdes": "J4"}
+            ],
+            "segments": [
+                {"id": "SEG_TRUNK", "from": "J1", "to": "J2", "clips": ["CL_LOW"], "covering": {"kind": "braid", "wall_mm": 0.5}},
+                {"id": "SEG_CROSS", "from": "J3", "to": "J4"}
+            ]
+        }),
+    );
+    let chk = run(
+        &mut s,
+        "harness.check",
+        json!({"harness": "H_CLIP", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}),
+    );
+    assert_eq!(chk["ok"], false, "foreign sheath piercing and undersized standoff must fail DRC: {chk}");
+    let ch = chk["clearance_hits"].as_array().unwrap();
+    assert!(
+        ch.iter().any(|h| h["harness_body"] == "H_CLIP:wire_W_CROSS_1" && h["other_body"] == "H_CLIP:sheath_SEG_TRUNK"),
+        "expected foreign-sheath B-Rep overlap hit: {chk}"
+    );
+    let cav = chk["clip_anchor_violations"].as_array().unwrap();
+    assert!(
+        cav.iter().any(|v| v["clip_tag"] == "CL_LOW" && v["kind"] == "standoff_too_small"),
+        "expected standoff_too_small clip anchor violation: {chk}"
+    );
+}

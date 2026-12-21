@@ -57,12 +57,14 @@ Follow **Aerospace / Mobile Robotics Best Practice**:
 
 ---
 
-## Stage 3 — Programmatic Validation (`harness.check` — Zero Tolerance)
-Run `harness.check` with **all 17 robotics checks enabled** (pass the same `keepout_zones` and `keep_inside_bounds` used in creation, plus `sweep_joints` for any moving mechanism!):
+## Stage 3 — Programmatic Validation (`harness.check` — Zero Tolerance, NEVER Disable Clearance)
+- **HARD RULE — NEVER pass `check_clearance: false`!** SolidCraft's `harness.check` runs fast AABB-pruned exact B-Rep interference (`clearance_mm: 0.0` default) against **every non-harness solid body** AND **every intra-harness foreign braided sheath** (`wire_W` vs `sheath_S` for `S ∉ wire_W.segment_ids`) in seconds. Turning `check_clearance` off blinds you to wires/sheaths sinking into walls, contactors, batteries, or neighboring sleeves.
+- **HARD RULE — Full BOM Mounted-Component Completeness:** `completeness_violations == 0` only verifies wires declared inside the netlist. Always cross-check **every electronic/sensor component physically mounted in the assembly** (including off-the-shelf USB-C / Ethernet / camera patch cables, e.g. depth camera → compute) so no mounted hardware is left unmodeled or uncabled.
+- Run `harness.check` with **all 18 robotics checks enabled** (pass the same `keepout_zones` and `keep_inside_bounds` used in creation, plus `sweep_joints` for any moving mechanism!):
 - `bend_violations == 0` (exact interval-certified `R_min` on both bundle and individual wires)
-- `clearance_hits == 0` (`0.0 mm³` overlap, `>= 2.0 mm` clearance)
+- **`clearance_hits == 0`** (`0.0 mm³` exact B-Rep overlap across ALL wires + ALL sheaths vs. ALL chassis/component solids AND intra-harness foreign-sheath collisions!)
 - `port_exit_violations == 0` (universal `port_floating` seating on all lugs/Molex/JST/barrels/fuses, `port_exit_not_face_normal` planar wall exit alignment, `wire_exits_side_of_housing` straight hardware exit, tangent ring lugs, socket-wrench access, AWG/OD crimp cavity fit, unplug clearance)
-- `clip_anchor_violations == 0` (zero floating clips, zero edge overhangs, zero floating breakouts)
+- **`clip_anchor_violations == 0`** (zero floating clips, zero edge overhangs, zero floating breakouts, **AND zero `standoff_too_small` clips** where `normal_offset < routed_outer_radius` incl. braid wall!)
 - `unsupported_span_violations == 0` (`<= 150 mm` static, `<= 120 mm` for `<= 10 AWG`)
 - `floating_wire_violations == 0` (zero static mid-spans floating `> 25 mm` off structure for `> 60 mm`)
 - `keepout_violations == 0` (zero PCB/heatsink intrusions, zero outside-chassis escapes)
@@ -75,8 +77,11 @@ Run `harness.check` with **all 17 robotics checks enabled** (pass the same `keep
 
 ---
 
-## Stage 4 — Agentic Visual & Shop-Floor Technician Critic Sign-Off (Mandatory 6-View Check)
-Programmatic DRC cannot verify every human-craft detail. Before declaring a harness done, capture and inspect **6 mandatory camera angles** (both solid-sheath and peeled-sheath modes), **applying a Shop-Floor Technician Neatness Rubric** (*"if you were bolting these clamps with a 7 mm socket wrench and dressing stiff 8 AWG silicone cables by hand, would this panel look clean and be pleasant to assemble?"*):
+## Stage 4 — Agentic Visual & Shop-Floor Technician Critic Sign-Off (Mandatory Unscoped Audit)
+Programmatic DRC cannot verify every human-craft detail — and a narrowly-scoped Critic prompt can miss real bugs. Every independent Naive Hardware Critic MUST run:
+1. **Unscoped `harness.check(check_clearance: true)`** AND unscoped `inspect.interference(bodies=ALL wires+sheaths, against=ALL non-harness bodies)` — NEVER scope B-Rep interference to only "newly added parts"!
+2. **Mounted-Component BOM Audit** — list every PCB, sensor, camera, motor, contactor, fuse, and switch mounted in the assembly and confirm its 3D body AND cable/connector are present (or explicitly deferred by ECO).
+3. **6 Mandatory Camera Angles (Solid + Peeled Sheath) with Shop-Floor Technician Neatness Rubric** (*"if you were bolting these clamps with a 7 mm socket wrench and dressing stiff 8 AWG silicone cables by hand, would this panel look clean and be pleasant to assemble?"*):
 - **Shop-Floor Neatness Checks:** Zero unbundled diagonal X-crossings on flat bulkheads, zero crowded lone P-clamps bolted at conflicting odd angles, inline fuses grouped in an accessible serviceable bank, parallel runs consolidated into aligned horizontal/vertical shared clamps, and zero unnecessary S-curve detours.
 1. **Full 3/4 Overview** — verify nothing hangs outside the chassis footprint, near wheels/casters, or through bare cutouts.
 2. **PCB Top-Down Close-Up** — verify zero wires arch over components, test points, or mounting screws.

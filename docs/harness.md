@@ -6,7 +6,7 @@ Unlike ad-hoc spline tubes, every harness in this engine combines:
 
 1. **Logical Netlist + Pin-to-Pin Wire Graph** (`harness.netlist.set` or bi-directional comment-preserving **WireViz YAML** import/sync)
 2. **Exact Physical 3D Geometry** — individual color-coded IEC wires with true circle-packed cross-sections, peelable PET/loom sheathing with heat-shrink end cuffs, realistic 3D connector housings, stacked bolted ring-lug hardware (eye + washer + hex nut + tapered heat-shrink sleeve), and chassis-seated P-clamp collars
-3. **17-Check Deterministic B-Rep & Electrical DRC** (`harness.check`) — interval-certified bend radius (bundle + individual wires), exact B-Rep clearance, universal port seating (`port_floating`), planar face-normal exit alignment (`port_exit_not_face_normal`), straight hardware exit extent (`wire_exits_side_of_housing`), tangent ring lugs + overhead wrench access, crimp AWG/OD cavity limits, clip anchoring & edge margins, unsupported span spacing, mid-span floating-wire detection, keepout & chassis-envelope containment, sheet-metal cutout edge protection, power-vs-signal EMI proximity, plating parity, multi-pose kinematic joint sweeps (`sweep_joints`), **unbundled wire-to-wire X-crossing detection (`wire_crossing_violations`)**, and **adjacent P-clamp bolt/wrench crowding detection (`clip_crowding_violations`)**
+3. **18-Check Deterministic B-Rep & Electrical DRC** (`harness.check`) — interval-certified bend radius (bundle + individual wires), fast AABB-pruned exact B-Rep solid clearance against all chassis/component solids **plus intra-harness foreign-sheath collision detection**, universal port seating (`port_floating`), planar face-normal exit alignment (`port_exit_not_face_normal`), straight hardware exit extent (`wire_exits_side_of_housing`), tangent ring lugs + overhead wrench access, crimp AWG/OD cavity limits, clip anchoring, edge margins, **and clip standoff vs. routed bundle+braid outer radius (`standoff_too_small`)**, unsupported span spacing, mid-span floating-wire detection, keepout & chassis-envelope containment, sheet-metal cutout edge protection, power-vs-signal EMI proximity, plating parity, multi-pose kinematic joint sweeps (`sweep_joints`), **unbundled wire-to-wire X-crossing detection (`wire_crossing_violations`)**, and **adjacent P-clamp bolt/wrench crowding detection (`clip_crowding_violations`)**
 4. **Deterministic Auto-Routing, Relaxation & Clamp Placement** (`harness.route.auto` with same-class `trunk_attract_weight`, `harness.route.relax`, `harness.clips.suggest` with orthogonal axis snapping & shared multi-wire clamp clustering)
 5. **Extensible Runtime Connector Catalog** (`harness.library.list`, `harness.library.load`)
 6. **Manufacturing Deliverables** — structured BOM + From-To cut list (`harness.bom`), 1:1 collision-free 2D nailboard drawings with automatic dense-cluster label repulsion and leader lines (`harness.nailboard.export` → SVG / DXF / PDF / PNG), and step-by-step builder guides (`harness.guide.export` → HTML / Markdown)
@@ -28,14 +28,14 @@ Unlike ad-hoc spline tubes, every harness in this engine combines:
 | `harness.route.auto` | Obstacle-aware 3D auto-router honoring `keep_inside_bounds`, `keepout_zones`, `wall_bodies` hugging, `trunk_attract_weight` same-class highway bundling, `avoid_existing_harnesses`, and `emi_avoid_mm` power-vs-signal separation. |
 | `harness.route.relax` | Deterministic post-route solver that auto-clocks `TangentToPad` ring lugs toward their first branch/clip and iteratively relaxes waypoints, branch tangents, and branch offsets until bend violations reach zero (`apply: false` supported for dry-run previews). |
 | `harness.clips.suggest` | Automatically discover backed structural frame faces with verified M4 edge margins along unsupported spans, snap bulkhead axes orthogonally (`snap_orthogonal`), cluster parallel spans into shared multi-wire clamps (`merge_within_mm`), and optionally place P-clamps (`apply: true`). |
-| `harness.check` | Run the full 17-check deterministic electrical + B-Rep mechanical + harness self-hygiene + kinematic joint-sweep DRC suite and emit frame mounting-hole coordinates. |
+| `harness.check` | Run the full 18-check deterministic electrical + B-Rep mechanical + harness self-hygiene + kinematic joint-sweep DRC suite and emit frame mounting-hole coordinates. |
 | `harness.bom` | Export exact 3D cut-length wire lists, spool rollups, connector/terminal BOMs, and harness copper + total mass (JSON / CSV). |
 | `harness.nailboard.export` | Flatten 3D harness trees to collision-free 1:1 2D nailboards with bend compensation, dense-cluster label repulsion + leader lines, calibration scale bar, From-To table, and title block (SVG / DXF / PDF / PNG). |
 | `harness.guide.export` | Generate a complete naive-builder HTML or Markdown fabrication & chassis installation guide with step-by-step checklist and M4 clamp drill table. |
 
 ---
 
-## The 17 Deterministic DRC Checks (`harness.check`)
+## The 18 Deterministic DRC Checks (`harness.check`)
 
 1. **Exact Bend Radius (`bend_violations`)** — interval-certified minimum curvature radius `R_min >= max(k_bend * OD, floor)` on both bundle centerlines and every individual packed conductor.
 2. **Clip Aperture Fill (`clip_fill_violations`)** — bundle OD including outer covering must fit inside every clip's `max_bundle_od`.
@@ -47,13 +47,14 @@ Unlike ad-hoc spline tubes, every harness in this engine combines:
 8. **Universal Straight Hardware Exit Extent (`wire_exits_side_of_housing`)** — spline straight stubs are coupled to each port's 3D hardware length (ring-lug barrel + tapered sleeve, Molex/JST housing, barrel plug, grommet boot) and verified to stay within `<= 12°` of `exit_dir` across the hardware exit zone.
 9. **Ring-Lug Tangent Exit & Wrench Access (`ring_lug_non_tangent_exit`, `ring_lug_bolt_access_blocked`)** — enforces flat tangent exits on bolted studs and `>= 24 mm` unobstructed overhead socket-wrench clearance along `+pad_normal`.
 10. **Crimp Contact AWG & Jacket OD Cavity (`crimp_awg_mismatch`, `wire_od_exceeds_cavity`)** — checks every wire against its built-in or user-loaded connector family's approved crimp contact specs.
-11. **Exact B-Rep Solid Clearance (`clearance_hits`)** — zero overlap and minimum clearance (`clearance_mm`) against all chassis/PCB/mechanical solids.
-12. **Clip Structural Anchoring & Edge Margin (`clip_anchor_violations`)** — catches floating clips, overhanging sheet-metal edges, and unsupported mid-air breakouts, while reporting exact M4 mounting hole coordinates.
+11. **Fast Exact B-Rep Solid & Foreign-Sheath Clearance (`clearance_hits`)** — uses AABB-pruned exact OCCT interference (`clearance_mm: 0.0` default, or `inspect.clearance` when `clearance_mm > 0`) to prove `0.0 mm³` overlap across **all wires and all sheaths** vs. every non-harness chassis/PCB/mechanical solid, **and** verifies no individual wire pierces a braided/conduit sheath belonging to another segment.
+12. **Clip Structural Anchoring, Edge Margin & Standoff (`clip_anchor_violations`)** — catches floating clips, overhanging sheet-metal edges, unsupported mid-air breakouts, **and undersized clip standoffs (`standoff_too_small`) where `normal_offset < routed_outer_radius` (including braid wall)**, while reporting exact M4 mounting hole coordinates.
 13. **Unsupported Span & Mid-Span Floating Wires (`unsupported_span_violations`, `floating_wire_violations`)** — enforces `<= 150 mm` clamp spacing (`<= 120 mm` for `<= 10 AWG`) and catches static mid-spans floating `> 25 mm` off structure.
 14. **Keepout Zones, Chassis Envelope, Edge Protection & EMI (`keepout_violations`, `edge_protection_violations`, `emi_violations`)** — protects PCB/heatsink service volumes, keeps wires inside outer shell bounds, requires grommets/conduit at thin sheet-metal cutouts, and separates `<= 12 AWG` power from sensitive signal cables (`>= 10 mm`).
 15. **Netlist Completeness & Dynamic Joint Sweeps (`completeness_violations`, `over_stretch_violations`)** — verifies 100% of scoped netlist connections are routed and sweeps articulated assembly joints (`sweep_joints`) to prove zero over-stretch or interference across the full range of motion.
 16. **Unbundled Wire Crossing & Self-Collision (`wire_crossing_violations`)** — checks exact 3D segment-to-segment distance across all non-incident, non-clip-sharing harness segments (`min_wire_crossing_gap_mm`, default `1.5 mm`), catching physically impossible coplanar bulkhead X-crossings and wire-through-wire jumps.
 17. **Adjacent P-Clamp Crowding & Wrench Clearance (`clip_crowding_violations`)** — enforces realistic M4 bolt/socket-driver spacing between adjacent clamps (`min_clip_spacing_mm`, default `26.0 mm` on the same mounting plane/body), prompting consolidation into shared multi-wire clamps instead of tightly crowded lone clamps.
+18. **Clip Standoff vs. Bundle+Braid Outer Radius (`standoff_too_small`)** — enforces `clip.normal_offset >= (bundle_od + 2 * covering_wall) / 2` so surface-mounted P-clamps never sink covered trunks into bulkhead walls or rails.
 
 ---
 
@@ -113,6 +114,6 @@ Bundle the included agent skill [`skills/solidcraft-harness/SKILL.md`](../skills
 
 1. **Plan, Backbone Topology & Placement-Before-Routing** (declare trunk highways, group inline fuses on the matching feed/load side to avoid ratsnest crossings, keepouts, stay-inside bounds, real multi-feature enclosures)
 2. **Programmatic Authoring** (`harness.library.load` → `harness.port.create` → `harness.route.auto` with `trunk_attract_weight` → `harness.route.relax` → `harness.clips.suggest` with orthogonal snapping & shared-clamp merging)
-3. **Zero-Tolerance 17-Check DRC** (`harness.check`)
+3. **Zero-Tolerance 18-Check DRC** (`harness.check` — NEVER disable `check_clearance`)
 4. **6-View Shop-Floor Technician Visual Critic Review** (solid + peeled sheath views + zoomed port macros + fastener/clamp ergonomics)
 5. **Manufacturing Export & Mechanical Back-Sync** (BOM, 1:1 nailboard, HTML guide, WireViz length sync, and M4 clamp drill holes).

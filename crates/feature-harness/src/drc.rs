@@ -164,12 +164,12 @@ pub struct OverStretchViolation {
     pub message: String,
 }
 
-/// Geometric clearance or interference hit against chassis/other bodies.
+/// Geometric clearance or interference hit against chassis/other bodies (or foreign harness sheaths).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClearanceHit {
     /// Harness segment body name.
     pub harness_body: String,
-    /// Colliding or too-close chassis body name.
+    /// Colliding or too-close chassis body (or foreign sheath) name.
     pub other_body: String,
     /// Optional pose description for kinematic sweeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +180,12 @@ pub struct ClearanceHit {
     pub required_clearance_mm: f64,
     /// True if solid overlap occurred.
     pub overlap: bool,
+    /// Exact shared B-Rep volume (mm³) when `overlap == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mm3: Option<f64>,
+    /// Approximate 3D world center of the collision/near-miss (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<[f64; 3]>,
 }
 
 /// Port wire-exit strain-relief, cramped branch-turn, or unplug-clearance violation.

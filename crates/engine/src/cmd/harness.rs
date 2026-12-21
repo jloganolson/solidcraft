@@ -2550,66 +2550,180 @@ fn in_contact_zone(zones: &[(Vec3, f64)], pt: Vec3) -> bool {
 fn check_route_clearance(s: &mut Session, route: &EvaluatedHarnessRoute, clearance_mm: f64, pose_label: Option<&str>) -> Result<Vec<ClearanceHit>> {
     let ws = s.world_state()?;
     let all_harness_bodies: BTreeSet<&str> = route.bodies.iter().map(String::as_str).collect();
-    let seg_bodies: Vec<&str> = if route.segment_bodies.is_empty() {
-        route.bodies.iter().map(String::as_str).collect()
+    let seg_bodies: Vec<String> = if route.segment_bodies.is_empty() {
+        route.bodies.clone()
     } else {
-        route.segment_bodies.iter().map(String::as_str).collect()
+        route.segment_bodies.clone()
     };
     let other_bodies: Vec<String> =
         ws.bodies.iter().map(|b| b.name.as_str()).filter(|n| !all_harness_bodies.contains(*n)).map(str::to_string).collect();
-    if other_bodies.is_empty() || seg_bodies.is_empty() {
+    if seg_bodies.is_empty() {
         return Ok(Vec::new());
     }
-    let mut pairs = Vec::new();
-    for hb in &seg_bodies {
-        for ob in &other_bodies {
-            pairs.push(json!([hb, ob]));
-        }
-    }
-    let reply = super::clearance::clearance(s, &json!({ "pairs": pairs, "clearance": clearance_mm.max(0.0) }))?;
+
     let mut hits = Vec::new();
     let get_str = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
-        let a = get_str(o, "a");
-        let b = get_str(o, "b");
-        let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
-        let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
-        // Only excuse microscopic tangential seating (< 1.5 mm³) directly at a port face or clip collar;
-        // any real solid penetration — even into an owning chassis/PCB body — is always reported!
-        if vol < 1.5 && parse_point3(o.get("center")).is_some_and(|c| in_contact_zone(&route.contact_zones, c)) {
-            continue;
-        }
-        hits.push(ClearanceHit {
-            harness_body: hb,
-            other_body: ob,
-            pose: pose_label.map(str::to_string),
-            distance_mm: 0.0,
-            required_clearance_mm: clearance_mm,
-            overlap: true,
-        });
-    }
-    for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(d) = n.get("distance_mm").and_then(Value::as_f64)
-            && d < clearance_mm
-        {
-            let a = get_str(n, "a");
-            let b = get_str(n, "b");
-            let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
-            // Shallow face approach right at a connector port face or P-clamp/grommet collar is expected seating.
-            let near_pt = parse_point3(n.get("from")).or_else(|| parse_point3(n.get("to")));
-            if near_pt.is_some_and(|pt| in_contact_zone(&route.contact_zones, pt)) {
-                continue;
+
+    if !other_bodies.is_empty() {
+        if clearance_mm <= 1e-6 {
+            // Fast exact B-Rep interference with sort-and-sweep AABB + boundary pruning and Rayon parallelism.
+            let reply = super::interference::interference(s, &json!({ "bodies": seg_bodies, "against": other_bodies }))?;
+            for o in reply.get("interferences").and_then(Value::as_array).into_iter().flatten() {
+                let a = get_str(o, "a");
+                let b = get_str(o, "b");
+                let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+                let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+                let center = parse_point3(o.get("center"));
+                // Only excuse microscopic tangential seating (< 1.5 mm³) directly at a port face or clip collar;
+                // any real solid penetration — even into an owning chassis/PCB body — is always reported!
+                if vol < 1.5 && center.is_some_and(|c| in_contact_zone(&route.contact_zones, c)) {
+                    continue;
+                }
+                hits.push(ClearanceHit {
+                    harness_body: hb,
+                    other_body: ob,
+                    pose: pose_label.map(str::to_string),
+                    distance_mm: 0.0,
+                    required_clearance_mm: clearance_mm,
+                    overlap: true,
+                    volume_mm3: vol.is_finite().then_some(vol),
+                    point: center.map(|c| [c.x, c.y, c.z]),
+                });
             }
-            hits.push(ClearanceHit {
-                harness_body: hb,
-                other_body: ob,
-                pose: pose_label.map(str::to_string),
-                distance_mm: d,
-                required_clearance_mm: clearance_mm,
-                overlap: false,
-            });
+        } else {
+            // Pass `bodies` + `against` directly so `inspect.clearance` prunes by AABB + mesh BVH
+            // instead of materializing an O(N*M) explicit pairs list.
+            let reply = super::clearance::clearance(
+                s,
+                &json!({ "bodies": seg_bodies, "against": other_bodies, "clearance": clearance_mm }),
+            )?;
+            for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
+                let a = get_str(o, "a");
+                let b = get_str(o, "b");
+                let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+                let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+                let center = parse_point3(o.get("center"));
+                if vol < 1.5 && center.is_some_and(|c| in_contact_zone(&route.contact_zones, c)) {
+                    continue;
+                }
+                hits.push(ClearanceHit {
+                    harness_body: hb,
+                    other_body: ob,
+                    pose: pose_label.map(str::to_string),
+                    distance_mm: 0.0,
+                    required_clearance_mm: clearance_mm,
+                    overlap: true,
+                    volume_mm3: vol.is_finite().then_some(vol),
+                    point: center.map(|c| [c.x, c.y, c.z]),
+                });
+            }
+            for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(d) = n.get("distance_mm").and_then(Value::as_f64)
+                    && d < clearance_mm
+                {
+                    let a = get_str(n, "a");
+                    let b = get_str(n, "b");
+                    let (hb, ob) = if all_harness_bodies.contains(a.as_str()) { (a, b) } else { (b, a) };
+                    let near_pt = parse_point3(n.get("from")).or_else(|| parse_point3(n.get("to")));
+                    if near_pt.is_some_and(|pt| in_contact_zone(&route.contact_zones, pt)) {
+                        continue;
+                    }
+                    hits.push(ClearanceHit {
+                        harness_body: hb,
+                        other_body: ob,
+                        pose: pose_label.map(str::to_string),
+                        distance_mm: d,
+                        required_clearance_mm: clearance_mm,
+                        overlap: false,
+                        volume_mm3: None,
+                        point: near_pt.map(|p| [p.x, p.y, p.z]),
+                    });
+                }
+            }
         }
     }
+
+    // Intra-harness exact B-Rep foreign-sheath check: every individual wire must NEVER pierce
+    // a protective sheath belonging to a segment that the wire does not traverse!
+    if !route.sheath_bodies.is_empty() && !route.wires.is_empty() {
+        let sheath_prefix = format!("{}:sheath_", route.name);
+        let wire_prefix = format!("{}:wire_", route.name);
+        let existing_bodies: BTreeSet<&str> = ws.bodies.iter().map(|b| b.name.as_str()).collect();
+        let wire_segments: BTreeMap<String, BTreeSet<&str>> = route
+            .wires
+            .iter()
+            .map(|w| {
+                let bname = format!("{wire_prefix}{}", w.sanitized_id());
+                let segs: BTreeSet<&str> = w.segment_ids.iter().map(String::as_str).collect();
+                (bname, segs)
+            })
+            .filter(|(bname, _)| existing_bodies.contains(bname.as_str()))
+            .collect();
+        let sheath_list: Vec<(String, String)> = route
+            .sheath_bodies
+            .iter()
+            .filter_map(|sb| {
+                let seg_id = sb.strip_prefix(&sheath_prefix)?;
+                if existing_bodies.contains(sb.as_str()) { Some((sb.clone(), seg_id.to_string())) } else { None }
+            })
+            .collect();
+        if !sheath_list.is_empty() && !wire_segments.is_empty() {
+            let all_wire_names: Vec<String> = wire_segments.keys().cloned().collect();
+            let all_sheath_names: Vec<String> = sheath_list.iter().map(|(s, _)| s.clone()).collect();
+            let sheath_seg_map: BTreeMap<String, String> = sheath_list.into_iter().collect();
+            let seg_endpoints: BTreeMap<&str, (&str, &str)> = route
+                .segments
+                .iter()
+                .map(|seg| (seg.id.as_str(), (seg.from_node.as_str(), seg.to_node.as_str())))
+                .collect();
+            let reply = super::interference::interference(
+                s,
+                &json!({ "bodies": all_wire_names, "against": all_sheath_names }),
+            )?;
+            for o in reply.get("interferences").and_then(Value::as_array).into_iter().flatten() {
+                let a = get_str(o, "a");
+                let b = get_str(o, "b");
+                let (wb, sb) = if wire_segments.contains_key(&a) { (a, b) } else { (b, a) };
+                let Some(seg_id) = sheath_seg_map.get(&sb) else { continue };
+                let Some(w_segs) = wire_segments.get(&wb) else { continue };
+                if w_segs.contains(seg_id.as_str()) {
+                    // Wire belongs inside this sheath — expected.
+                    continue;
+                }
+                let vol = o.get("volume_mm3").and_then(Value::as_f64).unwrap_or(0.0);
+                if vol < 0.25 {
+                    continue;
+                }
+                let center = parse_point3(o.get("center"));
+                // Excuse flush Y-junction collar overlap ONLY when the sheath's segment shares a branch
+                // node with one of the wire's own segments AND the overlap center sits at that junction.
+                if let (Some(c), Some(&(sa, sb_node))) = (center, seg_endpoints.get(seg_id.as_str())) {
+                    let at_shared_branch = w_segs.iter().any(|&ws_id| {
+                        seg_endpoints.get(ws_id).is_some_and(|&(wa, wb_node)| {
+                            [sa, sb_node].into_iter().any(|shared| {
+                                (shared == wa || shared == wb_node)
+                                    && route.nodes.get(shared).is_some_and(|n| (n.position - c).length() <= 35.0)
+                            })
+                        })
+                    });
+                    if at_shared_branch {
+                        continue;
+                    }
+                }
+                hits.push(ClearanceHit {
+                    harness_body: wb,
+                    other_body: sb,
+                    pose: pose_label.map(str::to_string),
+                    distance_mm: 0.0,
+                    required_clearance_mm: clearance_mm,
+                    overlap: true,
+                    volume_mm3: Some(vol),
+                    point: center.map(|c| [c.x, c.y, c.z]),
+                });
+            }
+        }
+    }
+
     Ok(hits)
 }
 
@@ -2670,10 +2784,12 @@ fn check_clip_anchoring_and_holes(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // Collect every unique clip referenced by `route` along with the largest actual bundle OD passing through it.
+    // Collect every unique clip referenced by `route` along with the largest actual outer OD
+    // (including any protective braid/conduit wall thickness!) passing through it.
     let mut clips: BTreeMap<String, (Vec3, Option<Vec3>, f64, f64)> = BTreeMap::new();
     for seg in &route.segments {
-        let seg_od = seg.sizing.bundle_od_mm.max(2.0);
+        let wall_add = seg.covering.as_ref().map_or(0.0, |c| c.wall_mm.unwrap_or(0.5) * 2.0);
+        let seg_od = (seg.sizing.bundle_od_mm + wall_add).max(2.0);
         for cs in &seg.clip_stations {
             if let Some(eval_clip) = ws.harness_clips.values().find(|c| c.tag == cs.tag) {
                 clips
@@ -2919,6 +3035,27 @@ fn check_clip_anchoring_and_holes(
         }
 
         if let Some(hole) = verified_hole {
+            // Verify surface-mounted P-clamps stand off far enough from their mounting face
+            // so the swept wire/sheath outer radius cannot sink into the structural wall!
+            let min_standoff_mm = actual_od * 0.5 - 0.35;
+            if hole.clip_offset_mm >= 1.5 && hole.clip_offset_mm < min_standoff_mm {
+                violations.push(ClipAnchorViolation {
+                    clip_tag: tag.clone(),
+                    kind: "standoff_too_small".into(),
+                    distance_to_frame_mm: hole.clip_offset_mm,
+                    max_reach_mm: min_standoff_mm,
+                    nearest_body: Some(hole.frame_body.clone()),
+                    clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                    bolt_point: Some(hole.hole_xyz_mm),
+                    message: format!(
+                        "clip `{tag}` standoff from `{}` is {:.1} mm < routed outer radius {:.1} mm (OD={:.1} mm incl. braid) — increase clip `normal_offset` so bundle/sheath does not sink into mounting wall",
+                        hole.frame_body,
+                        hole.clip_offset_mm,
+                        actual_od * 0.5,
+                        actual_od
+                    ),
+                });
+            }
             holes.push(hole);
         } else if let Some(fail) = first_failure {
             violations.push(fail);
@@ -3734,7 +3871,7 @@ fn check_sheet_edge_protection(s: &mut Session, route: &EvaluatedHarnessRoute) -
 fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "harness.check";
     let req: HarnessCheckParams = crate::schema::read(cmd, p)?;
-    let clearance_mm = req.clearance_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(2.0);
+    let clearance_mm = req.clearance_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
     let check_clearance = req.check_clearance.unwrap_or(true);
     let check_clip_anchoring = req.check_clip_anchoring.unwrap_or(true);
     let check_floating_wires = req.check_floating_wires.unwrap_or(true);
