@@ -434,6 +434,12 @@ pub struct HarnessRouteAutoParams {
     /// Apply Option-A contour-hugging natural sweep smoothing instead of sharp 90° staircases (default `true`).
     #[serde(default)]
     pub smooth_natural: Option<bool>,
+    /// Pull compatible same-class wires onto existing trunk highways (`0.0..2.0`, default `0.35`, `0.0` disables).
+    #[serde(default)]
+    pub trunk_attract_weight: Option<f64>,
+    /// Target bundling band around existing same-class trunk corridors in mm (default `24.0`).
+    #[serde(default)]
+    pub trunk_attract_band_mm: Option<f64>,
     /// When `harness` is provided and `apply` is true (default `true`), write computed waypoints directly into the route and rebuild.
     #[serde(default)]
     pub apply: Option<bool>,
@@ -460,6 +466,12 @@ pub struct HarnessClipsSuggestParams {
     /// Optional tag prefix for suggested clips (default `"CL_AUTO"`).
     #[serde(default)]
     pub tag_prefix: Option<String>,
+    /// Snap suggested bulkhead clamp axes within 22° to crisp orthogonal `0°`/`90°` directions (default `true`).
+    #[serde(default)]
+    pub snap_orthogonal: Option<bool>,
+    /// Cluster nearby parallel candidate clamps on the same structural body within this distance (mm, default `28.0`) into one shared multi-wire clamp (`0.0` disables).
+    #[serde(default)]
+    pub merge_within_mm: Option<f64>,
     /// When true, create the suggested `HarnessClip` features and attach them to their segments automatically (default `false`).
     #[serde(default)]
     pub apply: Option<bool>,
@@ -470,6 +482,8 @@ pub struct HarnessClipsSuggestParams {
 pub struct SuggestedClipStation {
     pub tag: String,
     pub segment_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_segments: Vec<String>,
     pub reason: String,
     pub frame_body: String,
     pub clip_xyz_mm: [f64; 3],
@@ -701,6 +715,18 @@ pub struct HarnessCheckParams {
     /// Check netlist-to-3D completeness (every scoped netlist wire routed & connector placed; default `true`).
     #[serde(default)]
     pub check_completeness: Option<bool>,
+    /// Check unbundled non-shared harness segments colliding or crossing too closely (default `true`).
+    #[serde(default)]
+    pub check_wire_crossings: Option<bool>,
+    /// Minimum surface-to-surface clearance between non-shared harness segments in mm (default `1.5`).
+    #[serde(default)]
+    pub min_wire_crossing_gap_mm: Option<f64>,
+    /// Check minimum bolt/wrench spacing between adjacent P-clamps (default `true`).
+    #[serde(default)]
+    pub check_clip_crowding: Option<bool>,
+    /// Minimum center-to-center spacing between adjacent P-clamps on the same structural surface in mm (default `26.0`).
+    #[serde(default)]
+    pub min_clip_spacing_mm: Option<f64>,
 }
 
 /// Result of `harness.check`.
@@ -723,6 +749,8 @@ pub struct HarnessCheckResult {
     pub edge_protection_violations: Vec<Value>,
     pub emi_violations: Vec<Value>,
     pub completeness_violations: Vec<Value>,
+    pub wire_crossing_violations: Vec<Value>,
+    pub clip_crowding_violations: Vec<Value>,
     pub mounting_holes: Vec<Value>,
 }
 

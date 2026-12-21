@@ -25,9 +25,9 @@ use solidcraft_feature_harness::connector_library::{
     CustomConnectorSpec, PortExitMode, all_connectors, register_custom_connectors, resolve_connector,
 };
 use solidcraft_feature_harness::drc::{
-    ClearanceHit, ClipAnchorViolation, ClipMountingHole, DrcOptions, DrcReport, EdgeProtectionViolation, FloatingWireViolation, KeepoutZone,
-    PortExitViolation, check_dynamic_overstretch, check_keepouts_and_envelope, check_netlist_completeness, is_ring_lug_connector,
-    ring_lug_expected_stud_axis, run_drc, sample_segment_polyline, segment_min_awg,
+    ClearanceHit, ClipAnchorViolation, ClipMountingHole, ClipPlacementRef, DrcOptions, DrcReport, EdgeProtectionViolation, FloatingWireViolation,
+    KeepoutZone, PortExitViolation, check_clip_crowding, check_dynamic_overstretch, check_keepouts_and_envelope, check_netlist_completeness,
+    is_ring_lug_connector, ring_lug_expected_stud_axis, run_drc, sample_segment_polyline, segment_min_awg,
 };
 use solidcraft_feature_harness::spline_graph::{ResolvedNodeKind, project_point_onto_plane, unit_dir};
 use solidcraft_feature_harness::wire_packing::check_individual_wire_bends;
@@ -1506,6 +1506,8 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
     let smooth_natural = req.smooth_natural.unwrap_or(true);
     let avoid_existing_harnesses = req.avoid_existing_harnesses.unwrap_or(false);
     let emi_avoid_mm = req.emi_avoid_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(10.0);
+    let trunk_attract_weight = req.trunk_attract_weight.filter(|x| x.is_finite()).unwrap_or(0.35).clamp(0.0, 2.0);
+    let trunk_attract_band_mm = req.trunk_attract_band_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(24.0);
     let keepout_aabbs: Vec<(Vec3, Vec3)> = req.keepout_zones.as_ref().map_or_else(Vec::new, |zs| zs.iter().map(keepout_param_to_aabb).collect());
     let keep_inside_aabb: Option<(Vec3, Vec3)> = req.keep_inside_bounds.as_ref().map(keepout_param_to_aabb);
     let apply = req.apply.unwrap_or(true);
@@ -1634,25 +1636,39 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
 
             // If routing a sensitive signal segment (`>= 22 AWG`), add EMI keepout boxes around
             // `<= 12 AWG` high-power segments in this harness when `emi_avoid_mm > 0`.
+            // Simultaneously collect same-EMI-class sibling trunk centerline samples so compatible
+            // wires naturally merge onto shared raceway highways when `trunk_attract_weight > 0`.
             let mut seg_keepouts = keepout_aabbs.clone();
+            let mut trunk_attract_points: Vec<Vec3> = Vec::new();
             let seg_wires: Vec<_> = eval_route.routed_wires.iter().filter(|rw| rw.segment_ids.contains(&seg.id)).cloned().collect();
-            if emi_avoid_mm > 0.0 && segment_min_awg(&seg_wires).is_some_and(|awg| awg >= 22) {
-                for other_seg in &eval_route.segments {
-                    if other_seg.id == seg.id {
-                        continue;
-                    }
-                    let other_wires: Vec<_> = eval_route.routed_wires.iter().filter(|rw| rw.segment_ids.contains(&other_seg.id)).cloned().collect();
-                    if segment_min_awg(&other_wires).is_some_and(|awg| awg <= 12) {
-                        let pad = other_seg.sizing.bundle_od_mm * 0.5 + emi_avoid_mm * 0.5;
-                        for (pt, _, _) in sample_segment_polyline(other_seg, 24.0) {
-                            if pt.distance(from_node.position) < 25.0 || pt.distance(to_node.position) < 25.0 {
-                                continue;
-                            }
-                            seg_keepouts.push((
-                                Vec3::new(pt.x - pad, pt.y - pad, pt.z - pad),
-                                Vec3::new(pt.x + pad, pt.y + pad, pt.z + pad),
-                            ));
+            let seg_is_signal = segment_min_awg(&seg_wires).is_some_and(|awg| awg >= 22);
+            let seg_is_power = segment_min_awg(&seg_wires).is_some_and(|awg| awg <= 12);
+            for other_seg in &eval_route.segments {
+                if other_seg.id == seg.id {
+                    continue;
+                }
+                let other_wires: Vec<_> = eval_route.routed_wires.iter().filter(|rw| rw.segment_ids.contains(&other_seg.id)).cloned().collect();
+                let other_is_power = segment_min_awg(&other_wires).is_some_and(|awg| awg <= 12);
+                let other_is_signal = segment_min_awg(&other_wires).is_some_and(|awg| awg >= 22);
+                if emi_avoid_mm > 0.0 && seg_is_signal && other_is_power {
+                    let pad = other_seg.sizing.bundle_od_mm * 0.5 + emi_avoid_mm * 0.5;
+                    for (pt, _, _) in sample_segment_polyline(other_seg, 24.0) {
+                        if pt.distance(from_node.position) < 25.0 || pt.distance(to_node.position) < 25.0 {
+                            continue;
                         }
+                        seg_keepouts.push((
+                            Vec3::new(pt.x - pad, pt.y - pad, pt.z - pad),
+                            Vec3::new(pt.x + pad, pt.y + pad, pt.z + pad),
+                        ));
+                    }
+                } else if trunk_attract_weight > 0.0
+                    && other_seg.arc_length_mm >= 40.0
+                    && !(seg_is_signal && other_is_power)
+                    && !(seg_is_power && other_is_signal)
+                    && (other_seg.covering.is_some() || !other_seg.clip_stations.is_empty())
+                {
+                    for (pt, _, _) in sample_segment_polyline(other_seg, 20.0) {
+                        trunk_attract_points.push(pt);
                     }
                 }
             }
@@ -1677,6 +1693,9 @@ fn route_auto(s: &mut Session, p: &Value) -> Result<Value> {
                 keepout_zones: seg_keepouts,
                 keep_inside_bounds: keep_inside_aabb,
                 smooth_natural,
+                trunk_attract_points,
+                trunk_attract_weight,
+                trunk_attract_band_mm,
                 ..Default::default()
             };
             let res = auto_route_segment(&auto_req, &mut field).map_err(|e| bad(cmd, format!("segment `{}`: {e}", seg.id)))?;
@@ -1821,6 +1840,8 @@ fn clips_suggest(s: &mut Session, p: &Value) -> Result<Value> {
     let min_edge_margin_mm = req.min_edge_margin_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(3.5);
     let max_search_mm = req.max_search_mm.filter(|x| x.is_finite() && *x > 6.0).unwrap_or(45.0);
     let tag_prefix = req.tag_prefix.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or("CL_AUTO");
+    let snap_orthogonal = req.snap_orthogonal.unwrap_or(true);
+    let merge_within_mm = req.merge_within_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(28.0);
     let apply = req.apply.unwrap_or(false);
 
     let fid = find_route_feature_id(s, cmd, &req.harness)?;
@@ -1970,7 +1991,58 @@ fn clips_suggest(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some((fname, sp, n, hole_pt, _)) = best_face {
                 let seat_offset = (od * 0.5 + 2.5).clamp(5.0, 12.0);
                 let clip_xyz = sp + n * seat_offset;
-                let tang = (wire_dir - n * wire_dir.dot(n)).normalized().unwrap_or(wire_dir);
+                let mut tang = (wire_dir - n * wire_dir.dot(n)).normalized().unwrap_or(wire_dir);
+                // Snap planar bulkhead clamp axis within 22° to crisp orthogonal world/plane axes
+                // so fastener rows align cleanly along horizontal/vertical raceways.
+                if snap_orthogonal {
+                    let cos_snap = 22.0_f64.to_radians().cos();
+                    let mut best_ortho: Option<(Vec3, f64)> = None;
+                    for &cand in &[Vec3::X, Vec3::Y, Vec3::Z] {
+                        if let Some(proj) = (cand - n * cand.dot(n)).normalized() {
+                            let d = tang.dot(proj);
+                            if d.abs() >= cos_snap && best_ortho.is_none_or(|(_, bd)| d.abs() > bd) {
+                                best_ortho = Some((if d >= 0.0 { proj } else { proj * -1.0 }, d.abs()));
+                            }
+                        }
+                    }
+                    if let Some((snapped, _)) = best_ortho {
+                        tang = snapped;
+                    }
+                }
+                // Check if this candidate can merge into an already-suggested nearby clamp on the
+                // same structural body (creating one shared multi-wire clamp instead of two crowded ones).
+                let merged_into_existing = if merge_within_mm > 0.0 {
+                    let mut merged = false;
+                    for prev in &mut suggestions {
+                        if prev.frame_body != fname {
+                            continue;
+                        }
+                        let prev_pt = Vec3::new(prev.clip_xyz_mm[0], prev.clip_xyz_mm[1], prev.clip_xyz_mm[2]);
+                        let prev_ax = Vec3::new(prev.axis[0], prev.axis[1], prev.axis[2]);
+                        let dist_c = prev_pt.distance(clip_xyz);
+                        if dist_c < merge_within_mm && (prev_ax.dot(tang).abs() >= 0.70 || dist_c < 20.0) {
+                            if !prev.shared_segments.contains(&seg.id) {
+                                if prev.shared_segments.is_empty() {
+                                    prev.shared_segments.push(prev.segment_id.clone());
+                                }
+                                if !prev.shared_segments.contains(&seg.id) {
+                                    prev.shared_segments.push(seg.id.clone());
+                                }
+                            }
+                            let combined = (1.2 * (prev.max_bundle_od_mm.powi(2) + clip_clear_od.powi(2)).sqrt()).ceil().min(28.0);
+                            prev.max_bundle_od_mm = prev.max_bundle_od_mm.max(combined);
+                            prev.reason = format!("{} + shared with {}", prev.reason, seg.id);
+                            merged = true;
+                            break;
+                        }
+                    }
+                    merged
+                } else {
+                    false
+                };
+                if merged_into_existing {
+                    continue;
+                }
                 let mut tag = format!("{tag_prefix}_{auto_idx:02}");
                 while existing_tags.contains(&tag) {
                     auto_idx += 1;
@@ -1981,6 +2053,7 @@ fn clips_suggest(s: &mut Session, p: &Value) -> Result<Value> {
                 suggestions.push(SuggestedClipStation {
                     tag,
                     segment_id: seg.id.clone(),
+                    shared_segments: Vec::new(),
                     reason,
                     frame_body: fname.to_string(),
                     clip_xyz_mm: [clip_xyz.x, clip_xyz.y, clip_xyz.z],
@@ -2042,13 +2115,20 @@ fn clips_suggest(s: &mut Session, p: &Value) -> Result<Value> {
             && let FeatureKind::HarnessRoute { spec } = &mut feat.kind
         {
             for sug in &suggestions {
-                if let Some(seg) = spec.segments.iter_mut().find(|x| x.id == sug.segment_id)
-                    && !seg.clips.contains(&sug.tag)
-                {
-                    seg.clips.push(sug.tag.clone());
-                    // `spline_graph` visits `clips` before free `waypoints`; clear old free waypoints
-                    // on segments receiving auto-placed clips so the spline never backtracks!
-                    seg.waypoints.clear();
+                let target_segs: Vec<&str> = if sug.shared_segments.is_empty() {
+                    vec![sug.segment_id.as_str()]
+                } else {
+                    sug.shared_segments.iter().map(String::as_str).collect()
+                };
+                for seg_id in target_segs {
+                    if let Some(seg) = spec.segments.iter_mut().find(|x| x.id == seg_id)
+                        && !seg.clips.contains(&sug.tag)
+                    {
+                        seg.clips.push(sug.tag.clone());
+                        // `spline_graph` visits `clips` before free `waypoints`; clear old free waypoints
+                        // on segments receiving auto-placed clips so the spline never backtracks!
+                        seg.waypoints.clear();
+                    }
                 }
             }
         }
@@ -3665,6 +3745,8 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let min_hole_edge_margin_mm = req.min_hole_edge_margin_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(3.5);
     let max_unsupported_span_mm = req.max_unsupported_span_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(150.0);
     let min_emi_gap_mm = req.min_emi_gap_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(10.0);
+    let min_wire_crossing_gap_mm = req.min_wire_crossing_gap_mm.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(1.5);
+    let min_clip_spacing_mm = req.min_clip_spacing_mm.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(26.0);
     let keepouts: Vec<KeepoutZone> = req.keepout_zones.as_ref().map_or_else(Vec::new, |zs| zs.iter().map(keepout_param_to_zone).collect());
     let keep_inside_env: Option<KeepoutZone> = req.keep_inside_bounds.as_ref().map(keepout_param_to_zone);
     let opts = DrcOptions {
@@ -3677,8 +3759,12 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         check_unsupported_spans: req.check_unsupported_spans.unwrap_or(true),
         check_emi: req.check_emi.unwrap_or(true),
         check_completeness: req.check_completeness.unwrap_or(true),
+        check_wire_crossings: req.check_wire_crossings.unwrap_or(true),
+        check_clip_crowding: req.check_clip_crowding.unwrap_or(true),
         max_unsupported_span_mm,
         min_emi_gap_mm,
+        min_wire_crossing_gap_mm,
+        min_clip_spacing_mm,
         ..Default::default()
     };
 
@@ -3725,6 +3811,41 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if check_edge_protection {
             rep.edge_protection_violations.extend(check_sheet_edge_protection(s, route)?);
+        }
+        if opts.check_clip_crowding {
+            let ws = s.world_state()?;
+            let mut seen_tags: BTreeSet<String> = BTreeSet::new();
+            let mut clip_refs: Vec<ClipPlacementRef> = Vec::new();
+            for seg in &route.segments {
+                for cs in &seg.clip_stations {
+                    if seen_tags.insert(cs.tag.clone())
+                        && let Some(ec) = ws.harness_clips.values().find(|c| c.tag == cs.tag)
+                    {
+                        let hole = rep.mounting_holes.iter().find(|h| h.clip_tag == cs.tag);
+                        clip_refs.push(ClipPlacementRef {
+                            tag: ec.tag.clone(),
+                            origin: ec.world_origin,
+                            normal: hole.map(|h| Vec3::new(h.surface_normal[0], h.surface_normal[1], h.surface_normal[2])),
+                            frame_body: hole.map(|h| h.frame_body.clone()),
+                        });
+                    }
+                }
+            }
+            for node in route.nodes.values() {
+                if let ResolvedNodeKind::Clip { tag, .. } = &node.kind
+                    && seen_tags.insert(tag.clone())
+                    && let Some(ec) = ws.harness_clips.values().find(|c| c.tag == *tag)
+                {
+                    let hole = rep.mounting_holes.iter().find(|h| h.clip_tag == *tag);
+                    clip_refs.push(ClipPlacementRef {
+                        tag: ec.tag.clone(),
+                        origin: ec.world_origin,
+                        normal: hole.map(|h| Vec3::new(h.surface_normal[0], h.surface_normal[1], h.surface_normal[2])),
+                        frame_body: hole.map(|h| h.frame_body.clone()),
+                    });
+                }
+            }
+            rep.clip_crowding_violations.extend(check_clip_crowding(&clip_refs, opts.min_clip_spacing_mm));
         }
         rep.recompute_ok();
         aggregate.extend(rep);
@@ -3802,6 +3923,8 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         emi_violations: to_vals(aggregate.emi_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         completeness_violations: to_vals(aggregate.completeness_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        wire_crossing_violations: to_vals(aggregate.wire_crossing_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
+        clip_crowding_violations: to_vals(aggregate.clip_crowding_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         mounting_holes: to_vals(aggregate.mounting_holes.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))

@@ -364,6 +364,55 @@ pub struct CompletenessViolation {
     pub message: String,
 }
 
+/// Two non-shared harness segments colliding or crossing too closely (e.g. coplanar bulkhead X-crossing).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireCrossingViolation {
+    /// First harness segment ID.
+    pub segment_a: String,
+    /// Second harness segment ID.
+    pub segment_b: String,
+    /// Minimum surface-to-surface clearance (negative = solid overlap) in mm.
+    pub min_gap_mm: f64,
+    /// Minimum required separation between non-shared segments (mm).
+    pub required_gap_mm: f64,
+    /// True when bundle envelopes physically penetrate each other (`min_gap_mm < 0`).
+    pub overlap: bool,
+    /// World `[x, y, z]` coordinate of closest approach (mm).
+    pub point: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Two P-clamps placed closer than realistic fastener / socket-wrench tool clearance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipCrowdingViolation {
+    /// First clip tag.
+    pub clip_a: String,
+    /// Second clip tag.
+    pub clip_b: String,
+    /// Center-to-center spacing between the two clamps (mm).
+    pub distance_mm: f64,
+    /// Required minimum clamp-to-clamp spacing (mm).
+    pub min_spacing_mm: f64,
+    /// Midpoint `[x, y, z]` between the crowded clamps (mm).
+    pub point: [f64; 3],
+    /// Human-readable cause and remedy.
+    pub message: String,
+}
+
+/// Lightweight clip placement descriptor passed to [`check_clip_crowding`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipPlacementRef {
+    /// Unique clip tag.
+    pub tag: String,
+    /// Clip centerline world origin (mm).
+    pub origin: Vec3,
+    /// Optional mounting-face unit normal (when known).
+    pub normal: Option<Vec3>,
+    /// Optional host structural body name.
+    pub frame_body: Option<String>,
+}
+
 /// Options controlling which DRC checks run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrcOptions {
@@ -385,6 +434,10 @@ pub struct DrcOptions {
     pub check_emi: bool,
     /// Check netlist-to-3D completeness (all scoped wires routed & ports placed).
     pub check_completeness: bool,
+    /// Check unbundled non-shared harness segments colliding or crossing too closely.
+    pub check_wire_crossings: bool,
+    /// Check minimum bolt/wrench spacing between adjacent P-clamps.
+    pub check_clip_crowding: bool,
     /// Maximum allowed center separation for mated connectors (mm).
     pub max_mate_distance_mm: f64,
     /// Maximum allowed axis angular mismatch for mated connectors (deg).
@@ -401,6 +454,10 @@ pub struct DrcOptions {
     pub min_emi_gap_mm: f64,
     /// Maximum allowed parallel run length violating `min_emi_gap_mm` before flagging (mm, default `50.0`).
     pub max_emi_parallel_run_mm: f64,
+    /// Minimum surface-to-surface clearance between non-shared harness segments (mm, default `1.5`).
+    pub min_wire_crossing_gap_mm: f64,
+    /// Minimum center-to-center spacing between adjacent P-clamps on the same surface (mm, default `26.0`).
+    pub min_clip_spacing_mm: f64,
 }
 
 impl Default for DrcOptions {
@@ -415,6 +472,8 @@ impl Default for DrcOptions {
             check_unsupported_spans: true,
             check_emi: true,
             check_completeness: true,
+            check_wire_crossings: true,
+            check_clip_crowding: true,
             max_mate_distance_mm: 25.0,
             max_mate_axis_deg: 15.0,
             max_clip_fill_ratio: 1.0,
@@ -423,6 +482,8 @@ impl Default for DrcOptions {
             max_short_port_turn_deg: 45.0,
             min_emi_gap_mm: 10.0,
             max_emi_parallel_run_mm: 50.0,
+            min_wire_crossing_gap_mm: 1.5,
+            min_clip_spacing_mm: 26.0,
         }
     }
 }
@@ -470,6 +531,12 @@ pub struct DrcReport {
     /// Netlist-to-3D completeness violations (unrouted wires / unplaced ports).
     #[serde(default)]
     pub completeness_violations: Vec<CompletenessViolation>,
+    /// Unbundled non-shared harness segments colliding or crossing too closely.
+    #[serde(default)]
+    pub wire_crossing_violations: Vec<WireCrossingViolation>,
+    /// Adjacent P-clamps spaced too closely for realistic fastener / wrench installation.
+    #[serde(default)]
+    pub clip_crowding_violations: Vec<ClipCrowdingViolation>,
     /// Verified frame-bolted P-clamp mounting holes (1:1 link to sheet metal DXF / frame CAD).
     #[serde(default)]
     pub mounting_holes: Vec<ClipMountingHole>,
@@ -492,7 +559,9 @@ impl DrcReport {
             && self.keepout_violations.is_empty()
             && self.edge_protection_violations.is_empty()
             && self.emi_violations.is_empty()
-            && self.completeness_violations.is_empty();
+            && self.completeness_violations.is_empty()
+            && self.wire_crossing_violations.is_empty()
+            && self.clip_crowding_violations.is_empty();
     }
 
     /// Merge violations from another report (e.g. a kinematic sweep pose).
@@ -512,6 +581,8 @@ impl DrcReport {
         self.edge_protection_violations.extend(other.edge_protection_violations);
         self.emi_violations.extend(other.emi_violations);
         self.completeness_violations.extend(other.completeness_violations);
+        self.wire_crossing_violations.extend(other.wire_crossing_violations);
+        self.clip_crowding_violations.extend(other.clip_crowding_violations);
         for hole in other.mounting_holes {
             if !self.mounting_holes.iter().any(|h| h.clip_tag == hole.clip_tag) {
                 self.mounting_holes.push(hole);
@@ -1039,6 +1110,11 @@ pub fn run_drc(
             opts.max_emi_parallel_run_mm.max(10.0),
         ));
     }
+
+    // 9. Unbundled non-shared harness segment crossing / self-collision check.
+    if opts.check_wire_crossings && opts.min_wire_crossing_gap_mm.is_finite() && opts.min_wire_crossing_gap_mm >= 0.0 {
+        report.wire_crossing_violations.extend(check_wire_crossings(segments, opts.min_wire_crossing_gap_mm));
+    }
     let _ = routed_wires;
 
     report.recompute_ok();
@@ -1379,6 +1455,215 @@ fn sample_segment_midpoint(seg: &EvaluatedSegment, frac: f64) -> Vec3 {
             crate::bend_check::eval_cubic(&pts, local_t).0
         }
     }
+}
+
+/// Exact 3D closest distance & midpoint between two line segments `[p1, q1]` and `[p2, q2]`.
+fn segment_segment_distance_3d(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f64, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
+        (0.0, 0.0)
+    } else if a <= 1e-12 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-12 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > 1e-12 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    let c1 = p1 + d1 * s;
+    let c2 = p2 + d2 * t;
+    (c1.distance(c2), (c1 + c2) * 0.5)
+}
+
+/// Check every pair of non-incident, non-clip-sharing harness segments for physical collisions
+/// or tight coplanar X-crossings (`surface_gap < min_gap_mm`).
+pub fn check_wire_crossings(segments: &[EvaluatedSegment], min_gap_mm: f64) -> Vec<WireCrossingViolation> {
+    if segments.len() < 2 {
+        return Vec::new();
+    }
+    struct SegCache<'a> {
+        seg: &'a EvaluatedSegment,
+        r: f64,
+        pts: Vec<(Vec3, f64)>,
+        aabb_min: Vec3,
+        aabb_max: Vec3,
+        clips: std::collections::BTreeSet<&'a str>,
+    }
+
+    let mut caches: Vec<SegCache<'_>> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let sampled = sample_segment_polyline(seg, 6.0);
+        if sampled.len() < 2 {
+            continue;
+        }
+        let r = seg.sizing.bundle_od_mm * 0.5;
+        let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut pts = Vec::with_capacity(sampled.len());
+        for (p, _, s) in sampled {
+            bmin = Vec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
+            bmax = Vec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
+            pts.push((p, s));
+        }
+        let clips = seg.clip_stations.iter().map(|c| c.tag.as_str()).collect();
+        caches.push(SegCache { seg, r, pts, aabb_min: bmin, aabb_max: bmax, clips });
+    }
+
+    let mut violations = Vec::new();
+    for i in 0..caches.len() {
+        let a = &caches[i];
+        let a_start = a.pts.first().map_or(Vec3::ZERO, |x| x.0);
+        let a_end = a.pts.last().map_or(Vec3::ZERO, |x| x.0);
+        for b in &caches[(i + 1)..] {
+            // Skip segments that intentionally share a branch/port node.
+            if a.seg.from_node == b.seg.from_node
+                || a.seg.from_node == b.seg.to_node
+                || a.seg.to_node == b.seg.from_node
+                || a.seg.to_node == b.seg.to_node
+            {
+                continue;
+            }
+            // Skip segments intentionally co-bundled through a shared clamp.
+            if !a.clips.is_disjoint(&b.clips) {
+                continue;
+            }
+            let pad = a.r + b.r + min_gap_mm + 2.0;
+            if a.aabb_max.x + pad < b.aabb_min.x
+                || b.aabb_max.x + pad < a.aabb_min.x
+                || a.aabb_max.y + pad < b.aabb_min.y
+                || b.aabb_max.y + pad < a.aabb_min.y
+                || a.aabb_max.z + pad < b.aabb_min.z
+                || b.aabb_max.z + pad < a.aabb_min.z
+            {
+                continue;
+            }
+            let b_start = b.pts.first().map_or(Vec3::ZERO, |x| x.0);
+            let b_end = b.pts.last().map_or(Vec3::ZERO, |x| x.0);
+            let a_len = a.seg.arc_length_mm.max(1e-6);
+            let b_len = b.seg.arc_length_mm.max(1e-6);
+
+            let mut best_gap = f64::INFINITY;
+            let mut best_pt = Vec3::ZERO;
+            let mut best_req = min_gap_mm;
+
+            for wa in a.pts.windows(2) {
+                let (pa0, sa0) = wa[0];
+                let (pa1, sa1) = wa[1];
+                let sa_mid = 0.5 * (sa0 + sa1);
+                let a_near_start = sa_mid < 14.0;
+                let a_near_end = (a_len - sa_mid) < 14.0;
+
+                for wb in b.pts.windows(2) {
+                    let (pb0, sb0) = wb[0];
+                    let (pb1, sb1) = wb[1];
+                    let sb_mid = 0.5 * (sb0 + sb1);
+                    let b_near_start = sb_mid < 14.0;
+                    let b_near_end = (b_len - sb_mid) < 14.0;
+
+                    // Allow closely-spaced adjacent connector headers/branch hubs right at their
+                    // shared port/trunk junction (<= 14 mm from both endpoints when endpoints sit
+                    // within 16 mm), while still flagging true solid overlap elsewhere.
+                    let near_adjacent_ends = (a_near_start && b_near_start && a_start.distance(b_start) < 16.0)
+                        || (a_near_start && b_near_end && a_start.distance(b_end) < 16.0)
+                        || (a_near_end && b_near_start && a_end.distance(b_start) < 16.0)
+                        || (a_near_end && b_near_end && a_end.distance(b_end) < 16.0);
+                    if near_adjacent_ends {
+                        continue;
+                    }
+
+                    let (d, mid) = segment_segment_distance_3d(pa0, pa1, pb0, pb1);
+                    let gap = d - a.r - b.r;
+                    let req_gap = min_gap_mm;
+                    if gap < best_gap {
+                        best_gap = gap;
+                        best_pt = mid;
+                        best_req = req_gap;
+                    }
+                }
+            }
+
+            if best_gap < best_req - 1e-6 {
+                let overlap = best_gap < -0.05;
+                violations.push(WireCrossingViolation {
+                    segment_a: a.seg.id.clone(),
+                    segment_b: b.seg.id.clone(),
+                    min_gap_mm: best_gap,
+                    required_gap_mm: best_req,
+                    overlap,
+                    point: [best_pt.x, best_pt.y, best_pt.z],
+                    message: format!(
+                        "unbundled segments `{}` and `{}` {} ({:.1} mm gap < {:.1} mm required) near [{:.1}, {:.1}, {:.1}] — consolidate onto a shared trunk/clamp, separate in depth, or relocate inline hardware to eliminate X-crossing",
+                        a.seg.id,
+                        b.seg.id,
+                        if overlap { "physically collide/cross" } else { "cross too closely" },
+                        best_gap,
+                        best_req,
+                        best_pt.x,
+                        best_pt.y,
+                        best_pt.z
+                    ),
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// Check that placed P-clamps maintain realistic bolt/socket tool spacing (`>= min_spacing_mm`
+/// on the same mounting plane/body, or `>= 70%` in 3D across perpendicular faces).
+pub fn check_clip_crowding(clips: &[ClipPlacementRef], min_spacing_mm: f64) -> Vec<ClipCrowdingViolation> {
+    if clips.len() < 2 || !(min_spacing_mm.is_finite() && min_spacing_mm > 0.0) {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for i in 0..clips.len() {
+        let a = &clips[i];
+        for b in &clips[(i + 1)..] {
+            if a.tag == b.tag {
+                continue;
+            }
+            let d = a.origin.distance(b.origin);
+            let same_body = a.frame_body.is_some() && a.frame_body == b.frame_body;
+            let coplanar = match (a.normal, b.normal) {
+                (Some(na), Some(nb)) => na.dot(nb).abs() > 0.85 && (b.origin - a.origin).dot(na).abs() < 15.0,
+                _ => false,
+            };
+            let req = if same_body || coplanar { min_spacing_mm } else { (min_spacing_mm * 0.70).max(16.0) };
+            if d < req - 1e-6 {
+                let mid = (a.origin + b.origin) * 0.5;
+                violations.push(ClipCrowdingViolation {
+                    clip_a: a.tag.clone(),
+                    clip_b: b.tag.clone(),
+                    distance_mm: d,
+                    min_spacing_mm: req,
+                    point: [mid.x, mid.y, mid.z],
+                    message: format!(
+                        "P-clamps `{}` and `{}` are crowded ({:.1} mm center-to-center < {:.0} mm tool/fastener clearance) near [{:.1}, {:.1}, {:.1}] — merge into one shared multi-wire clamp or space clamps >= {:.0} mm apart",
+                        a.tag, b.tag, d, req, mid.x, mid.y, mid.z, req
+                    ),
+                });
+            }
+        }
+    }
+    violations
 }
 
 /// Check whether posed segments over-stretch beyond their nominal built lengths.
@@ -1938,5 +2223,91 @@ mod tests {
         let comp = check_netlist_completeness(&routed, &nodes, &net, None);
         assert!(comp.iter().any(|v| v.kind == "unplaced_port" && v.item_id == "MISSING_PORT"), "must catch unplaced port: {comp:?}");
         assert!(comp.iter().any(|v| v.kind == "unrouted_wire" && v.item_id == "W_MISSING:1"), "must catch unrouted wire: {comp:?}");
+    }
+
+    #[test]
+    fn catches_coplanar_wire_x_crossing_and_crowded_clamps() {
+        let mut nodes = BTreeMap::new();
+        for (id, pos, dir) in [
+            ("A1", Vec3::new(0.0, 0.0, 50.0), Vec3::X),
+            ("A2", Vec3::new(100.0, 0.0, 50.0), Vec3::new(-1.0, 0.0, 0.0)),
+            ("B1", Vec3::new(50.0, 0.0, 0.0), Vec3::Z),
+            ("B2", Vec3::new(50.0, 0.0, 100.0), Vec3::new(0.0, 0.0, -1.0)),
+            ("C1", Vec3::new(50.0, 20.0, 0.0), Vec3::Z),
+            ("C2", Vec3::new(50.0, 20.0, 100.0), Vec3::new(0.0, 0.0, -1.0)),
+        ] {
+            nodes.insert(
+                id.into(),
+                ResolvedNode {
+                    id: id.into(),
+                    position: pos,
+                    kind: ResolvedNodeKind::Port {
+                        refdes: id.into(),
+                        exit_dir: dir,
+                        stub_length_mm: 5.0,
+                        internal_length_mm: 5.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+        }
+        let mk_seg = |id: &str, f: &str, t: &str| {
+            evaluate_segment(
+                &SegmentInput {
+                    id: id.into(),
+                    from_node: f.into(),
+                    to_node: t.into(),
+                    waypoints: vec![],
+                    clips: vec![],
+                    wires: vec![],
+                    fallback_od_mm: Some(6.0),
+                    min_bend_factor: 3.0,
+                    min_bend_radius_floor_mm: None,
+                    packing_factor_override: None,
+                    is_dynamic: false,
+                    slack_fraction: 0.0,
+                    extra_length_mm: 0.0,
+                    covering: None,
+                },
+                &nodes,
+            )
+            .unwrap()
+        };
+        let seg_a = mk_seg("SEG_HORIZ", "A1", "A2");
+        let seg_b = mk_seg("SEG_VERT_COPLANAR", "B1", "B2");
+        let seg_c = mk_seg("SEG_VERT_SEPARATED", "C1", "C2");
+
+        let hits = check_wire_crossings(&[seg_a.clone(), seg_b], 1.5);
+        assert_eq!(hits.len(), 1, "coplanar X-crossing must be caught: {hits:?}");
+        assert!(hits[0].overlap, "coplanar centerlines intersect so overlap must be true");
+
+        let clean = check_wire_crossings(&[seg_a, seg_c], 1.5);
+        assert!(clean.is_empty(), "20 mm depth-separated crossing must pass: {clean:?}");
+
+        let clips = vec![
+            ClipPlacementRef {
+                tag: "CL_A".into(),
+                origin: Vec3::new(160.0, 92.0, 144.0),
+                normal: Some(Vec3::Y),
+                frame_body: Some("WALL".into()),
+            },
+            ClipPlacementRef {
+                tag: "CL_B".into(),
+                origin: Vec3::new(170.0, 92.0, 155.0),
+                normal: Some(Vec3::Y),
+                frame_body: Some("WALL".into()),
+            },
+            ClipPlacementRef {
+                tag: "CL_FAR".into(),
+                origin: Vec3::new(220.0, 92.0, 155.0),
+                normal: Some(Vec3::Y),
+                frame_body: Some("WALL".into()),
+            },
+        ];
+        let crowded = check_clip_crowding(&clips, 26.0);
+        assert_eq!(crowded.len(), 1, "14.8 mm spaced clamps on same wall must be caught: {crowded:?}");
+        assert_eq!(crowded[0].clip_a, "CL_A");
+        assert_eq!(crowded[0].clip_b, "CL_B");
     }
 }

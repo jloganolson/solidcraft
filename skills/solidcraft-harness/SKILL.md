@@ -27,7 +27,11 @@ Follow **Aerospace / Mobile Robotics Best Practice**:
    - **Chassis stay-inside envelope (`keep_inside_bounds` / `keep_inside`):** Every wire must stay strictly inside the chassis floor/shell perimeter (away from wheels, casters, and outer panels).
    - **PCB service keepouts (`keepout_zones`):** Reserve `>= 25 mm` clear volume above every PCB so boards can be probed and swapped without fighting looms.
    - **Thermal keepouts (`keepout_zones`):** Reserve `>= 25 mm` above heatsinks (ESC / motor driver / compute fans) — never arch signal or silicone wire over hot fins.
-3. **Partition at mechanical disconnect planes:**
+3. **Backbone-First Topology & Placement-Before-Routing (Eliminate Spaghetti Before Sweeping):**
+   - **Declare trunk highways FIRST:** On every bulkhead, deck, or wall, sketch clean orthogonal horizontal/vertical trunk corridors before placing individual wires or clips — never route independent point-to-point diagonals across open walls.
+   - **Placement-before-routing (ratsnest check):** Place inline fuse holders, splices, and relays on the *same side* of major vertical/horizontal trunks as their source/load ports, grouped into one serviceable bank. Never place a fuse east of a heavy battery trunk if its feed originates west of that trunk.
+   - **Consolidate into shared multi-wire clamps:** Prefer one shared multi-wire P-clamp or aligned comb row over multiple lone single-wire clamps bolted at clashing diagonal angles.
+4. **Partition at mechanical disconnect planes:**
    - Split harnesses cleanly at bulkheads, blind-mate dock connectors, and service-panel interfaces so most whips are 1:1 point-to-point cables instead of monolithic spiderwebs.
 
 ---
@@ -43,18 +47,18 @@ Follow **Aerospace / Mobile Robotics Best Practice**:
    - Place contoured terminal boots on **both** `BATT+` and `BATT-` high-current studs (never leave bare live bolts beside signal wires).
    - Mount inline fuse holders and splices physically onto chassis brackets/holders — never leave a splice hanging in mid-air.
 3. **Route using `harness.route.auto` + `harness.route.relax` (do NOT hand-tweak coordinates first):**
-   - Pass `keep_inside_bounds` (or `keep_inside`), `keepout_zones` (PCB + heatsink + wheel zones), `wall_bodies`, `wall_hug_weight: 0.8..1.2`, `wall_hug_band_mm: 20.0`, `smooth_natural: true`, `avoid_existing_harnesses: true`, and `emi_avoid_mm: 10.0`.
-   - Route heavy power trunks (`<= 12 AWG`) first on their dedicated wall/floor corridor (e.g., parallel stacked in a multi-slot printed comb clip along the battery wall), then route sensitive signals (`CAN`, `USB`, `Hall`, `E-Stop`) on a separated perimeter lane.
+   - Pass `keep_inside_bounds` (or `keep_inside`), `keepout_zones` (PCB + heatsink + wheel zones), `wall_bodies`, `wall_hug_weight: 0.8..1.2`, `wall_hug_band_mm: 20.0`, `trunk_attract_weight: 0.35..0.8` (pulls same-class wires onto existing trunk highways instead of scattering lone diagonals), `smooth_natural: true`, `avoid_existing_harnesses: true`, and `emi_avoid_mm: 10.0`.
+   - Route heavy power trunks (`<= 12 AWG`) first on their dedicated wall/floor corridor (e.g., orthogonal vertical/horizontal lanes along the battery wall), then route sensitive signals (`CAN`, `USB`, `Hall`, `E-Stop`) on a separated perimeter lane.
    - Run **`harness.route.relax`** (`{"harness": ..., "apply": true}`) immediately after routing to deterministically auto-clock RingLug `exit_dir`s tangent to `pad_normal` toward their first branch/clip and iteratively smooth waypoints/branch tangents until bend violations drop to zero.
 4. **Place clamps programmatically with `harness.clips.suggest`:**
-   - Run `harness.clips.suggest {"harness": ..., "max_span_mm": 130, "max_wire_standoff_mm": 22, "min_edge_margin_mm": 3.5}` to find backed structural faces with verified M4 hole margins automatically.
+   - Run `harness.clips.suggest {"harness": ..., "max_span_mm": 130, "max_wire_standoff_mm": 22, "min_edge_margin_mm": 3.5, "snap_orthogonal": true, "merge_within_mm": 28}` to discover backed structural faces with verified M4 hole margins, snap bulkhead axes cleanly to `0°`/`90°` fastener rows, and cluster nearby parallel spans into shared multi-wire clamps automatically.
    - Apply (`apply: true`) or add custom printed multi-slot combs/perimeter channels where `unresolved_spans` indicates no nearby flat plate.
    - Add explicit grommet/edge-guard clips wherever a wire passes through a thin sheet-metal cutout.
 
 ---
 
 ## Stage 3 — Programmatic Validation (`harness.check` — Zero Tolerance)
-Run `harness.check` with **all 15 robotics checks enabled** (pass the same `keepout_zones` and `keep_inside_bounds` used in creation, plus `sweep_joints` for any moving mechanism!):
+Run `harness.check` with **all 17 robotics checks enabled** (pass the same `keepout_zones` and `keep_inside_bounds` used in creation, plus `sweep_joints` for any moving mechanism!):
 - `bend_violations == 0` (exact interval-certified `R_min` on both bundle and individual wires)
 - `clearance_hits == 0` (`0.0 mm³` overlap, `>= 2.0 mm` clearance)
 - `port_exit_violations == 0` (universal `port_floating` seating on all lugs/Molex/JST/barrels/fuses, `port_exit_not_face_normal` planar wall exit alignment, `wire_exits_side_of_housing` straight hardware exit, tangent ring lugs, socket-wrench access, AWG/OD crimp cavity fit, unplug clearance)
@@ -66,11 +70,14 @@ Run `harness.check` with **all 15 robotics checks enabled** (pass the same `keep
 - `emi_violations == 0` (zero `<= 12 AWG` power parallel `< 10 mm` beside sensitive signals for `> 50 mm`)
 - `completeness_violations == 0` (100% of scoped netlist wires routed and ports placed)
 - `plating_mismatches == 0` and `mate_violations == 0` (zero Tin↔Gold mixing, zero illegal double-crimps)
+- **`wire_crossing_violations == 0`** (zero unbundled non-shared segments colliding or X-crossing within `< 1.5 mm` on panels or in mid-air)
+- **`clip_crowding_violations == 0`** (zero adjacent P-clamps closer than `26 mm` bolt/socket clearance — merge parallel runs into shared clamps instead!)
 
 ---
 
-## Stage 4 — Agentic Visual Critic Sign-Off (Mandatory 6-View Check)
-Programmatic DRC cannot verify every human-craft detail. Before declaring a harness done, capture and inspect **6 mandatory camera angles** (both solid-sheath and peeled-sheath modes):
+## Stage 4 — Agentic Visual & Shop-Floor Technician Critic Sign-Off (Mandatory 6-View Check)
+Programmatic DRC cannot verify every human-craft detail. Before declaring a harness done, capture and inspect **6 mandatory camera angles** (both solid-sheath and peeled-sheath modes), **applying a Shop-Floor Technician Neatness Rubric** (*"if you were bolting these clamps with a 7 mm socket wrench and dressing stiff 8 AWG silicone cables by hand, would this panel look clean and be pleasant to assemble?"*):
+- **Shop-Floor Neatness Checks:** Zero unbundled diagonal X-crossings on flat bulkheads, zero crowded lone P-clamps bolted at conflicting odd angles, inline fuses grouped in an accessible serviceable bank, parallel runs consolidated into aligned horizontal/vertical shared clamps, and zero unnecessary S-curve detours.
 1. **Full 3/4 Overview** — verify nothing hangs outside the chassis footprint, near wheels/casters, or through bare cutouts.
 2. **PCB Top-Down Close-Up** — verify zero wires arch over components, test points, or mounting screws.
 3. **Heavy Power / Contactor / Fuse Macro** — verify parallel stacked lanes, flat ring lugs (including stacked multi-wire sleeves), overhead socket access, and contoured boots on **both** battery terminals (`BATT+` and `BATT-`).

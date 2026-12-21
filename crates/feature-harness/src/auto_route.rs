@@ -76,6 +76,13 @@ pub struct AutoRouteRequest {
     /// Apply Option-A contour-hugging natural sweep smoothing (skips artificial 90° staircase
     /// corners whenever the direct chord stays obstacle-free AND within `wall_hug_band_mm`).
     pub smooth_natural: bool,
+    /// Optional centerline samples of existing same-class trunk corridors to attract this segment
+    /// onto shared highways instead of creating lone parallel diagonals.
+    pub trunk_attract_points: Vec<Vec3>,
+    /// Trunk-attraction preference weight (`0.0..2.0`, default `0.35`); ignored when `trunk_attract_points` is empty.
+    pub trunk_attract_weight: f64,
+    /// Target bundling band around existing same-class trunk corridors (mm, default `24.0`).
+    pub trunk_attract_band_mm: f64,
 }
 
 impl Default for AutoRouteRequest {
@@ -101,6 +108,9 @@ impl Default for AutoRouteRequest {
             keepout_zones: Vec::new(),
             keep_inside_bounds: None,
             smooth_natural: true,
+            trunk_attract_points: Vec::new(),
+            trunk_attract_weight: 0.35,
+            trunk_attract_band_mm: 24.0,
         }
     }
 }
@@ -274,6 +284,9 @@ fn route_leg_astar<F: ObstacleField>(
     turn_penalty_mm: f64,
     max_expansions: usize,
     smooth_natural: bool,
+    trunk_attract_points: &[Vec3],
+    trunk_attract_weight: f64,
+    trunk_attract_band_mm: f64,
 ) -> Result<(Vec<Vec3>, usize)> {
     let cell_pt =
         |c: (i32, i32, i32)| Vec3::new(origin.x + f64::from(c.0) * step, origin.y + f64::from(c.1) * step, origin.z + f64::from(c.2) * step);
@@ -379,7 +392,26 @@ fn route_leg_astar<F: ObstacleField>(
             } else {
                 0.0
             };
-            let ng = cur.g_cost + step + turn_cost + wall_cost;
+            // Admissible trunk attraction: cells outside `trunk_attract_band_mm` of existing
+            // same-class trunks incur a gentle surcharge so compatible wires merge onto shared
+            // raceway highways instead of scattering into lone parallel diagonals.
+            let trunk_cost = if trunk_attract_weight > 0.0 && !trunk_attract_points.is_empty() {
+                let mut td = f64::INFINITY;
+                for &tp in trunk_attract_points {
+                    let d = np.distance(tp);
+                    if d < td {
+                        td = d;
+                    }
+                }
+                if td > trunk_attract_band_mm {
+                    trunk_attract_weight * step * ((td - trunk_attract_band_mm) / 25.0).min(1.5)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let ng = cur.g_cost + step + turn_cost + wall_cost + trunk_cost;
             let key = (nc, dir_u8);
             if best_g.get(&key).is_none_or(|&prev| ng + 1e-6 < prev) {
                 best_g.insert(key, ng);
@@ -533,6 +565,9 @@ pub fn auto_route_segment<F: ObstacleField>(req: &AutoRouteRequest, field: &mut 
             req.turn_penalty_mm.max(0.0),
             req.max_expansions.clamp(1_000, 120_000),
             req.smooth_natural,
+            &req.trunk_attract_points,
+            req.trunk_attract_weight.clamp(0.0, 2.0),
+            req.trunk_attract_band_mm.max(required_r + 2.0),
         )?;
         total_expansions += exp;
         for pt in leg {
@@ -701,5 +736,43 @@ mod tests {
                 "waypoint {wp:?} escaped keep_inside_bounds"
             );
         }
+    }
+
+    #[test]
+    fn attracts_compatible_route_onto_existing_trunk_corridor() {
+        let mut world = BoxWorld {
+            shell_min: Vec3::new(-160.0, -100.0, 0.0),
+            shell_max: Vec3::new(160.0, 100.0, 120.0),
+            obstacles: vec![],
+            floor_z: 0.0,
+        };
+        // Existing same-class horizontal highway along Y = +55, Z = 14.
+        let trunk_pts: Vec<Vec3> = (-120..=120).step_by(12).map(|x| Vec3::new(f64::from(x), 55.0, 14.0)).collect();
+        let req = AutoRouteRequest {
+            start: Vec3::new(-110.0, 10.0, 14.0),
+            start_exit_dir: Some(Vec3::Y),
+            start_stub_mm: 6.0,
+            end: Vec3::new(110.0, 10.0, 14.0),
+            end_exit_dir: Some(Vec3::Y),
+            end_stub_mm: 6.0,
+            bundle_od_mm: 6.0,
+            clearance_mm: 2.0,
+            grid_step_mm: 10.0,
+            bounds_min: world.shell_min,
+            bounds_max: world.shell_max,
+            wall_hug_weight: 0.2,
+            turn_penalty_mm: 8.0,
+            smooth_natural: false,
+            trunk_attract_points: trunk_pts,
+            trunk_attract_weight: 1.5,
+            trunk_attract_band_mm: 12.0,
+            ..Default::default()
+        };
+        let res = auto_route_segment(&req, &mut world).expect("trunk-attracted route should succeed");
+        assert!(
+            res.waypoints.iter().any(|w| w.y >= 35.0),
+            "route should pull toward existing Y=55 trunk corridor, got {:?}",
+            res.waypoints
+        );
     }
 }
