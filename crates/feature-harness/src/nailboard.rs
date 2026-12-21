@@ -172,7 +172,7 @@ pub struct NailboardOptions {
 
 impl Default for NailboardOptions {
     fn default() -> Self {
-        Self { max_width_mm: None, fold_to_sheet: false, branch_margin_mm: 18.0 }
+        Self { max_width_mm: None, fold_to_sheet: false, branch_margin_mm: 28.0 }
     }
 }
 
@@ -470,11 +470,11 @@ pub fn flatten_harness(
 
                 let min_clearance = |angle: f64| -> f64 {
                     let dir = Vec2::new(angle.cos(), angle.sin());
-                    let start_check = u_pos + dir * (22.0_f64.min(len * 0.35));
+                    let start_check = u_pos + dir * (16.0_f64.min(len * 0.25));
                     let end_pt = u_pos + dir * len;
                     let mut worst = f64::INFINITY;
                     for &(pa, pb, pw) in &placed_segs {
-                        let d = seg_seg_dist(start_check, end_pt, pa, pb) - (half_w + pw) * 0.55;
+                        let d = seg_seg_dist(start_check, end_pt, pa, pb) - (half_w + pw) * 0.85;
                         if d < worst {
                             worst = d;
                         }
@@ -483,8 +483,8 @@ pub fn flatten_harness(
                         if np.distance(u_pos) < 1e-3 {
                             continue;
                         }
-                        let d_end = end_pt.distance(np) - (nr + 24.0);
-                        let d_mid = point_seg_dist(np, start_check, end_pt) - (nr + half_w * 0.45);
+                        let d_end = end_pt.distance(np) - (nr + 28.0);
+                        let d_mid = point_seg_dist(np, start_check, end_pt) - (nr + half_w * 0.65);
                         worst = worst.min(d_end).min(d_mid);
                     }
                     worst
@@ -493,11 +493,11 @@ pub fn flatten_harness(
                 if !is_backbone {
                     let init_clr = min_clearance(chosen_angle);
                     if init_clr < 0.0 {
-                        let step_rad = 15.0_f64.to_radians();
+                        let step_rad = 10.0_f64.to_radians();
                         let mut best_angle = chosen_angle;
                         let mut best_clr = init_clr;
                         let mut found_clean = false;
-                        for k in 1..=11 {
+                        for k in 1..=18 {
                             for sign in [1.0_f64, -1.0_f64] {
                                 let cand = chosen_angle + sign * f64::from(k) * step_rad;
                                 let clr = min_clearance(cand);

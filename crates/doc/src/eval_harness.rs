@@ -950,13 +950,88 @@ pub(crate) fn eval_harness_route(
             // Count how many covered segments meet at each node so adjacent covered trunk spans
             // join 100% flush with zero bare gap in `Solid`/`Translucent` modes.
             let mut covered_node_radii: BTreeMap<String, Vec<(f64, Vec3, [f32; 3])>> = BTreeMap::new();
+            // Pre-sample swept individual wire centerlines so every hollow PET sheath inner radius
+            // encloses 100% of actual swept wire splines (including curved/helical deviations) with
+            // zero visual wire-through-sleeve clipping.
+            let eval_piece = |piece: &CenterlinePiece, t: f64| -> Vec3 {
+                match piece {
+                    CenterlinePiece::Line { a, b } => Vec3::new(
+                        a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t,
+                    ),
+                    CenterlinePiece::CubicBezier { ctrl } => {
+                        let u = 1.0 - t;
+                        let b0 = u * u * u;
+                        let b1 = 3.0 * u * u * t;
+                        let b2 = 3.0 * u * t * t;
+                        let b3 = t * t * t;
+                        Vec3::new(
+                            b0 * ctrl[0][0] + b1 * ctrl[1][0] + b2 * ctrl[2][0] + b3 * ctrl[3][0],
+                            b0 * ctrl[0][1] + b1 * ctrl[1][1] + b2 * ctrl[2][1] + b3 * ctrl[3][1],
+                            b0 * ctrl[0][2] + b1 * ctrl[1][2] + b2 * ctrl[2][2] + b3 * ctrl[3][2],
+                        )
+                    }
+                }
+            };
+            let wire_samples: BTreeMap<String, (f64, Vec<Vec3>)> = evaluated_wires
+                .iter()
+                .map(|w| {
+                    let mut pts = Vec::new();
+                    for piece in &w.pieces {
+                        for k in 0..=8 {
+                            pts.push(eval_piece(piece, f64::from(k) / 8.0));
+                        }
+                    }
+                    (w.wire_id.clone(), (w.od_mm * 0.5, pts))
+                })
+                .collect();
+
+            let actual_seg_wire_radius = |seg: &crate::harness::EvaluatedSegment, pk: &crate::harness::PackedCrossSection| -> f64 {
+                let mut r_req = pk.enclosing_radius_mm.max(0.6) + 0.95;
+                let mut seg_pts = Vec::new();
+                for piece in &seg.pieces {
+                    for k in 0..=8 {
+                        seg_pts.push(eval_piece(piece, f64::from(k) / 8.0));
+                    }
+                }
+                if seg_pts.len() < 2 {
+                    return r_req;
+                }
+                // Check each wire packed inside this segment: at interior samples along this segment
+                // (away from breakout/port flare ends), ensure sheath r_inner clears the actual swept wire!
+                let n_seg = seg_pts.len();
+                for slot in &pk.slots {
+                    let Some((wr, wpts)) = wire_samples.get(&slot.wire_id) else { continue };
+                    if wpts.is_empty() {
+                        continue;
+                    }
+                    let lo = (n_seg / 6).max(1);
+                    let hi = n_seg.saturating_sub(lo).max(lo + 1).min(n_seg);
+                    for &sp in &seg_pts[lo..hi] {
+                        let mut d_min = f64::INFINITY;
+                        for &wp in wpts {
+                            let d = sp.distance(wp);
+                            if d < d_min {
+                                d_min = d;
+                            }
+                        }
+                        // Only count points where this wire is actually inside this segment corridor (< 14 mm).
+                        if d_min < 14.0 {
+                            r_req = r_req.max(d_min + *wr + 0.45);
+                        }
+                    }
+                }
+                r_req
+            };
+
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
                 let Some(pk) = segment_packings.get(&seg.id) else { continue };
                 if pk.slots.is_empty() || seg.arc_length_mm < 4.0 {
                     continue;
                 }
-                let r_outer = pk.enclosing_radius_mm.max(0.6) + 0.95 + cov.effective_wall_mm().clamp(0.65, 2.0);
+                let r_outer = actual_seg_wire_radius(seg, pk) + cov.effective_wall_mm().clamp(0.65, 2.0);
                 let rgb = cov
                     .color
                     .as_deref()
@@ -973,9 +1048,8 @@ pub(crate) fn eval_harness_route(
                 if pk.slots.is_empty() || seg.arc_length_mm < 4.0 {
                     continue;
                 }
-                let r_packed = pk.enclosing_radius_mm.max(0.6);
                 let wall_t = cov.effective_wall_mm().clamp(0.65, 2.0);
-                let r_inner = r_packed + 0.95;
+                let r_inner = actual_seg_wire_radius(seg, pk);
                 let r_outer = r_inner + wall_t;
                 if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 {
                     continue;

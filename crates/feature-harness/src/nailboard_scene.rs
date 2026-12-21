@@ -152,41 +152,40 @@ fn place_label_no_overlap(
     y_min: f64,
     y_max: f64,
 ) -> (f64, f64) {
-    let sy = (height + 2.8).max(4.8);
-    let sx = (width * 0.45).clamp(16.0, 48.0);
-    let offsets = [
-        (0.0, 0.0),
-        (0.0, sy),
-        (0.0, -sy),
-        (0.0, 2.0 * sy),
-        (0.0, -2.0 * sy),
-        (sx, 0.0),
-        (-sx, 0.0),
-        (sx, sy),
-        (-sx, sy),
-        (sx, -sy),
-        (-sx, -sy),
-        (0.0, 3.0 * sy),
-        (0.0, -3.0 * sy),
-        (sx, 2.0 * sy),
-        (-sx, 2.0 * sy),
-        (sx, -2.0 * sy),
-        (-sx, -2.0 * sy),
-        (1.8 * sx, 0.0),
-        (-1.8 * sx, 0.0),
-        (0.0, 4.5 * sy),
-        (0.0, -4.5 * sy),
-        (1.8 * sx, 2.0 * sy),
-        (-1.8 * sx, -2.0 * sy),
-    ];
+    let sy = (height + 3.0).max(5.2);
+    let sx = (width * 0.45).clamp(18.0, 52.0);
     let hi_x = (x_max - width).max(x_min);
-    for (dx, dy) in offsets {
-        let cx = (x + dx).clamp(x_min, hi_x);
-        let cy = (y + dy).clamp(y_min, y_max);
-        let cand = LabelBox::from_text(cx, cy, width, height);
-        if !placed.iter().any(|b| b.overlaps(cand)) {
-            placed.push(cand);
-            return (cx, cy);
+    // Spiral search outward up to ±10 vertical rows and ±4 horizontal shifts so dense multi-branch
+    // zones never stack labels on top of each other or on top of bundle geometry.
+    for ring in 0..=10_i32 {
+        let mut cands: Vec<(f64, f64)> = Vec::new();
+        if ring == 0 {
+            cands.push((0.0, 0.0));
+        } else {
+            let r = f64::from(ring);
+            cands.push((0.0, r * sy));
+            cands.push((0.0, -r * sy));
+            if ring <= 4 {
+                cands.push((r * sx, 0.0));
+                cands.push((-r * sx, 0.0));
+            }
+            for hx in 1..=ring.min(4) {
+                let fx = f64::from(hx) * sx;
+                let fy = f64::from(ring - hx + 1) * sy;
+                cands.push((fx, fy));
+                cands.push((-fx, fy));
+                cands.push((fx, -fy));
+                cands.push((-fx, -fy));
+            }
+        }
+        for (dx, dy) in cands {
+            let cx = (x + dx).clamp(x_min, hi_x);
+            let cy = (y + dy).clamp(y_min, y_max);
+            let cand = LabelBox::from_text(cx, cy, width, height);
+            if !placed.iter().any(|b| b.overlaps(cand)) {
+                placed.push(cand);
+                return (cx, cy);
+            }
         }
     }
     let cx = x.clamp(x_min, hi_x);
@@ -309,6 +308,25 @@ pub fn build_nailboard_scene(
     let lbl_y_min = draw_y0 - 4.0;
     let lbl_y_max = draw_y1 - 4.0;
 
+    // Pre-register every bundle corridor segment as obstacle boxes so text labels stay clear of wires!
+    for seg in &flat.segments {
+        let half_w = (seg.bundle_od_mm * 0.5 * eff_scale).clamp(1.2, 18.0) + 2.2;
+        for piece in &seg.pieces {
+            if let FlatPiece::Line { a, b } = piece {
+                let pa = to_sheet(*a);
+                let pb = to_sheet(*b);
+                let len = (pb.x - pa.x).hypot(pb.y - pa.y);
+                let steps = (len / 18.0).ceil().clamp(1.0, 40.0) as usize;
+                for k in 0..=steps {
+                    let t = (k as f64) / (steps as f64);
+                    let px = pa.x + (pb.x - pa.x) * t;
+                    let py = pa.y + (pb.y - pa.y) * t;
+                    placed_labels.push(LabelBox { x0: px - half_w, y0: py - half_w, x1: px + half_w, y1: py + half_w });
+                }
+            }
+        }
+    }
+
     // Pre-register every cable segment corridor as tight bounding boxes along its centerline so text dodges lines!
     for seg in &flat.segments {
         let half_w = (seg.bundle_od_mm * 0.5 * eff_scale).clamp(1.2, 18.0) + 2.6;
@@ -385,12 +403,16 @@ pub fn build_nailboard_scene(
                     if let Some(c) = circle_item(pt, 3.2, 0.45) {
                         node_items.push(c);
                     }
-                    let b_lbl = format!("BREAKOUT {}", node.id);
-                    let est_b = (b_lbl.len() as f64) * 2.1 * 0.58;
-                    let bx = (pt.x + 8.0).clamp(lbl_x_min, (lbl_x_max - est_b).max(lbl_x_min));
-                    let (lx, ly) =
-                        place_label_no_overlap(&mut placed_labels, bx, pt.y + 10.0, est_b, 2.1, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
-                    add_text(&mut node_items, &b_lbl, Vec2::new(lx, ly), 2.1, 0.0);
+                    // On dense multi-branch harnesses (> 16 segments), keep the crisp Ø6.4 mm breakout
+                    // circle clean without cluttering adjacent connector/segment callouts with `BREAKOUT` text.
+                    if flat.segments.len() <= 16 {
+                        let b_lbl = format!("BREAKOUT {}", node.id);
+                        let est_b = (b_lbl.len() as f64) * 2.1 * 0.58;
+                        let bx = (pt.x + 8.0).clamp(lbl_x_min, (lbl_x_max - est_b).max(lbl_x_min));
+                        let (lx, ly) =
+                            place_label_no_overlap(&mut placed_labels, bx, pt.y + 10.0, est_b, 2.1, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
+                        add_text(&mut node_items, &b_lbl, Vec2::new(lx, ly), 2.1, 0.0);
+                    }
                 }
                 FlatNodeKind::LoopClosure { marker } => {
                     if let Some(c) = circle_item(pt, 2.5, 0.35) {
@@ -552,6 +574,12 @@ pub fn build_nailboard_scene(
             let clamped_x = raw_x.clamp(lbl_x_min, (lbl_x_max - est_w).max(lbl_x_min));
             let (lx, ly) =
                 place_label_no_overlap(&mut placed_labels, clamped_x, text_y, est_w, font_h, lbl_x_min, lbl_x_max, lbl_y_min, lbl_y_max);
+            let lbl_anchor = Vec2::new(lx + est_w * 0.5, ly + font_h * 0.5);
+            if (lbl_anchor.x - mp.x).hypot(lbl_anchor.y - mp.y) > 14.0
+                && let Some(it) = line_item(mp, Vec2::new(lx.clamp(mp.x - 10.0, mp.x + 10.0), ly), 0.12, None)
+            {
+                dim_items.push(it);
+            }
             add_text(&mut dim_items, &callout, Vec2::new(lx, ly), font_h, 0.0);
         }
 
@@ -725,7 +753,7 @@ pub fn build_nailboard_scene(
         add_text(
             &mut items,
             &format!(
-                "SCALE {:.2}:1   |   SHEET {:.0}x{:.0} mm   |   MASS {:.0} g (Cu {:.0} g)",
+                "SCALE {:.2}:1   |   SHEET {:.0}x{:.0} mm   |   MASS {:.1} g (Cu {:.1} g)",
                 eff_scale, sheet_w, sheet_h, bom.total_harness_mass_g, bom.total_copper_mass_g
             ),
             Vec2::new(tb_x0 + 3.0, tb_y0 + 5.5),

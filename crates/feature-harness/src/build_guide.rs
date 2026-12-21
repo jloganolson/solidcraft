@@ -31,11 +31,29 @@ enum TerminationStyle {
     Crimp,
     SolderCup,
     ScrewFerrule,
+    RingLug,
+    ButtSplice,
+    WagoLever,
+    Bullet,
+    QuickDisconnect,
+    FactoryPotted,
 }
 
 fn infer_termination_style(connector_type: &str, mpn: &str, terminal_mpn: &str) -> TerminationStyle {
     let low = format!("{connector_type} {mpn} {terminal_mpn}").to_ascii_lowercase();
-    if low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") {
+    if low.contains("wago") || low.contains("lever") {
+        TerminationStyle::WagoLever
+    } else if low.contains("butt") || low.contains("splice") || low.contains("19164-") || low.contains("inline fuse") || low.contains("0fhm") {
+        TerminationStyle::ButtSplice
+    } else if low.contains("ring lug") || low.contains("redcube") || low.contains("crimp lug") || low.contains("bf1 holder") || low.contains("019193") || low.contains("33462") || low.contains("33463") {
+        TerminationStyle::RingLug
+    } else if low.contains("bullet") {
+        TerminationStyle::Bullet
+    } else if low.contains("quick") || low.contains("spade") || low.contains("faston") || low.contains("520151") || low.contains("520183") || low.contains("omron") || low.contains("v-15g") {
+        TerminationStyle::QuickDisconnect
+    } else if low.contains("potted") || low.contains("flying lead") || low.contains("factory") || low.contains("hub motor") {
+        TerminationStyle::FactoryPotted
+    } else if low.contains("xb4") || low.contains("screw") || low.contains("ferrule") || low.contains("terminal block") || low.contains("kf301") {
         TerminationStyle::ScrewFerrule
     } else if low.contains("xt60") || low.contains("xt30") || low.contains("xt90") || low.contains("barrel") || low.contains("solder") {
         TerminationStyle::SolderCup
@@ -67,9 +85,12 @@ fn infer_required_tools(bom: &HarnessBom) -> Vec<&'static str> {
     }
     for c in &bom.connectors {
         match infer_termination_style(&c.connector_type, &c.mpn, &c.terminal_mpn) {
-            TerminationStyle::SolderCup => has_solder = true,
+            TerminationStyle::SolderCup | TerminationStyle::Bullet => has_solder = true,
             TerminationStyle::ScrewFerrule => has_screw = true,
-            TerminationStyle::Crimp => has_micro_crimp = true,
+            TerminationStyle::RingLug => has_heavy_lug = true,
+            TerminationStyle::ButtSplice => has_heat_cover = true,
+            TerminationStyle::Crimp | TerminationStyle::QuickDisconnect => has_micro_crimp = true,
+            TerminationStyle::WagoLever | TerminationStyle::FactoryPotted => {}
         }
         let low = format!("{} {}", c.connector_type, c.mpn).to_ascii_lowercase();
         if low.contains("ring lug") || low.contains("crimp lug") || low.contains("stud") || low.contains("sb50") {
@@ -122,7 +143,7 @@ pub fn generate_build_guide_markdown(
     }
     let _ = writeln!(
         md,
-        "- **Totals:** {} cut wires · {} connectors · {} segments · Estimated mass **{:.0} g** (copper {:.0} g)",
+        "- **Totals:** {} cut wires · {} connectors · {} segments · Estimated mass **{:.1} g** (copper {:.1} g)",
         bom.wires.len(),
         bom.connectors.len(),
         segments.len(),
@@ -357,8 +378,47 @@ pub fn generate_build_guide_markdown(
             TerminationStyle::ScrewFerrule => {
                 let _ = writeln!(
                     md,
-                    "- **Termination (Screw Clamp + Ferrule):** Crimp insulated bootlace ferrules (`{}`) onto stripped ends, insert fully into the NC/NO screw clamp cavities, and torque to **0.8–1.2 N·m** (#1 Phillips/Pozidriv).",
+                    "- **Termination (Screw Clamp + Ferrule):** Crimp insulated bootlace ferrules (`{}`) onto stripped ends, insert fully into the screw-clamp cavities, and torque to **0.8–1.2 N·m** (#1 Phillips/Pozidriv).",
                     if term_mpn.is_empty() { "per wire gauge" } else { term_mpn }
+                );
+            }
+            TerminationStyle::RingLug => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (Ring Lug):** Strip bare copper cleanly, crimp closed-barrel ring lug (`{}`) with proper hex/indent die, tug-test, and seal barrel neck with adhesive-lined heat-shrink (install protective boot on battery lugs).",
+                    if term_mpn.is_empty() { "per stud & wire AWG" } else { term_mpn }
+                );
+            }
+            TerminationStyle::ButtSplice => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (Inline Heat-Shrink Butt Splice):** Strip both the harness wire and fuse-holder lead, insert fully into adhesive-lined Perma-Seal splice (`{}`), crimp cleanly with insulated-terminal die, tug-test, and shrink with a heat gun until sealant flows at both ends.",
+                    if term_mpn.is_empty() { "per wire AWG" } else { term_mpn }
+                );
+            }
+            TerminationStyle::WagoLever => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (WAGO Lever-Nut):** Strip **11 mm** bare copper (NO ferrule needed), lift orange lever to 90°, insert conductor fully to the stop, snap lever down flush, and verify conductor visibility through the test window."
+                );
+            }
+            TerminationStyle::Bullet => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (4 mm Gold Bullet):** Pre-slide heat-shrink tubing onto each phase wire, solder into 4 mm gold bullet cup cleanly, and shrink insulation flush up to the mating lip (verify Gold↔Gold parity)."
+                );
+            }
+            TerminationStyle::QuickDisconnect => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (Quick-Disconnect Receptacle):** Crimp insulated `#187` receptacle (`{}`) onto stripped conductor, tug-test, and slide fully onto switch blade tab until detent locks.",
+                    if term_mpn.is_empty() { "per tab & AWG" } else { term_mpn }
+                );
+            }
+            TerminationStyle::FactoryPotted => {
+                let _ = writeln!(
+                    md,
+                    "- **Termination (Factory Potted Lead / Motor Exit):** Pre-terminated at the device housing; verify wire colors match pinout table before routing and strain-relieving the exit."
                 );
             }
         }
@@ -450,6 +510,24 @@ pub fn generate_build_guide_markdown(
             TerminationStyle::SolderCup => {
                 let _ = writeln!(md, "{step_num}. Mate **`{}`** ({desc}) firmly until seated; double-check **+ / −** polarity and strain-relieve exit lead.", c.refdes);
             }
+            TerminationStyle::RingLug => {
+                let _ = writeln!(md, "{step_num}. Seat ring lug **`{}`** ({desc}) flat on its stud (with washer/locknut), torque snugly, and snap protective boot closed where fitted.", c.refdes);
+            }
+            TerminationStyle::ButtSplice => {
+                let _ = writeln!(md, "{step_num}. Verify sealed inline fuse splice **`{}`** ({desc}), insert correct blade fuse rating, and snap waterproof cap closed.", c.refdes);
+            }
+            TerminationStyle::WagoLever => {
+                let _ = writeln!(md, "{step_num}. Verify all levers on **`{}`** ({desc}) are snapped flat and clip the WAGO block onto its rail.", c.refdes);
+            }
+            TerminationStyle::Bullet => {
+                let _ = writeln!(md, "{step_num}. Mate 4 mm gold bullet connectors **`{}`** ({desc}) color-to-color (YE/BU/GN) firmly and confirm heat-shrink covers all exposed metal.", c.refdes);
+            }
+            TerminationStyle::QuickDisconnect => {
+                let _ = writeln!(md, "{step_num}. Slide insulated quick-disconnect receptacles onto **`{}`** ({desc}) COM/NC blade tabs until fully seated.", c.refdes);
+            }
+            TerminationStyle::FactoryPotted => {
+                let _ = writeln!(md, "{step_num}. Route factory potted leads exiting **`{}`** ({desc}) cleanly into the nearest strain-relief clamp with zero tension.", c.refdes);
+            }
             TerminationStyle::Crimp => {
                 let _ = writeln!(md, "{step_num}. Mate connector **`{}`** ({desc}) until latch clicks home; verify at least **8–12 mm** straight wire exit before any bend.", c.refdes);
             }
@@ -470,7 +548,7 @@ pub fn generate_build_guide_markdown(
                     .find(|h| h.clip_tag == cs.tag)
                     .map(|h| {
                         format!(
-                            " bolted flush onto **`{}`** at `[{:.1}, {:.1}, {:.1}] mm` (Ø{:.1} mm hole)",
+                            " bolted flush onto **`{}`** at `[{:.2}, {:.2}, {:.2}] mm` (Ø{:.1} mm hole)",
                             h.frame_body, h.hole_xyz_mm[0], h.hole_xyz_mm[1], h.hole_xyz_mm[2], h.hole_diameter_mm
                         )
                     })
@@ -491,7 +569,7 @@ pub fn generate_build_guide_markdown(
         for h in &ctx.mounting_holes {
             let _ = writeln!(
                 md,
-                "| `{}` | `{}` | `[{:.1}, {:.1}, {:.1}]` | `[{:.2}, {:.2}, {:.2}]` | Ø{:.1} mm |",
+                "| `{}` | `{}` | `[{:.2}, {:.2}, {:.2}]` | `[{:.2}, {:.2}, {:.2}]` | Ø{:.1} mm |",
                 h.clip_tag,
                 h.frame_body,
                 h.hole_xyz_mm[0],
