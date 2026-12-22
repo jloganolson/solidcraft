@@ -1,0 +1,1098 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HarnessBench-25 — Executive Summary & Visual Gallery</title>
+<style>
+  :root {
+    --bg: #0b1017;
+    --panel: #121a24;
+    --panel-2: #182230;
+    --border: #243244;
+    --text: #e6edf5;
+    --muted: #93a4b8;
+    --accent: #38bdf8;
+    --good: #22c55e;
+    --bad: #ef4444;
+    --warn: #f59e0b;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  header {
+    background: linear-gradient(135deg, #0f172a 0%, #111c2d 55%, #0c2233 100%);
+    border-bottom: 1px solid var(--border);
+    padding: 36px 24px 28px;
+  }
+  .wrap { max-width: 1440px; margin: 0 auto; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--accent); background: rgba(56,189,248,.1);
+    border: 1px solid rgba(56,189,248,.28); border-radius: 999px;
+    padding: 4px 12px; margin-bottom: 12px;
+  }
+  h1 { margin: 0 0 10px; font-size: clamp(26px, 3.4vw, 40px); letter-spacing: -.02em; }
+  .subtitle { color: var(--muted); max-width: 920px; margin: 0 0 24px; font-size: 15.5px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: rgba(18,26,36,.85);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .kpi .k-label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .kpi .k-val { font-size: 26px; font-weight: 800; margin-top: 4px; }
+  .kpi .k-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .kpi.good .k-val { color: var(--good); }
+  .kpi.accent .k-val { color: var(--accent); }
+  .kpi.warn .k-val { color: var(--warn); }
+
+  nav.toolbar {
+    position: sticky; top: 0; z-index: 40;
+    background: rgba(11,16,23,.92); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 24px;
+  }
+  .toolbar-inner {
+    max-width: 1440px; margin: 0 auto;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .filter-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .filter-btn {
+    background: var(--panel); color: var(--muted);
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 6px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    transition: all .15s;
+  }
+  .filter-btn:hover { color: var(--text); border-color: var(--accent); }
+  .filter-btn.active { background: var(--accent); color: #06131f; border-color: var(--accent); }
+  .search-input {
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 12px; font-size: 13px; min-width: 240px;
+  }
+
+  main { padding: 28px 24px 64px; }
+  .highlights {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px; margin-bottom: 34px;
+  }
+  .panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 18px 20px;
+  }
+  .panel h3 { margin: 0 0 10px; font-size: 16px; }
+  .panel p { margin: 0 0 10px; color: var(--muted); font-size: 13.5px; }
+  .panel ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13.5px; }
+  .panel li { margin-bottom: 5px; }
+  pre.cmd {
+    background: #090e14; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; overflow-x: auto; font-size: 12.5px; color: #cbd5e1; margin: 8px 0 0;
+  }
+
+  .tier-section { margin-bottom: 42px; }
+  .tier-head {
+    display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px;
+    margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
+  }
+  .tier-kicker { font-size: 11.5px; font-weight: 700; letter-spacing: .08em; color: var(--accent); }
+  .tier-head h2 { margin: 2px 0 4px; font-size: 22px; }
+  .tier-head p { margin: 0; color: var(--muted); font-size: 14px; max-width: 860px; }
+  .tier-score {
+    background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.35);
+    color: var(--good); border-radius: 10px; padding: 8px 14px;
+    font-weight: 800; font-size: 15px; text-align: right;
+  }
+  .tier-score span { display: block; font-size: 11.5px; font-weight: 500; color: #86efac; }
+
+  .cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+    gap: 16px;
+  }
+  .case-card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; overflow: hidden;
+    display: flex; flex-direction: column;
+    transition: transform .15s, border-color .15s;
+  }
+  .case-card:hover { transform: translateY(-2px); border-color: #3b5575; }
+  .thumb-wrap {
+    position: relative; background: #dce3ec; aspect-ratio: 4/3;
+    overflow: hidden; cursor: zoom-in;
+  }
+  .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .case-num {
+    position: absolute; top: 8px; left: 8px;
+    background: rgba(11,16,23,.82); color: #fff;
+    font-size: 12px; font-weight: 800; padding: 3px 8px; border-radius: 6px;
+  }
+  .pass-pill {
+    position: absolute; top: 8px; right: 8px;
+    background: rgba(21,128,61,.92); color: #fff;
+    font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px;
+  }
+  .zoom-hint {
+    position: absolute; bottom: 8px; right: 8px;
+    background: rgba(11,16,23,.74); color: #e2e8f0;
+    font-size: 11px; padding: 2px 7px; border-radius: 5px;
+    opacity: 0; transition: opacity .15s;
+  }
+  .thumb-wrap:hover .zoom-hint { opacity: 1; }
+
+  .card-body { padding: 13px 14px 14px; display: flex; flex-direction: column; flex: 1; }
+  .card-top { display: flex; gap: 6px; margin-bottom: 6px; }
+  .badge { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 5px; letter-spacing: .04em; }
+  .badge-create { background: rgba(56,189,248,.14); color: var(--accent); }
+  .badge-repair { background: rgba(245,158,11,.18); color: var(--warn); }
+  .diff-easy { background: rgba(34,197,94,.14); color: #86efac; }
+  .diff-medium { background: rgba(56,189,248,.14); color: #7dd3fc; }
+  .diff-hard { background: rgba(167,139,250,.18); color: #c4b5fd; }
+  .diff-expert { background: rgba(239,68,68,.18); color: #fca5a5; }
+
+  .card-body h3 { margin: 0 0 3px; font-size: 14.5px; line-height: 1.3; }
+  .case-id { font-size: 11.5px; color: var(--muted); margin-bottom: 8px; }
+  .prompt-snip {
+    font-size: 12.2px; color: var(--muted); margin: 0 0 10px;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    flex: 1;
+  }
+  .metrics-row {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    background: var(--panel-2); border-radius: 8px; padding: 7px 8px; margin-bottom: 8px;
+    text-align: center;
+  }
+  .metrics-row span { display: block; font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .metrics-row strong { font-size: 12.5px; }
+  .special-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 7px; }
+  .pill-accent {
+    font-size: 11px; font-weight: 600; color: #fde68a;
+    background: rgba(245,158,11,.14); border: 1px solid rgba(245,158,11,.3);
+    border-radius: 5px; padding: 2px 6px;
+  }
+  .tags-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag {
+    font-size: 10.5px; color: var(--muted);
+    background: rgba(148,163,184,.08); border: 1px solid var(--border);
+    border-radius: 4px; padding: 1px 6px;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; }
+  td.num, th.num { text-align: right; }
+  .good { color: var(--good); }
+  .bad { color: var(--bad); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Lightbox */
+  .lb-backdrop {
+    position: fixed; inset: 0; z-index: 100;
+    background: rgba(5,9,14,.92); backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .lb-backdrop.open { display: flex; }
+  .lb-box {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+    max-width: 1040px; width: 100%; overflow: hidden;
+    display: grid; grid-template-columns: 1.35fr 1fr;
+  }
+  @media (max-width: 860px) { .lb-box { grid-template-columns: 1fr; } }
+  .lb-img-pane { background: #dce3ec; display: flex; align-items: center; justify-content: center; }
+  .lb-img-pane img { width: 100%; height: auto; display: block; }
+  .lb-info { padding: 20px 22px; display: flex; flex-direction: column; gap: 10px; }
+  .lb-nav { display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+  .lb-btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 12px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  .lb-btn:hover { border-color: var(--accent); color: var(--accent); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <div class="eyebrow">SolidCraft Native Harness · Commit 393400df0c · 100% Open Public Benchmark</div>
+    <h1>HarnessBench-25 — Executive Engineering Summary</h1>
+    <p class="subtitle">
+      A deterministic, 25-case 3D electromechanical wire-harness benchmark suite (5 tiers × 5 cases) built directly on SolidCraft's native
+      <strong>18-check B-Rep DRC engine</strong> (NASA-STD-8739.4 / IPC/WHMA-A-620). Every gold solution is verified at
+      <code>check_clearance: true, clearance_mm: 0.0</code> alongside automated BOM, 1:1 nailboard SVG, WireViz round-trip sync, and HTML build-guide generation.
+    </p>
+    <div class="kpi-grid">
+      <div class="kpi good"><div class="k-label">Reference Suite</div><div class="k-val">25 / 25 PASS</div><div class="k-sub">0 P0 violations · 1.000 len eff</div></div>
+      <div class="kpi warn"><div class="k-label">Starter Negative Test</div><div class="k-val">0 / 25 PASS</div><div class="k-sub">24 unrouted + 19 viol on Case 21</div></div>
+      <div class="kpi accent"><div class="k-label">DRC Coverage</div><div class="k-val">18 Checks</div><div class="k-sub">Exact B-Rep + foreign-sheath</div></div>
+      <div class="kpi"><div class="k-label">Total Routed Scope</div><div class="k-val">203 Wires</div><div class="k-sub">107 clips · 30.9 m total wire</div></div>
+      <div class="kpi"><div class="k-label">Kinematic Sweeps</div><div class="k-val">37 Poses</div><div class="k-sub">Case 16 hinge ΔL = 0.00% (&lt;3%)</div></div>
+      <div class="kpi"><div class="k-label">Eval Speed &amp; Size</div><div class="k-val">21.4 s · 2.0 MB</div><div class="k-sub">Full 25-case run (-j6) · 107 files</div></div>
+    </div>
+  </div>
+</header>
+
+<nav class="toolbar">
+  <div class="toolbar-inner">
+    <div class="filter-pills">
+      <button class="filter-btn active" onclick="filterTier(0, this)">All 25 Cases</button>
+      <button class="filter-btn" onclick="filterTier(1, this)">T1 Fundamentals</button>
+      <button class="filter-btn" onclick="filterTier(2, this)">T2 Terminals</button>
+      <button class="filter-btn" onclick="filterTier(3, this)">T3 Enclosures</button>
+      <button class="filter-btn" onclick="filterTier(4, this)">T4 Dynamic &amp; Dense</button>
+      <button class="filter-btn" onclick="filterTier(5, this)">T5 Repair &amp; Systems</button>
+    </div>
+    <input class="search-input" id="searchBox" type="search" placeholder="Filter by case, connector, tag…" oninput="applyFilters()" />
+  </div>
+</nav>
+
+<main class="wrap">
+  <section class="highlights">
+    <div class="panel">
+      <h3>Adversarial Repair Spotlight — Case 21</h3>
+      <p>Unlike Cases 01–20 &amp; 22–25 (clean unrouted starters), <code>21_adversarial_repair/problem.sc</code> embeds a pre-routed broken harness triggering <strong>19 P0 DRC violations across 9 distinct check buckets</strong> — all repaired to 0 in <code>reference_solution.sc</code>:</p>
+      <table>
+        <thead><tr><th>DRC Bucket</th><th class="num">Starter</th><th class="num">Reference</th></tr></thead>
+        <tbody><tr><td><code>bend_violations</code></td><td class="num bad">2</td><td class="num good">0</td></tr><tr><td><code>clearance_hits</code></td><td class="num bad">4</td><td class="num good">0</td></tr><tr><td><code>port_exit_violations</code></td><td class="num bad">3</td><td class="num good">0</td></tr><tr><td><code>clip_anchor_violations</code></td><td class="num bad">2</td><td class="num good">0</td></tr><tr><td><code>clip_crowding_violations</code></td><td class="num bad">1</td><td class="num good">0</td></tr><tr><td><code>unsupported_span_violations</code></td><td class="num bad">1</td><td class="num good">0</td></tr><tr><td><code>keepout_violations</code></td><td class="num bad">1</td><td class="num good">0</td></tr><tr><td><code>edge_protection_violations</code></td><td class="num bad">1</td><td class="num good">0</td></tr><tr><td><code>completeness_violations</code></td><td class="num bad">4</td><td class="num good">0</td></tr></tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h3>Hard P0 Gates Always Enforced</h3>
+      <ul>
+        <li><strong>Zero B-Rep &amp; Foreign-Sheath Clashes:</strong> <code>check_clearance=true, clearance_mm=0.0</code> can never be disabled.</li>
+        <li><strong>Port &amp; Lug Physics:</strong> Flush seating, planar face-normal exit (&le;12&deg;), hardware stub length, tangent ring lugs, &ge;24 mm overhead wrench access.</li>
+        <li><strong>Structural Support:</strong> Flush-anchored P-clamps with M4 edge margins, braid-aware standoffs, &ge;26 mm bolt/socket spacing, &le;120/150 mm max spans.</li>
+        <li><strong>EMI, Keepouts &amp; Cutouts:</strong> &ge;10 mm power-vs-signal separation, PCB/heatsink keepout boxes, stay-inside chassis bounds, grommeted sheet-metal cutouts.</li>
+        <li><strong>Kinematics &amp; Mfg Deliverables:</strong> Multi-pose joint sweeps, Case 16 &Delta;L &lt; 3%, BOM, 1:1 nailboard SVG, WireViz sync (Case 24), and HTML build guide (Case 25).</li>
+      </ul>
+    </div>
+    <div class="panel">
+      <h3>Reproducible CLI Commands</h3>
+      <p>Run directly from <code>/home/logan-olson/thirdparty/solidcraft</code>:</p>
+      <pre class="cmd"># 5-case smoke test (1 per tier, ~4.3 s)
+python3 benchmarks/harness_bench_25/evaluate.py --smoke --target reference
+
+# Full 25-case gold baseline (25/25 PASS, ~21.4 s)
+python3 benchmarks/harness_bench_25/evaluate.py --all --target reference
+
+# Starter negative test (0/25 PASS)
+python3 benchmarks/harness_bench_25/evaluate.py --all --target starter --allow-failures
+
+# Grade an AI agent or solver output folder
+python3 benchmarks/harness_bench_25/evaluate.py --all --target /path/to/outputs --out results.json</pre>
+    </div>
+  </section>
+
+  
+    <section class="tier-section" id="tier-1" data-tier-section="1">
+      <div class="tier-head">
+        <div>
+          <span class="tier-kicker">TIER 1 · CASES 01–05</span>
+          <h2>Atomic Fundamentals</h2>
+          <p>Single-objective fundamentals: obstacle clearance, heavy-gauge bend radius, multi-pin fan-out, twisted differential pairs, and PCB/heatsink keepout envelopes.</p>
+        </div>
+        <div class="tier-score">5 / 5 PASS<span>0 P0 violations</span></div>
+      </div>
+      <div class="cards-grid">
+        
+        <article class="case-card" data-tier="1" data-idx="0" data-search="01_obstacle_avoidance obstacle avoidance routing ">
+          <div class="thumb-wrap" onclick="openLightbox(0)">
+            <img src="cases/01_obstacle_avoidance/reference_preview.png" alt="Obstacle Avoidance Routing" loading="lazy" />
+            <span class="case-num">#01</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-easy">EASY</span>
+            </div>
+            <h3>Obstacle Avoidance Routing</h3>
+            <div class="case-id"><code>01_obstacle_avoidance</code></div>
+            <p class="prompt-snip">Route the 4-wire 20 AWG control bundle (W_CTRL: RD/BK/YE/GN) between J_SRC and J_DST (Molex Micro-Fit 3.0 4-pin receptacles) across the 260x160 mm aluminum ChassisDeck while cleanly clearing the central 64x64x42 mm finned CentralHeatsink obstacle. Anchor the loom onto ChassisDeck with P-clamps, apply peeled PET braided sleeving, and achieve zero DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>929 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="1" data-idx="1" data-search="02_min_bend_radius heavy-gauge minimum bend radius ">
+          <div class="thumb-wrap" onclick="openLightbox(1)">
+            <img src="cases/02_min_bend_radius/reference_preview.png" alt="Heavy-Gauge Minimum Bend Radius" loading="lazy" />
+            <span class="case-num">#02</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-easy">EASY</span>
+            </div>
+            <h3>Heavy-Gauge Minimum Bend Radius</h3>
+            <div class="case-id"><code>02_min_bend_radius</code></div>
+            <p class="prompt-snip">Route heavy 10 AWG 2-wire silicone power leads (W_PWR_BUS: RD/BK) between AMASS XT60 ports J_PWR_IN and J_PWR_OUT around the interior structural CornerRib on the 240x220 mm ChassisDeck. Use a wide outer-lane sweep satisfying min_bend_factor &gt;= 5.0 with properly offset P-clamps (normal_offset &gt;= bundle+braid outer radius) and &lt;= 120 mm heavy-gauge spans.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>2</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>3</strong></div>
+              <div><span>Length</span><strong>511 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="1" data-idx="2" data-search="03_connector_fanout 1-to-3 trunk fan-out harness ">
+          <div class="thumb-wrap" onclick="openLightbox(2)">
+            <img src="cases/03_connector_fanout/reference_preview.png" alt="1-to-3 Trunk Fan-Out Harness" loading="lazy" />
+            <span class="case-num">#03</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-easy">EASY</span>
+            </div>
+            <h3>1-to-3 Trunk Fan-Out Harness</h3>
+            <div class="case-id"><code>03_connector_fanout</code></div>
+            <p class="prompt-snip">Route all 6 wires (22 AWG) from main 6-pin trunk receptacle J_MAIN (molex_minifit_bmi_rcpt) through a shared clamped trunk and deck-supported branch node to three 2-pin peripheral sensor connectors J_SENS_A, J_SENS_B, and J_SENS_C (jst_eh) on the 300x180 mm BackplaneDeck with zero DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>6</strong></div>
+              <div><span>Ports</span><strong>4</strong></div>
+              <div><span>Clips</span><strong>5</strong></div>
+              <div><span>Length</span><strong>1452 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="1" data-idx="3" data-search="04_twisted_diff_pair twisted differential pair &amp; rs-485 triple ">
+          <div class="thumb-wrap" onclick="openLightbox(3)">
+            <img src="cases/04_twisted_diff_pair/reference_preview.png" alt="Twisted Differential Pair &amp; RS-485 Triple" loading="lazy" />
+            <span class="case-num">#04</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-easy">EASY</span>
+            </div>
+            <h3>Twisted Differential Pair &amp; RS-485 Triple</h3>
+            <div class="case-id"><code>04_twisted_diff_pair</code></div>
+            <p class="prompt-snip">Route the 2-wire 24 AWG differential CAN pair (W_CAN_DIFF: J_CTRL_CAN -&gt; J_CAN_NODE) and 3-wire 24 AWG RS-485/Hall triple (W_RS485_TRIPLE: J_CTRL_485 -&gt; J_RS485_NODE) on the 280x160 mm InstrTray. Both segments MUST use lay_mode=&#x27;twisted&#x27; with peelable PET braid and non-crowded P-clamps (&gt;= 26 mm spacing) and zero DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>5</strong></div>
+              <div><span>Ports</span><strong>4</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>970 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="1" data-idx="4" data-search="05_keepout_zone_routing keepout zone &amp; perimeter envelope routing ">
+          <div class="thumb-wrap" onclick="openLightbox(4)">
+            <img src="cases/05_keepout_zone_routing/reference_preview.png" alt="Keepout Zone &amp; Perimeter Envelope Routing" loading="lazy" />
+            <span class="case-num">#05</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-easy">EASY</span>
+            </div>
+            <h3>Keepout Zone &amp; Perimeter Envelope Routing</h3>
+            <div class="case-id"><code>05_keepout_zone_routing</code></div>
+            <p class="prompt-snip">Route the 2-wire 18 AWG power run (J_PWR_SRC -&gt; J_PWR_LOAD, molex_minifit_bmi_rcpt) and 2-wire 24 AWG signal run (J_SIG_SRC -&gt; J_SIG_LOAD, jst_ph) strictly along the perimeter lanes of the 300x200 mm ElectronicsTray, respecting both explicit 3D keepout volumes (PCB_SERVICE_KEEPOUT &gt;= 25 mm above MainPCB and HEATSINK_THERMAL_KEEPOUT &gt;= 25 mm above ThermalBlock) and the tight TRAY_ENVELOPE stay-inside bounds.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>4</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>1016 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section class="tier-section" id="tier-2" data-tier-section="2">
+      <div class="tier-head">
+        <div>
+          <span class="tier-kicker">TIER 2 · CASES 06–10</span>
+          <h2>Terminals &amp; Mechanical Interfacing</h2>
+          <p>Mechanical &amp; electrical termination physics: M5/M8 tangent ring lugs with &gt;=24 mm overhead wrench clearance, thin sheet-metal bulkhead grommets, flush P-clamp spacing &amp; braid standoffs, EMI corridor separation, and Tin/Gold plating parity.</p>
+        </div>
+        <div class="tier-score">5 / 5 PASS<span>0 P0 violations</span></div>
+      </div>
+      <div class="cards-grid">
+        
+        <article class="case-card" data-tier="2" data-idx="5" data-search="06_ring_lug_orientation ring lug orientation &amp; overhead wrench clearance ">
+          <div class="thumb-wrap" onclick="openLightbox(5)">
+            <img src="cases/06_ring_lug_orientation/reference_preview.png" alt="Ring Lug Orientation &amp; Overhead Wrench Clearance" loading="lazy" />
+            <span class="case-num">#06</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>Ring Lug Orientation &amp; Overhead Wrench Clearance</h3>
+            <div class="case-id"><code>06_ring_lug_orientation</code></div>
+            <p class="prompt-snip">Route all 10 AWG silicone power conductors in `problem.sc` from battery M5 ring lugs (`BATT_POS`, `BATT_NEG`) to busbar M8 ring lugs (`BUS_POS`, `BUS_NEG`) and onward to the `J_LOAD` XT90 load port. Keep every ring lug seated flush on its copper pad with tangent-to-pad exit direction (`harness.route.relax`), maintain &gt;= 24 mm overhead socket-wrench clearance directly above every stud, clamp runs cleanly to `ChassisDeck`, and pass all 18 DRC checks with exact B-Rep clearance.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>5</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>737 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="2" data-idx="6" data-search="07_bulkhead_grommet_pass sheet-metal bulkhead cutout &amp; edge-protection grommet ">
+          <div class="thumb-wrap" onclick="openLightbox(6)">
+            <img src="cases/07_bulkhead_grommet_pass/reference_preview.png" alt="Sheet-Metal Bulkhead Cutout &amp; Edge-Protection Grommet" loading="lazy" />
+            <span class="case-num">#07</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>Sheet-Metal Bulkhead Cutout &amp; Edge-Protection Grommet</h3>
+            <div class="case-id"><code>07_bulkhead_grommet_pass</code></div>
+            <p class="prompt-snip">Route the 4-wire 18 AWG link (`W_BAY_LINK`) from `J_BAY_A` to `J_BAY_B` in `problem.sc` cleanly through the 34 x 26 mm pass-through cutout in `BulkheadWall`. Protect the thin 3 mm sheet-metal cutout crossing using a deck-anchored grommet/edge-guard clip within 26 mm of the cutout (or corrugated loom with valid deck clamps), maintain face-normal port exits, and pass all 18 DRC checks with exact B-Rep clearance.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>816 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="2" data-idx="7" data-search="08_flush_pclamp_rules flush p-clamp anchoring, spacing &amp; braid standoff ">
+          <div class="thumb-wrap" onclick="openLightbox(7)">
+            <img src="cases/08_flush_pclamp_rules/reference_preview.png" alt="Flush P-Clamp Anchoring, Spacing &amp; Braid Standoff" loading="lazy" />
+            <span class="case-num">#08</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>Flush P-Clamp Anchoring, Spacing &amp; Braid Standoff</h3>
+            <div class="case-id"><code>08_flush_pclamp_rules</code></div>
+            <p class="prompt-snip">Route the 380 mm 10 AWG silicone dual-conductor trunk (`W_TRUNK_10`, covered with 0.5 mm `pet_braid`) from `J_FEED_IN` to `J_FEED_OUT` along `ChannelDeck` in `problem.sc`. Place at least 3 evenly spaced P-clamps flush-anchored on `ChannelDeck` so every span is &lt;= 120 mm, edge margin &gt;= 3.5 mm, clamp spacing &gt;= 26 mm, and `normal_offset` strictly exceeds the braided bundle outer radius. Pass all 18 DRC checks with exact B-Rep clearance.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>2</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>3</strong></div>
+              <div><span>Length</span><strong>760 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="2" data-idx="8" data-search="09_power_signal_emi high-current power vs. twisted can emi separation ">
+          <div class="thumb-wrap" onclick="openLightbox(8)">
+            <img src="cases/09_power_signal_emi/reference_preview.png" alt="High-Current Power vs. Twisted CAN EMI Separation" loading="lazy" />
+            <span class="case-num">#09</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>High-Current Power vs. Twisted CAN EMI Separation</h3>
+            <div class="case-id"><code>09_power_signal_emi</code></div>
+            <p class="prompt-snip">Route both the 10 AWG high-current power trunk (`W_PWR_BUS`: `BATT_PWR` -&gt; `INV_PWR`) and the sensitive 24 AWG twisted CAN bus (`W_CAN_BUS`: `CTRL_CAN` -&gt; `SENS_CAN`, `lay_mode: twisted`) across `AvionicsTray` in `problem.sc`. Separate power on the North corridor (`Y ~ 155 mm`) and CAN signal on the South corridor (`Y ~ 45 mm`) with &gt;= 10.0 mm EMI gap, clamp both buses cleanly to the tray, and pass all 18 DRC checks with zero wire crossings and exact B-Rep clearance.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>4</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>800 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="2" data-idx="9" data-search="10_terminal_plating_parity bulkhead disconnect mates &amp; contact plating parity ">
+          <div class="thumb-wrap" onclick="openLightbox(9)">
+            <img src="cases/10_terminal_plating_parity/reference_preview.png" alt="Bulkhead Disconnect Mates &amp; Contact Plating Parity" loading="lazy" />
+            <span class="case-num">#10</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>Bulkhead Disconnect Mates &amp; Contact Plating Parity</h3>
+            <div class="case-id"><code>10_terminal_plating_parity</code></div>
+            <p class="prompt-snip">Route both the left source whips (`W_PWR_L`, `W_CTL_L`) and right load whips (`W_PWR_R`, `W_CTL_R`) across the central `DisconnectBulkhead` in `problem.sc`. Preserve contact plating parity (Gold-to-Gold on `J_PWR_PLUG === J_PWR_RCPT` XT60 12 AWG power, Tin-to-Tin on `J_CTL_PLUG === J_CTL_RCPT` Molex Mini-Fit BMI 18 AWG control) and opposing mated port alignment, clamp runs cleanly to `FixtureBase`, and pass all 18 DRC checks with exact B-Rep clearance.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>12</strong></div>
+              <div><span>Ports</span><strong>8</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>1236 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section class="tier-section" id="tier-3" data-tier-section="3">
+      <div class="tier-head">
+        <div>
+          <span class="tier-kicker">TIER 3 · CASES 11–15</span>
+          <h2>Multi-Branch Enclosures &amp; Sub-Assemblies</h2>
+          <p>Production sub-assembly packaging: orthogonal Manhattan DIN-rail raceways, tight 3-wall battery/controller bay, mixed REDCUBE/KF301/JST/Micro-Fit PCB breakout, mounted inline ATC fuse with service slack, and COTS USB-C + corrugated trunk + clamped loom.</p>
+        </div>
+        <div class="tier-score">5 / 5 PASS<span>0 P0 violations</span></div>
+      </div>
+      <div class="cards-grid">
+        
+        <article class="case-card" data-tier="3" data-idx="10" data-search="11_manhattan_cabinet_raceway industrial cabinet orthogonal manhattan raceway ">
+          <div class="thumb-wrap" onclick="openLightbox(10)">
+            <img src="cases/11_manhattan_cabinet_raceway/reference_preview.png" alt="Industrial Cabinet Orthogonal Manhattan Raceway" loading="lazy" />
+            <span class="case-num">#11</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>Industrial Cabinet Orthogonal Manhattan Raceway</h3>
+            <div class="case-id"><code>11_manhattan_cabinet_raceway</code></div>
+            <p class="prompt-snip">Route the complete 3-cable (8-wire) control cabinet harness inside problem.sc along clean orthogonal horizontal and vertical raceways mounted to CabinetBackplane. Consolidate parallel runs into shared multi-wire P-clamps (&gt;= 26 mm spacing) with zero diagonal shortcuts, zero wire crossings, zero clip crowding, and 0 DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>8</strong></div>
+              <div><span>Ports</span><strong>7</strong></div>
+              <div><span>Clips</span><strong>7</strong></div>
+              <div><span>Length</span><strong>2156 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="3" data-idx="11" data-search="12_tight_battery_controller_bay compact battery &amp; dual-controller enclosure bay ">
+          <div class="thumb-wrap" onclick="openLightbox(11)">
+            <img src="cases/12_tight_battery_controller_bay/reference_preview.png" alt="Compact Battery &amp; Dual-Controller Enclosure Bay" loading="lazy" />
+            <span class="case-num">#12</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Compact Battery &amp; Dual-Controller Enclosure Bay</h3>
+            <div class="case-id"><code>12_tight_battery_controller_bay</code></div>
+            <p class="prompt-snip">Route the complete 4-cable (7-wire) harness inside problem.sc strictly inside the 3-wall enclosure envelope while respecting PCB_SERVICE_KEEPOUT above ComputeBoard and DRIVER_HEATSINK_KEEPOUT above MotorDriver. Use twisted lay_mode for the 24 AWG CAN bus, maintain &gt;= 10 mm EMI separation from 10 AWG power runs, and achieve 0 DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>7</strong></div>
+              <div><span>Ports</span><strong>8</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>942 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="3" data-idx="12" data-search="13_mixed_pcb_breakout mixed-interface power &amp; logic pcb perimeter breakout ">
+          <div class="thumb-wrap" onclick="openLightbox(12)">
+            <img src="cases/13_mixed_pcb_breakout/reference_preview.png" alt="Mixed-Interface Power &amp; Logic PCB Perimeter Breakout" loading="lazy" />
+            <span class="case-num">#13</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Mixed-Interface Power &amp; Logic PCB Perimeter Breakout</h3>
+            <div class="case-id"><code>13_mixed_pcb_breakout</code></div>
+            <p class="prompt-snip">Load assets/custom_catalog.json and route all 4 cables (12 wires) off MainPcb inside problem.sc to their peripheral blocks without violating PCB_TOP_KEEPOUT, ensuring tangent exit on both REDCUBE M4 press-fit studs, &gt;= 10 mm EMI separation, and 0 DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>12</strong></div>
+              <div><span>Ports</span><strong>9</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>1420 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="3" data-idx="13" data-search="14_inline_fuse_service_slack mounted inline fuse holder with service slack ">
+          <div class="thumb-wrap" onclick="openLightbox(13)">
+            <img src="cases/14_inline_fuse_service_slack/reference_preview.png" alt="Mounted Inline Fuse Holder with Service Slack" loading="lazy" />
+            <span class="case-num">#14</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-medium">MEDIUM</span>
+            </div>
+            <h3>Mounted Inline Fuse Holder with Service Slack</h3>
+            <div class="case-id"><code>14_inline_fuse_service_slack</code></div>
+            <p class="prompt-snip">Load assets/custom_catalog.json and route the 3-cable (5-wire) fused power distribution harness inside problem.sc with face-normal exits at FUSE_IN and FUSE_OUT, 12% service slack on serviceable fuse branches, a clamped distribution tap, and 0 DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>5</strong></div>
+              <div><span>Ports</span><strong>6</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>839 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="3" data-idx="14" data-search="15_mixed_cots_and_loom mixed cots usb-c, corrugated motor loom &amp; open i/o tray ">
+          <div class="thumb-wrap" onclick="openLightbox(14)">
+            <img src="cases/15_mixed_cots_and_loom/reference_preview.png" alt="Mixed COTS USB-C, Corrugated Motor Loom &amp; Open I/O Tray" loading="lazy" />
+            <span class="case-num">#15</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Mixed COTS USB-C, Corrugated Motor Loom &amp; Open I/O Tray</h3>
+            <div class="case-id"><code>15_mixed_cots_and_loom</code></div>
+            <p class="prompt-snip">Route all 3 distinct cable assemblies (8 total wires) on ComputeTray inside problem.sc: jacketed USB-C camera data pair, corrugated-loom 12 AWG motor power trunk, and clamped 20 AWG 4-wire PET-braided I/O loom. Maintain &gt;= 10 mm EMI separation between motor power and USB-C data, zero wire crossings, zero clip crowding, and 0 DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>8</strong></div>
+              <div><span>Ports</span><strong>6</strong></div>
+              <div><span>Clips</span><strong>6</strong></div>
+              <div><span>Length</span><strong>1296 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section class="tier-section" id="tier-4" data-tier-section="4">
+      <div class="tier-head">
+        <div>
+          <span class="tier-kicker">TIER 4 · CASES 16–20</span>
+          <h2>Dynamic Motion &amp; Tight Packaging</h2>
+          <p>Dynamic articulation &amp; high-density routing: 0°/90°/180° hinged Z-knee (ΔL = 0.00% &lt; 3%), 60 mm sliding drawer service loop, ±90° coaxial yaw turret, shared multi-wire P-clamp corridor, and two-tier stepped chassis with 3 mm EMI barrier.</p>
+        </div>
+        <div class="tier-score">5 / 5 PASS<span>0 P0 violations</span></div>
+      </div>
+      <div class="cards-grid">
+        
+        <article class="case-card" data-tier="4" data-idx="15" data-search="16_hinged_panel_z_knee hinged service panel coaxial z-knee torsion harness ">
+          <div class="thumb-wrap" onclick="openLightbox(15)">
+            <img src="cases/16_hinged_panel_z_knee/reference_preview.png" alt="Hinged Service Panel Coaxial Z-Knee Torsion Harness" loading="lazy" />
+            <span class="case-num">#16</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Hinged Service Panel Coaxial Z-Knee Torsion Harness</h3>
+            <div class="case-id"><code>16_hinged_panel_z_knee</code></div>
+            <p class="prompt-snip">Route a 4-wire 22 AWG silicone harness between J_BASE (FixedBase:1) and J_PANEL (HingedPanel:1) across the revolute HingeJoint sweeping 0 -&gt; 90 -&gt; 180 deg. Place dual strain-relief clips (SR_BASE on FixedBase:1, SR_PANEL on HingedPanel:1) coaxially along the hinge axis so the dynamic torsion span maintains &lt; 3.0% arc-length variation (ΔL) with zero over-stretch, zero bend violations, and zero solid clearance collisions across all poses.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>839 mm</strong></div>
+            </div>
+            <div class="special-row"><span class="pill-accent">ΔL = 0.00% (&lt; 3%)</span><span class="pill-accent">4 poses swept</span></div>
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="4" data-idx="16" data-search="17_sliding_service_loop linear stage sliding drawer dynamic service loop ">
+          <div class="thumb-wrap" onclick="openLightbox(16)">
+            <img src="cases/17_sliding_service_loop/reference_preview.png" alt="Linear Stage Sliding Drawer Dynamic Service Loop" loading="lazy" />
+            <span class="case-num">#17</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Linear Stage Sliding Drawer Dynamic Service Loop</h3>
+            <div class="case-id"><code>17_sliding_service_loop</code></div>
+            <p class="prompt-snip">Route a 4-wire 22 AWG silicone flex service loop between J_BASE (BaseFrame:1) and J_CARR (SlideCarriage:1) across the 60 mm linear SlideJoint stroke (118 to 178 mm in 20 mm steps, nominal 148 mm). Bracket the dynamic span with dual is_strain_relief clips (SR_BASE on BaseFrame:1, SR_CARR on SlideCarriage:1) and sufficient slack_percent to achieve zero over-stretch, zero bend violations, and zero solid clearance collisions across every pose.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>609 mm</strong></div>
+            </div>
+            <div class="special-row"><span class="pill-accent">5 poses swept</span></div>
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="4" data-idx="17" data-search="18_rotary_joint_passthrough rotary gimbal yaw turret coaxial bore passthrough ">
+          <div class="thumb-wrap" onclick="openLightbox(17)">
+            <img src="cases/18_rotary_joint_passthrough/reference_preview.png" alt="Rotary Gimbal Yaw Turret Coaxial Bore Passthrough" loading="lazy" />
+            <span class="case-num">#18</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Rotary Gimbal Yaw Turret Coaxial Bore Passthrough</h3>
+            <div class="case-id"><code>18_rotary_joint_passthrough</code></div>
+            <p class="prompt-snip">Route a 4-wire 24 AWG silicone encoder/sensor harness between J_PEDESTAL (BasePedestal:1) and J_TURRET (YawTurret:1) coaxially through the central hollow yaw bore across the revolute YawJoint sweeping -90 -&gt; +90 deg (step 45 deg). Use dual is_strain_relief clips (SR_PED, SR_TURRET) centered on the yaw axis so all 5 yaw poses pass with zero over-stretch, zero bend violations, and zero clearance collisions.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>4</strong></div>
+              <div><span>Ports</span><strong>2</strong></div>
+              <div><span>Clips</span><strong>2</strong></div>
+              <div><span>Length</span><strong>621 mm</strong></div>
+            </div>
+            <div class="special-row"><span class="pill-accent">6 poses swept</span></div>
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="4" data-idx="18" data-search="19_dense_multiclamp_corridor dense multi-clamp avionics spine corridor ">
+          <div class="thumb-wrap" onclick="openLightbox(18)">
+            <img src="cases/19_dense_multiclamp_corridor/reference_preview.png" alt="Dense Multi-Clamp Avionics Spine Corridor" loading="lazy" />
+            <span class="case-num">#19</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Dense Multi-Clamp Avionics Spine Corridor</h3>
+            <div class="case-id"><code>19_dense_multiclamp_corridor</code></div>
+            <p class="prompt-snip">Route 4 distinct bundles (W_PWR_BUS 10 AWG power, W_ACT_BUS 18 AWG actuator, W_SENS_IO 22 AWG sensor I/O, and W_CAN_BUS 24 AWG twisted CAN) across a narrow 56 mm avionics spine corridor flanked by raised walls (Y in [32, 88]). Consolidate parallel same-class runs into shared multi-wire P-clamps staggered cleanly (&gt;= 28 mm bolt spacing) while keeping &gt;= 10 mm EMI separation between 10 AWG power and 24 AWG CAN, achieving zero clip crowding, zero wire crossings, zero EMI violations, and zero clearance hits.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>8</strong></div>
+              <div><span>Ports</span><strong>8</strong></div>
+              <div><span>Clips</span><strong>6</strong></div>
+              <div><span>Length</span><strong>2269 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="4" data-idx="19" data-search="20_multiplane_step_emi_barrier two-level stepped chassis with protected emi barrier cutout ">
+          <div class="thumb-wrap" onclick="openLightbox(19)">
+            <img src="cases/20_multiplane_step_emi_barrier/reference_preview.png" alt="Two-Level Stepped Chassis with Protected EMI Barrier Cutout" loading="lazy" />
+            <span class="case-num">#20</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>Two-Level Stepped Chassis with Protected EMI Barrier Cutout</h3>
+            <div class="case-id"><code>20_multiplane_step_emi_barrier</code></div>
+            <p class="prompt-snip">Route a multi-plane harness across a two-level stepped robotics chassis separated by a 3 mm sheet-metal EMI Divider Wall (EmiBarrierWall at X=170 mm with a pass-through cutout). Keep heavy 10 AWG battery-to-ESC power (BATT_OUT -&gt; ESC_IN) on the lower power bay, while climbing 18 AWG regulated logic power (REG_OUT -&gt; FC_PWR) and 24 AWG twisted CAN telemetry (ESC_CAN -&gt; FC_CAN) cleanly through the protected EMI barrier cutout (using grommet clips and/or corrugated loom) to the upper avionics deck with &gt;= 10 mm EMI separation, zero edge-protection violations, zero floating wires, and zero clearance hits.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>6</strong></div>
+              <div><span>Ports</span><strong>6</strong></div>
+              <div><span>Clips</span><strong>6</strong></div>
+              <div><span>Length</span><strong>965 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section class="tier-section" id="tier-5" data-tier-section="5">
+      <div class="tier-head">
+        <div>
+          <span class="tier-kicker">TIER 5 · CASES 21–25</span>
+          <h2>Adversarial Repair &amp; Full-System Synthesis</h2>
+          <p>End-to-end systems &amp; adversarial repair: repairing a 19-violation / 9-bucket defective harness, full 12-cable rover power/control base, 15-cable UAV avionics &amp; gimbal bay, WireViz YAML + custom catalog round-trip, and full DRC + BOM + Nailboard + HTML Build Guide.</p>
+        </div>
+        <div class="tier-score">5 / 5 PASS<span>0 P0 violations</span></div>
+      </div>
+      <div class="cards-grid">
+        
+        <article class="case-card" data-tier="5" data-idx="20" data-search="21_adversarial_repair adversarial multi-defect harness repair ">
+          <div class="thumb-wrap" onclick="openLightbox(20)">
+            <img src="cases/21_adversarial_repair/reference_preview.png" alt="Adversarial Multi-Defect Harness Repair" loading="lazy" />
+            <span class="case-num">#21</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-repair">REPAIR</span>
+              <span class="badge diff-expert">EXPERT</span>
+            </div>
+            <h3>Adversarial Multi-Defect Harness Repair</h3>
+            <div class="case-id"><code>21_adversarial_repair</code></div>
+            <p class="prompt-snip">Repair an intentionally defective pre-routed actuator bay harness (`Broken_Harness`) containing 5+ distinct DRC failure classes: a floating sensor connector (`J_SENS`), a skewed diagonal housing exit (`J_DRV_SIG`), a power cable colliding with an insulating barrier while a return cable blocks overhead ring-lug socket-wrench access on `LUG_BATT_POS`, floating/undersized-standoff/crowded clips, and a missing netlist cable (`W_AUX_IO`). Repair the harness cleanly without modifying any chassis solids to achieve 0 DRC violations.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>10</strong></div>
+              <div><span>Ports</span><strong>10</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>1366 mm</strong></div>
+            </div>
+            <div class="special-row"><span class="pill-accent">Starter: 19 viol / 9 buckets</span></div>
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="5" data-idx="21" data-search="22_rover_power_control_12cable mobile rover 12-cable power &amp; control base ">
+          <div class="thumb-wrap" onclick="openLightbox(21)">
+            <img src="cases/22_rover_power_control_12cable/reference_preview.png" alt="Mobile Rover 12-Cable Power &amp; Control Base" loading="lazy" />
+            <span class="case-num">#22</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-expert">EXPERT</span>
+            </div>
+            <h3>Mobile Rover 12-Cable Power &amp; Control Base</h3>
+            <div class="case-id"><code>22_rover_power_control_12cable</code></div>
+            <p class="prompt-snip">Synthesize the complete 12-cable power and control base harness for a standalone mobile rover chassis (440 x 300 mm deck) connecting BatteryPack, MainFuseBlock, EStopSwitch, MainContactor, LeftMotorDrive, RightMotorDrive, PowerDistPCB, ComputeModule, LidarSensor, ImuModule, and TelemetryRadio. Maintain &gt;= 10 mm EMI separation between 10 AWG power trunks and 24 AWG twisted signal buses, respect PCB_SERVICE_KEEPOUT and DRIVER_HEATSINK_KEEPOUT, and stay within the chassis envelope.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>24</strong></div>
+              <div><span>Ports</span><strong>27</strong></div>
+              <div><span>Clips</span><strong>11</strong></div>
+              <div><span>Length</span><strong>3341 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="5" data-idx="22" data-search="23_avionics_gimbal_bay_15cable uav avionics &amp; gimbal bay 15-cable harness ">
+          <div class="thumb-wrap" onclick="openLightbox(22)">
+            <img src="cases/23_avionics_gimbal_bay_15cable/reference_preview.png" alt="UAV Avionics &amp; Gimbal Bay 15-Cable Harness" loading="lazy" />
+            <span class="case-num">#23</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-expert">EXPERT</span>
+            </div>
+            <h3>UAV Avionics &amp; Gimbal Bay 15-Cable Harness</h3>
+            <div class="case-id"><code>23_avionics_gimbal_bay_15cable</code></div>
+            <p class="prompt-snip">Synthesize the complete 15-cable aerospace/UAV avionics &amp; payload bay harness on a 460 x 320 mm dual-level deck with raised rear avionics shelf housing PowerDistBoard, FlightController, CompanionCPU, EscLeft, EscRight, GimbalController, OpticalCamera (USB-C), RfTransceiver (SMA coax), GnssReceiver, AirspeedSensor, TelemetryModem, and StatusPanel. Enforce PDB and ESC/CPU heatsink keepouts, stay-inside envelope, EMI separation, and clean elevation transitions to the rear shelf.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>32</strong></div>
+              <div><span>Ports</span><strong>30</strong></div>
+              <div><span>Clips</span><strong>9</strong></div>
+              <div><span>Length</span><strong>2844 mm</strong></div>
+            </div>
+            
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="5" data-idx="23" data-search="24_wireviz_roundtrip wireviz bulkhead &amp; sensor round-trip sync ">
+          <div class="thumb-wrap" onclick="openLightbox(23)">
+            <img src="cases/24_wireviz_roundtrip/reference_preview.png" alt="WireViz Bulkhead &amp; Sensor Round-Trip Sync" loading="lazy" />
+            <span class="case-num">#24</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-hard">HARD</span>
+            </div>
+            <h3>WireViz Bulkhead &amp; Sensor Round-Trip Sync</h3>
+            <div class="case-id"><code>24_wireviz_roundtrip</code></div>
+            <p class="prompt-snip">Route the complete field-robotics bulkhead and sensor deck harness imported from `assets/case24_wireviz.yml` using custom Deutsch DT and M12 connectors from `assets/custom_catalog.json`. Verify mated bulkhead connector alignment (`J_BULK_IN === J_BULK_OUT`), zero DRC violations, and WireViz cut-length back-sync.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>10</strong></div>
+              <div><span>Ports</span><strong>6</strong></div>
+              <div><span>Clips</span><strong>4</strong></div>
+              <div><span>Length</span><strong>1236 mm</strong></div>
+            </div>
+            <div class="special-row"><span class="pill-accent">WireViz synced</span></div>
+            <div class="tags-row"></div>
+          </div>
+        </article>
+        <article class="case-card" data-tier="5" data-idx="24" data-search="25_end_to_end_mfg_package end-to-end manufacturing package synthesis ">
+          <div class="thumb-wrap" onclick="openLightbox(24)">
+            <img src="cases/25_end_to_end_mfg_package/reference_preview.png" alt="End-to-End Manufacturing Package Synthesis" loading="lazy" />
+            <span class="case-num">#25</span>
+            <span class="pass-pill">PASS · 0 P0</span>
+            <span class="zoom-hint">Click to zoom</span>
+          </div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="badge badge-create">CREATE</span>
+              <span class="badge diff-expert">EXPERT</span>
+            </div>
+            <h3>End-to-End Manufacturing Package Synthesis</h3>
+            <div class="case-id"><code>25_end_to_end_mfg_package</code></div>
+            <p class="prompt-snip">Synthesize an end-to-end production harness inside a 400 x 240 mm dual-bay enclosure divided by a 3 mm sheet-metal bulkhead with pass-through cutouts. Routes 10 AWG M5 ring-lug battery feeds, grommeted bulkhead power &amp; twisted CAN pass-throughs, USB-C vision camera link, and Mini-Fit BMI field bulkhead I/O while validating all 18 DRC checks plus BOM, 1:1 Nailboard SVG, and HTML Build Guide deliverables.</p>
+            <div class="metrics-row">
+              <div><span>Wires</span><strong>14</strong></div>
+              <div><span>Ports</span><strong>12</strong></div>
+              <div><span>Clips</span><strong>5</strong></div>
+              <div><span>Length</span><strong>976 mm</strong></div>
+            </div>
+            <div class="special-row"><span class="pill-accent">Build guide (39 KB)</span></div>
+            <div class="tags-row"></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+  <section class="panel" style="margin-top: 24px; overflow-x: auto;">
+    <h3>Complete 25-Case Baseline Ledger (Reference vs. Starter)</h3>
+    <table>
+      <thead>
+        <tr>
+          <th class="num">#</th><th>Case ID</th><th>Tier</th><th>Type</th>
+          <th>Reference</th><th>Starter</th>
+          <th class="num">Wires</th><th class="num">Clips</th><th class="num">Length (mm)</th>
+          <th class="num">Poses</th><th class="num">Eval</th><th>Highlights</th>
+        </tr>
+      </thead>
+      <tbody><tr><td class="num">01</td><td><a href="#" onclick="openLightbox(0);return false;"><code>01_obstacle_avoidance</code></a></td><td>T1</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">2</td><td class="num">928.5</td><td class="num">1</td><td class="num">3.62s</td><td>0 P0 DRC</td></tr><tr><td class="num">02</td><td><a href="#" onclick="openLightbox(1);return false;"><code>02_min_bend_radius</code></a></td><td>T1</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">2</td><td class="num">3</td><td class="num">510.8</td><td class="num">1</td><td class="num">3.04s</td><td>0 P0 DRC</td></tr><tr><td class="num">03</td><td><a href="#" onclick="openLightbox(2);return false;"><code>03_connector_fanout</code></a></td><td>T1</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">6</td><td class="num">5</td><td class="num">1452.1</td><td class="num">1</td><td class="num">3.85s</td><td>0 P0 DRC</td></tr><tr><td class="num">04</td><td><a href="#" onclick="openLightbox(3);return false;"><code>04_twisted_diff_pair</code></a></td><td>T1</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">5</td><td class="num">4</td><td class="num">970.0</td><td class="num">1</td><td class="num">1.99s</td><td>0 P0 DRC</td></tr><tr><td class="num">05</td><td><a href="#" onclick="openLightbox(4);return false;"><code>05_keepout_zone_routing</code></a></td><td>T1</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">4</td><td class="num">1015.7</td><td class="num">1</td><td class="num">3.96s</td><td>0 P0 DRC</td></tr><tr><td class="num">06</td><td><a href="#" onclick="openLightbox(5);return false;"><code>06_ring_lug_orientation</code></a></td><td>T2</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">2</td><td class="num">737.0</td><td class="num">1</td><td class="num">1.95s</td><td>0 P0 DRC</td></tr><tr><td class="num">07</td><td><a href="#" onclick="openLightbox(6);return false;"><code>07_bulkhead_grommet_pass</code></a></td><td>T2</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">2</td><td class="num">816.0</td><td class="num">1</td><td class="num">1.82s</td><td>0 P0 DRC</td></tr><tr><td class="num">08</td><td><a href="#" onclick="openLightbox(7);return false;"><code>08_flush_pclamp_rules</code></a></td><td>T2</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">2</td><td class="num">3</td><td class="num">760.0</td><td class="num">1</td><td class="num">1.41s</td><td>0 P0 DRC</td></tr><tr><td class="num">09</td><td><a href="#" onclick="openLightbox(8);return false;"><code>09_power_signal_emi</code></a></td><td>T2</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">4</td><td class="num">800.0</td><td class="num">1</td><td class="num">2.01s</td><td>0 P0 DRC</td></tr><tr><td class="num">10</td><td><a href="#" onclick="openLightbox(9);return false;"><code>10_terminal_plating_parity</code></a></td><td>T2</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">12</td><td class="num">4</td><td class="num">1236.0</td><td class="num">1</td><td class="num">2.22s</td><td>0 P0 DRC</td></tr><tr><td class="num">11</td><td><a href="#" onclick="openLightbox(10);return false;"><code>11_manhattan_cabinet_raceway</code></a></td><td>T3</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">8</td><td class="num">7</td><td class="num">2155.6</td><td class="num">1</td><td class="num">8.08s</td><td>0 P0 DRC</td></tr><tr><td class="num">12</td><td><a href="#" onclick="openLightbox(11);return false;"><code>12_tight_battery_controller_bay</code></a></td><td>T3</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">7</td><td class="num">4</td><td class="num">941.8</td><td class="num">1</td><td class="num">4.96s</td><td>0 P0 DRC</td></tr><tr><td class="num">13</td><td><a href="#" onclick="openLightbox(12);return false;"><code>13_mixed_pcb_breakout</code></a></td><td>T3</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">12</td><td class="num">4</td><td class="num">1420.3</td><td class="num">1</td><td class="num">5.94s</td><td>0 P0 DRC</td></tr><tr><td class="num">14</td><td><a href="#" onclick="openLightbox(13);return false;"><code>14_inline_fuse_service_slack</code></a></td><td>T3</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">5</td><td class="num">2</td><td class="num">838.7</td><td class="num">1</td><td class="num">4.51s</td><td>0 P0 DRC</td></tr><tr><td class="num">15</td><td><a href="#" onclick="openLightbox(14);return false;"><code>15_mixed_cots_and_loom</code></a></td><td>T3</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">8</td><td class="num">6</td><td class="num">1296.0</td><td class="num">1</td><td class="num">2.48s</td><td>0 P0 DRC</td></tr><tr><td class="num">16</td><td><a href="#" onclick="openLightbox(15);return false;"><code>16_hinged_panel_z_knee</code></a></td><td>T4</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">2</td><td class="num">839.3</td><td class="num">4</td><td class="num">7.35s</td><td>ΔL = 0.00% (&lt; 3%), 4 poses swept</td></tr><tr><td class="num">17</td><td><a href="#" onclick="openLightbox(16);return false;"><code>17_sliding_service_loop</code></a></td><td>T4</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">2</td><td class="num">609.4</td><td class="num">5</td><td class="num">5.82s</td><td>5 poses swept</td></tr><tr><td class="num">18</td><td><a href="#" onclick="openLightbox(17);return false;"><code>18_rotary_joint_passthrough</code></a></td><td>T4</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">4</td><td class="num">2</td><td class="num">620.7</td><td class="num">6</td><td class="num">6.97s</td><td>6 poses swept</td></tr><tr><td class="num">19</td><td><a href="#" onclick="openLightbox(18);return false;"><code>19_dense_multiclamp_corridor</code></a></td><td>T4</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">8</td><td class="num">6</td><td class="num">2269.0</td><td class="num">1</td><td class="num">3.19s</td><td>0 P0 DRC</td></tr><tr><td class="num">20</td><td><a href="#" onclick="openLightbox(19);return false;"><code>20_multiplane_step_emi_barrier</code></a></td><td>T4</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">6</td><td class="num">6</td><td class="num">964.9</td><td class="num">1</td><td class="num">3.21s</td><td>0 P0 DRC</td></tr><tr><td class="num">21</td><td><a href="#" onclick="openLightbox(20);return false;"><code>21_adversarial_repair</code></a></td><td>T5</td><td>repair</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">10</td><td class="num">4</td><td class="num">1366.2</td><td class="num">1</td><td class="num">3.53s</td><td>Starter: 19 viol / 9 buckets</td></tr><tr><td class="num">22</td><td><a href="#" onclick="openLightbox(21);return false;"><code>22_rover_power_control_12cable</code></a></td><td>T5</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">24</td><td class="num">11</td><td class="num">3340.5</td><td class="num">1</td><td class="num">9.52s</td><td>0 P0 DRC</td></tr><tr><td class="num">23</td><td><a href="#" onclick="openLightbox(22);return false;"><code>23_avionics_gimbal_bay_15cable</code></a></td><td>T5</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">32</td><td class="num">9</td><td class="num">2843.7</td><td class="num">1</td><td class="num">5.96s</td><td>0 P0 DRC</td></tr><tr><td class="num">24</td><td><a href="#" onclick="openLightbox(23);return false;"><code>24_wireviz_roundtrip</code></a></td><td>T5</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">10</td><td class="num">4</td><td class="num">1236.0</td><td class="num">1</td><td class="num">1.44s</td><td>WireViz synced</td></tr><tr><td class="num">25</td><td><a href="#" onclick="openLightbox(24);return false;"><code>25_end_to_end_mfg_package</code></a></td><td>T5</td><td>create</td><td class="good"><strong>PASS</strong></td><td class="bad">FAIL</td><td class="num">14</td><td class="num">5</td><td class="num">976.1</td><td class="num">1</td><td class="num">2.54s</td><td>Build guide (39 KB)</td></tr></tbody>
+    </table>
+  </section>
+</main>
+
+<div class="lb-backdrop" id="lightbox" onclick="if(event.target===this) closeLightbox()">
+  <div class="lb-box">
+    <div class="lb-img-pane"><img id="lbImg" src="" alt="" /></div>
+    <div class="lb-info">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <span id="lbKicker" class="tier-kicker"></span>
+        <button class="lb-btn" onclick="closeLightbox()">✕ Close</button>
+      </div>
+      <h2 id="lbTitle" style="margin:0;font-size:20px;"></h2>
+      <div id="lbId" style="font-size:12.5px;color:var(--muted);"></div>
+      <p id="lbPrompt" style="font-size:13.5px;color:var(--muted);margin:0;"></p>
+      <div id="lbMetrics" class="metrics-row"></div>
+      <div id="lbSpecial" class="special-row"></div>
+      <div id="lbStarter" style="font-size:12px;color:#fca5a5;"></div>
+      <div class="lb-nav">
+        <button class="lb-btn" onclick="stepLightbox(-1)">← Prev</button>
+        <span id="lbCounter" style="font-size:12.5px;color:var(--muted);"></span>
+        <button class="lb-btn" onclick="stepLightbox(1)">Next →</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const CASES = [{"index": 1, "id": "01_obstacle_avoidance", "tier": 1, "tier_name": "Atomic Fundamentals", "title": "Obstacle Avoidance Routing", "task_type": "create", "difficulty": "easy", "tags": [], "img": "cases/01_obstacle_avoidance/reference_preview.png", "spec_path": "cases/01_obstacle_avoidance/spec.json", "prompt": "Route the 4-wire 20 AWG control bundle (W_CTRL: RD/BK/YE/GN) between J_SRC and J_DST (Molex Micro-Fit 3.0 4-pin receptacles) across the 260x160 mm aluminum ChassisDeck while cleanly clearing the central 64x64x42 mm finned CentralHeatsink obstacle. Anchor the loom onto ChassisDeck with P-clamps, apply peeled PET braided sleeving, and achieve zero DRC violations.", "wires": 4, "ports": 2, "clips": 2, "segments": 1, "length_mm": 928.51, "mass_g": 9.12, "poses": 1, "latency_s": 3.618, "nb_kb": 648.9, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 2, "id": "02_min_bend_radius", "tier": 1, "tier_name": "Atomic Fundamentals", "title": "Heavy-Gauge Minimum Bend Radius", "task_type": "create", "difficulty": "easy", "tags": [], "img": "cases/02_min_bend_radius/reference_preview.png", "spec_path": "cases/02_min_bend_radius/spec.json", "prompt": "Route heavy 10 AWG 2-wire silicone power leads (W_PWR_BUS: RD/BK) between AMASS XT60 ports J_PWR_IN and J_PWR_OUT around the interior structural CornerRib on the 240x220 mm ChassisDeck. Use a wide outer-lane sweep satisfying min_bend_factor >= 5.0 with properly offset P-clamps (normal_offset >= bundle+braid outer radius) and <= 120 mm heavy-gauge spans.", "wires": 2, "ports": 2, "clips": 3, "segments": 1, "length_mm": 510.79, "mass_g": 39.71, "poses": 1, "latency_s": 3.035, "nb_kb": 614.3, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 3, "id": "03_connector_fanout", "tier": 1, "tier_name": "Atomic Fundamentals", "title": "1-to-3 Trunk Fan-Out Harness", "task_type": "create", "difficulty": "easy", "tags": [], "img": "cases/03_connector_fanout/reference_preview.png", "spec_path": "cases/03_connector_fanout/spec.json", "prompt": "Route all 6 wires (22 AWG) from main 6-pin trunk receptacle J_MAIN (molex_minifit_bmi_rcpt) through a shared clamped trunk and deck-supported branch node to three 2-pin peripheral sensor connectors J_SENS_A, J_SENS_B, and J_SENS_C (jst_eh) on the 300x180 mm BackplaneDeck with zero DRC violations.", "wires": 6, "ports": 4, "clips": 5, "segments": 4, "length_mm": 1452.07, "mass_g": 11.59, "poses": 1, "latency_s": 3.845, "nb_kb": 847.3, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 4, "id": "04_twisted_diff_pair", "tier": 1, "tier_name": "Atomic Fundamentals", "title": "Twisted Differential Pair & RS-485 Triple", "task_type": "create", "difficulty": "easy", "tags": [], "img": "cases/04_twisted_diff_pair/reference_preview.png", "spec_path": "cases/04_twisted_diff_pair/spec.json", "prompt": "Route the 2-wire 24 AWG differential CAN pair (W_CAN_DIFF: J_CTRL_CAN -> J_CAN_NODE) and 3-wire 24 AWG RS-485/Hall triple (W_RS485_TRIPLE: J_CTRL_485 -> J_RS485_NODE) on the 280x160 mm InstrTray. Both segments MUST use lay_mode='twisted' with peelable PET braid and non-crowded P-clamps (>= 26 mm spacing) and zero DRC violations.", "wires": 5, "ports": 4, "clips": 4, "segments": 2, "length_mm": 970.0, "mass_g": 6.27, "poses": 1, "latency_s": 1.987, "nb_kb": 787.9, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 5, "id": "05_keepout_zone_routing", "tier": 1, "tier_name": "Atomic Fundamentals", "title": "Keepout Zone & Perimeter Envelope Routing", "task_type": "create", "difficulty": "easy", "tags": [], "img": "cases/05_keepout_zone_routing/reference_preview.png", "spec_path": "cases/05_keepout_zone_routing/spec.json", "prompt": "Route the 2-wire 18 AWG power run (J_PWR_SRC -> J_PWR_LOAD, molex_minifit_bmi_rcpt) and 2-wire 24 AWG signal run (J_SIG_SRC -> J_SIG_LOAD, jst_ph) strictly along the perimeter lanes of the 300x200 mm ElectronicsTray, respecting both explicit 3D keepout volumes (PCB_SERVICE_KEEPOUT >= 25 mm above MainPCB and HEATSINK_THERMAL_KEEPOUT >= 25 mm above ThermalBlock) and the tight TRAY_ENVELOPE stay-inside bounds.", "wires": 4, "ports": 4, "clips": 4, "segments": 2, "length_mm": 1015.67, "mass_g": 11.46, "poses": 1, "latency_s": 3.961, "nb_kb": 766.4, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 6, "id": "06_ring_lug_orientation", "tier": 2, "tier_name": "Terminals & Mechanical Interfacing", "title": "Ring Lug Orientation & Overhead Wrench Clearance", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/06_ring_lug_orientation/reference_preview.png", "spec_path": "cases/06_ring_lug_orientation/spec.json", "prompt": "Route all 10 AWG silicone power conductors in `problem.sc` from battery M5 ring lugs (`BATT_POS`, `BATT_NEG`) to busbar M8 ring lugs (`BUS_POS`, `BUS_NEG`) and onward to the `J_LOAD` XT90 load port. Keep every ring lug seated flush on its copper pad with tangent-to-pad exit direction (`harness.route.relax`), maintain >= 24 mm overhead socket-wrench clearance directly above every stud, clamp runs cleanly to `ChassisDeck`, and pass all 18 DRC checks with exact B-Rep clearance.", "wires": 4, "ports": 5, "clips": 2, "segments": 7, "length_mm": 737.05, "mass_g": 57.02, "poses": 1, "latency_s": 1.952, "nb_kb": 924.4, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 7, "id": "07_bulkhead_grommet_pass", "tier": 2, "tier_name": "Terminals & Mechanical Interfacing", "title": "Sheet-Metal Bulkhead Cutout & Edge-Protection Grommet", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/07_bulkhead_grommet_pass/reference_preview.png", "spec_path": "cases/07_bulkhead_grommet_pass/spec.json", "prompt": "Route the 4-wire 18 AWG link (`W_BAY_LINK`) from `J_BAY_A` to `J_BAY_B` in `problem.sc` cleanly through the 34 x 26 mm pass-through cutout in `BulkheadWall`. Protect the thin 3 mm sheet-metal cutout crossing using a deck-anchored grommet/edge-guard clip within 26 mm of the cutout (or corrugated loom with valid deck clamps), maintain face-normal port exits, and pass all 18 DRC checks with exact B-Rep clearance.", "wires": 4, "ports": 2, "clips": 2, "segments": 1, "length_mm": 816.0, "mass_g": 9.74, "poses": 1, "latency_s": 1.824, "nb_kb": 655.6, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 8, "id": "08_flush_pclamp_rules", "tier": 2, "tier_name": "Terminals & Mechanical Interfacing", "title": "Flush P-Clamp Anchoring, Spacing & Braid Standoff", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/08_flush_pclamp_rules/reference_preview.png", "spec_path": "cases/08_flush_pclamp_rules/spec.json", "prompt": "Route the 380 mm 10 AWG silicone dual-conductor trunk (`W_TRUNK_10`, covered with 0.5 mm `pet_braid`) from `J_FEED_IN` to `J_FEED_OUT` along `ChannelDeck` in `problem.sc`. Place at least 3 evenly spaced P-clamps flush-anchored on `ChannelDeck` so every span is <= 120 mm, edge margin >= 3.5 mm, clamp spacing >= 26 mm, and `normal_offset` strictly exceeds the braided bundle outer radius. Pass all 18 DRC checks with exact B-Rep clearance.", "wires": 2, "ports": 2, "clips": 3, "segments": 1, "length_mm": 760.0, "mass_g": 62.08, "poses": 1, "latency_s": 1.413, "nb_kb": 627.7, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 9, "id": "09_power_signal_emi", "tier": 2, "tier_name": "Terminals & Mechanical Interfacing", "title": "High-Current Power vs. Twisted CAN EMI Separation", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/09_power_signal_emi/reference_preview.png", "spec_path": "cases/09_power_signal_emi/spec.json", "prompt": "Route both the 10 AWG high-current power trunk (`W_PWR_BUS`: `BATT_PWR` -> `INV_PWR`) and the sensitive 24 AWG twisted CAN bus (`W_CAN_BUS`: `CTRL_CAN` -> `SENS_CAN`, `lay_mode: twisted`) across `AvionicsTray` in `problem.sc`. Separate power on the North corridor (`Y ~ 155 mm`) and CAN signal on the South corridor (`Y ~ 45 mm`) with >= 10.0 mm EMI gap, clamp both buses cleanly to the tray, and pass all 18 DRC checks with zero wire crossings and exact B-Rep clearance.", "wires": 4, "ports": 4, "clips": 4, "segments": 2, "length_mm": 800.0, "mass_g": 31.92, "poses": 1, "latency_s": 2.009, "nb_kb": 780.0, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 10, "id": "10_terminal_plating_parity", "tier": 2, "tier_name": "Terminals & Mechanical Interfacing", "title": "Bulkhead Disconnect Mates & Contact Plating Parity", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/10_terminal_plating_parity/reference_preview.png", "spec_path": "cases/10_terminal_plating_parity/spec.json", "prompt": "Route both the left source whips (`W_PWR_L`, `W_CTL_L`) and right load whips (`W_PWR_R`, `W_CTL_R`) across the central `DisconnectBulkhead` in `problem.sc`. Preserve contact plating parity (Gold-to-Gold on `J_PWR_PLUG === J_PWR_RCPT` XT60 12 AWG power, Tin-to-Tin on `J_CTL_PLUG === J_CTL_RCPT` Molex Mini-Fit BMI 18 AWG control) and opposing mated port alignment, clamp runs cleanly to `FixtureBase`, and pass all 18 DRC checks with exact B-Rep clearance.", "wires": 12, "ports": 8, "clips": 4, "segments": 4, "length_mm": 1236.0, "mass_g": 33.19, "poses": 1, "latency_s": 2.222, "nb_kb": 1127.0, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 11, "id": "11_manhattan_cabinet_raceway", "tier": 3, "tier_name": "Multi-Branch Enclosures & Sub-Assemblies", "title": "Industrial Cabinet Orthogonal Manhattan Raceway", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/11_manhattan_cabinet_raceway/reference_preview.png", "spec_path": "cases/11_manhattan_cabinet_raceway/spec.json", "prompt": "Route the complete 3-cable (8-wire) control cabinet harness inside problem.sc along clean orthogonal horizontal and vertical raceways mounted to CabinetBackplane. Consolidate parallel runs into shared multi-wire P-clamps (>= 26 mm spacing) with zero diagonal shortcuts, zero wire crossings, zero clip crowding, and 0 DRC violations.", "wires": 8, "ports": 7, "clips": 7, "segments": 10, "length_mm": 2155.64, "mass_g": 35.55, "poses": 1, "latency_s": 8.076, "nb_kb": 1129.9, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 12, "id": "12_tight_battery_controller_bay", "tier": 3, "tier_name": "Multi-Branch Enclosures & Sub-Assemblies", "title": "Compact Battery & Dual-Controller Enclosure Bay", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/12_tight_battery_controller_bay/reference_preview.png", "spec_path": "cases/12_tight_battery_controller_bay/spec.json", "prompt": "Route the complete 4-cable (7-wire) harness inside problem.sc strictly inside the 3-wall enclosure envelope while respecting PCB_SERVICE_KEEPOUT above ComputeBoard and DRIVER_HEATSINK_KEEPOUT above MotorDriver. Use twisted lay_mode for the 24 AWG CAN bus, maintain >= 10 mm EMI separation from 10 AWG power runs, and achieve 0 DRC violations.", "wires": 7, "ports": 8, "clips": 4, "segments": 6, "length_mm": 941.78, "mass_g": 43.07, "poses": 1, "latency_s": 4.955, "nb_kb": 1001.7, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 13, "id": "13_mixed_pcb_breakout", "tier": 3, "tier_name": "Multi-Branch Enclosures & Sub-Assemblies", "title": "Mixed-Interface Power & Logic PCB Perimeter Breakout", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/13_mixed_pcb_breakout/reference_preview.png", "spec_path": "cases/13_mixed_pcb_breakout/spec.json", "prompt": "Load assets/custom_catalog.json and route all 4 cables (12 wires) off MainPcb inside problem.sc to their peripheral blocks without violating PCB_TOP_KEEPOUT, ensuring tangent exit on both REDCUBE M4 press-fit studs, >= 10 mm EMI separation, and 0 DRC violations.", "wires": 12, "ports": 9, "clips": 4, "segments": 9, "length_mm": 1420.3, "mass_g": 31.63, "poses": 1, "latency_s": 5.941, "nb_kb": 1219.5, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 14, "id": "14_inline_fuse_service_slack", "tier": 3, "tier_name": "Multi-Branch Enclosures & Sub-Assemblies", "title": "Mounted Inline Fuse Holder with Service Slack", "task_type": "create", "difficulty": "medium", "tags": [], "img": "cases/14_inline_fuse_service_slack/reference_preview.png", "spec_path": "cases/14_inline_fuse_service_slack/spec.json", "prompt": "Load assets/custom_catalog.json and route the 3-cable (5-wire) fused power distribution harness inside problem.sc with face-normal exits at FUSE_IN and FUSE_OUT, 12% service slack on serviceable fuse branches, a clamped distribution tap, and 0 DRC violations.", "wires": 5, "ports": 6, "clips": 2, "segments": 5, "length_mm": 838.66, "mass_g": 33.43, "poses": 1, "latency_s": 4.507, "nb_kb": 898.0, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 15, "id": "15_mixed_cots_and_loom", "tier": 3, "tier_name": "Multi-Branch Enclosures & Sub-Assemblies", "title": "Mixed COTS USB-C, Corrugated Motor Loom & Open I/O Tray", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/15_mixed_cots_and_loom/reference_preview.png", "spec_path": "cases/15_mixed_cots_and_loom/spec.json", "prompt": "Route all 3 distinct cable assemblies (8 total wires) on ComputeTray inside problem.sc: jacketed USB-C camera data pair, corrugated-loom 12 AWG motor power trunk, and clamped 20 AWG 4-wire PET-braided I/O loom. Maintain >= 10 mm EMI separation between motor power and USB-C data, zero wire crossings, zero clip crowding, and 0 DRC violations.", "wires": 8, "ports": 6, "clips": 6, "segments": 3, "length_mm": 1296.0, "mass_g": 29.28, "poses": 1, "latency_s": 2.477, "nb_kb": 975.8, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 16, "id": "16_hinged_panel_z_knee", "tier": 4, "tier_name": "Dynamic Motion & Tight Packaging", "title": "Hinged Service Panel Coaxial Z-Knee Torsion Harness", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/16_hinged_panel_z_knee/reference_preview.png", "spec_path": "cases/16_hinged_panel_z_knee/spec.json", "prompt": "Route a 4-wire 22 AWG silicone harness between J_BASE (FixedBase:1) and J_PANEL (HingedPanel:1) across the revolute HingeJoint sweeping 0 -> 90 -> 180 deg. Place dual strain-relief clips (SR_BASE on FixedBase:1, SR_PANEL on HingedPanel:1) coaxially along the hinge axis so the dynamic torsion span maintains < 3.0% arc-length variation (\u0394L) with zero over-stretch, zero bend violations, and zero solid clearance collisions across all poses.", "wires": 4, "ports": 2, "clips": 2, "segments": 3, "length_mm": 839.33, "mass_g": 5.37, "poses": 4, "latency_s": 7.353, "nb_kb": 701.2, "special": ["\u0394L = 0.00% (< 3%)", "4 poses swept"], "starter_status": "FAIL (no_harness_route)"}, {"index": 17, "id": "17_sliding_service_loop", "tier": 4, "tier_name": "Dynamic Motion & Tight Packaging", "title": "Linear Stage Sliding Drawer Dynamic Service Loop", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/17_sliding_service_loop/reference_preview.png", "spec_path": "cases/17_sliding_service_loop/spec.json", "prompt": "Route a 4-wire 22 AWG silicone flex service loop between J_BASE (BaseFrame:1) and J_CARR (SlideCarriage:1) across the 60 mm linear SlideJoint stroke (118 to 178 mm in 20 mm steps, nominal 148 mm). Bracket the dynamic span with dual is_strain_relief clips (SR_BASE on BaseFrame:1, SR_CARR on SlideCarriage:1) and sufficient slack_percent to achieve zero over-stretch, zero bend violations, and zero solid clearance collisions across every pose.", "wires": 4, "ports": 2, "clips": 2, "segments": 3, "length_mm": 609.41, "mass_g": 5.57, "poses": 5, "latency_s": 5.821, "nb_kb": 706.6, "special": ["5 poses swept"], "starter_status": "FAIL (no_harness_route)"}, {"index": 18, "id": "18_rotary_joint_passthrough", "tier": 4, "tier_name": "Dynamic Motion & Tight Packaging", "title": "Rotary Gimbal Yaw Turret Coaxial Bore Passthrough", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/18_rotary_joint_passthrough/reference_preview.png", "spec_path": "cases/18_rotary_joint_passthrough/spec.json", "prompt": "Route a 4-wire 24 AWG silicone encoder/sensor harness between J_PEDESTAL (BasePedestal:1) and J_TURRET (YawTurret:1) coaxially through the central hollow yaw bore across the revolute YawJoint sweeping -90 -> +90 deg (step 45 deg). Use dual is_strain_relief clips (SR_PED, SR_TURRET) centered on the yaw axis so all 5 yaw poses pass with zero over-stretch, zero bend violations, and zero clearance collisions.", "wires": 4, "ports": 2, "clips": 2, "segments": 3, "length_mm": 620.74, "mass_g": 3.14, "poses": 6, "latency_s": 6.972, "nb_kb": 691.7, "special": ["6 poses swept"], "starter_status": "FAIL (no_harness_route)"}, {"index": 19, "id": "19_dense_multiclamp_corridor", "tier": 4, "tier_name": "Dynamic Motion & Tight Packaging", "title": "Dense Multi-Clamp Avionics Spine Corridor", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/19_dense_multiclamp_corridor/reference_preview.png", "spec_path": "cases/19_dense_multiclamp_corridor/spec.json", "prompt": "Route 4 distinct bundles (W_PWR_BUS 10 AWG power, W_ACT_BUS 18 AWG actuator, W_SENS_IO 22 AWG sensor I/O, and W_CAN_BUS 24 AWG twisted CAN) across a narrow 56 mm avionics spine corridor flanked by raised walls (Y in [32, 88]). Consolidate parallel same-class runs into shared multi-wire P-clamps staggered cleanly (>= 28 mm bolt spacing) while keeping >= 10 mm EMI separation between 10 AWG power and 24 AWG CAN, achieving zero clip crowding, zero wire crossings, zero EMI violations, and zero clearance hits.", "wires": 8, "ports": 8, "clips": 6, "segments": 10, "length_mm": 2269.03, "mass_g": 56.65, "poses": 1, "latency_s": 3.186, "nb_kb": 1217.9, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 20, "id": "20_multiplane_step_emi_barrier", "tier": 4, "tier_name": "Dynamic Motion & Tight Packaging", "title": "Two-Level Stepped Chassis with Protected EMI Barrier Cutout", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/20_multiplane_step_emi_barrier/reference_preview.png", "spec_path": "cases/20_multiplane_step_emi_barrier/spec.json", "prompt": "Route a multi-plane harness across a two-level stepped robotics chassis separated by a 3 mm sheet-metal EMI Divider Wall (EmiBarrierWall at X=170 mm with a pass-through cutout). Keep heavy 10 AWG battery-to-ESC power (BATT_OUT -> ESC_IN) on the lower power bay, while climbing 18 AWG regulated logic power (REG_OUT -> FC_PWR) and 24 AWG twisted CAN telemetry (ESC_CAN -> FC_CAN) cleanly through the protected EMI barrier cutout (using grommet clips and/or corrugated loom) to the upper avionics deck with >= 10 mm EMI separation, zero edge-protection violations, zero floating wires, and zero clearance hits.", "wires": 6, "ports": 6, "clips": 6, "segments": 3, "length_mm": 964.89, "mass_g": 27.64, "poses": 1, "latency_s": 3.207, "nb_kb": 903.5, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 21, "id": "21_adversarial_repair", "tier": 5, "tier_name": "Adversarial Repair & Full-System Synthesis", "title": "Adversarial Multi-Defect Harness Repair", "task_type": "repair", "difficulty": "expert", "tags": [], "img": "cases/21_adversarial_repair/reference_preview.png", "spec_path": "cases/21_adversarial_repair/spec.json", "prompt": "Repair an intentionally defective pre-routed actuator bay harness (`Broken_Harness`) containing 5+ distinct DRC failure classes: a floating sensor connector (`J_SENS`), a skewed diagonal housing exit (`J_DRV_SIG`), a power cable colliding with an insulating barrier while a return cable blocks overhead ring-lug socket-wrench access on `LUG_BATT_POS`, floating/undersized-standoff/crowded clips, and a missing netlist cable (`W_AUX_IO`). Repair the harness cleanly without modifying any chassis solids to achieve 0 DRC violations.", "wires": 10, "ports": 10, "clips": 4, "segments": 5, "length_mm": 1366.16, "mass_g": 32.39, "poses": 1, "latency_s": 3.529, "nb_kb": 1132.2, "special": ["Starter: 19 viol / 9 buckets"], "starter_status": "FAIL (bend_violations:2 (segment `seg_pwr_neg` self-intersects: certified R_min=1.47 mm <= bundle radius 3.20 mm (r), clearance_hits:4)"}, {"index": 22, "id": "22_rover_power_control_12cable", "tier": 5, "tier_name": "Adversarial Repair & Full-System Synthesis", "title": "Mobile Rover 12-Cable Power & Control Base", "task_type": "create", "difficulty": "expert", "tags": [], "img": "cases/22_rover_power_control_12cable/reference_preview.png", "spec_path": "cases/22_rover_power_control_12cable/spec.json", "prompt": "Synthesize the complete 12-cable power and control base harness for a standalone mobile rover chassis (440 x 300 mm deck) connecting BatteryPack, MainFuseBlock, EStopSwitch, MainContactor, LeftMotorDrive, RightMotorDrive, PowerDistPCB, ComputeModule, LidarSensor, ImuModule, and TelemetryRadio. Maintain >= 10 mm EMI separation between 10 AWG power trunks and 24 AWG twisted signal buses, respect PCB_SERVICE_KEEPOUT and DRIVER_HEATSINK_KEEPOUT, and stay within the chassis envelope.", "wires": 24, "ports": 27, "clips": 11, "segments": 18, "length_mm": 3340.54, "mass_g": 96.87, "poses": 1, "latency_s": 9.519, "nb_kb": 2367.2, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 23, "id": "23_avionics_gimbal_bay_15cable", "tier": 5, "tier_name": "Adversarial Repair & Full-System Synthesis", "title": "UAV Avionics & Gimbal Bay 15-Cable Harness", "task_type": "create", "difficulty": "expert", "tags": [], "img": "cases/23_avionics_gimbal_bay_15cable/reference_preview.png", "spec_path": "cases/23_avionics_gimbal_bay_15cable/spec.json", "prompt": "Synthesize the complete 15-cable aerospace/UAV avionics & payload bay harness on a 460 x 320 mm dual-level deck with raised rear avionics shelf housing PowerDistBoard, FlightController, CompanionCPU, EscLeft, EscRight, GimbalController, OpticalCamera (USB-C), RfTransceiver (SMA coax), GnssReceiver, AirspeedSensor, TelemetryModem, and StatusPanel. Enforce PDB and ESC/CPU heatsink keepouts, stay-inside envelope, EMI separation, and clean elevation transitions to the rear shelf.", "wires": 32, "ports": 30, "clips": 9, "segments": 15, "length_mm": 2843.65, "mass_g": 42.49, "poses": 1, "latency_s": 5.96, "nb_kb": 2654.1, "special": [], "starter_status": "FAIL (no_harness_route)"}, {"index": 24, "id": "24_wireviz_roundtrip", "tier": 5, "tier_name": "Adversarial Repair & Full-System Synthesis", "title": "WireViz Bulkhead & Sensor Round-Trip Sync", "task_type": "create", "difficulty": "hard", "tags": [], "img": "cases/24_wireviz_roundtrip/reference_preview.png", "spec_path": "cases/24_wireviz_roundtrip/spec.json", "prompt": "Route the complete field-robotics bulkhead and sensor deck harness imported from `assets/case24_wireviz.yml` using custom Deutsch DT and M12 connectors from `assets/custom_catalog.json`. Verify mated bulkhead connector alignment (`J_BULK_IN === J_BULK_OUT`), zero DRC violations, and WireViz cut-length back-sync.", "wires": 10, "ports": 6, "clips": 4, "segments": 3, "length_mm": 1236.0, "mass_g": 14.22, "poses": 1, "latency_s": 1.44, "nb_kb": 941.9, "special": ["WireViz synced"], "starter_status": "FAIL (no_harness_route)"}, {"index": 25, "id": "25_end_to_end_mfg_package", "tier": 5, "tier_name": "Adversarial Repair & Full-System Synthesis", "title": "End-to-End Manufacturing Package Synthesis", "task_type": "create", "difficulty": "expert", "tags": [], "img": "cases/25_end_to_end_mfg_package/reference_preview.png", "spec_path": "cases/25_end_to_end_mfg_package/spec.json", "prompt": "Synthesize an end-to-end production harness inside a 400 x 240 mm dual-bay enclosure divided by a 3 mm sheet-metal bulkhead with pass-through cutouts. Routes 10 AWG M5 ring-lug battery feeds, grommeted bulkhead power & twisted CAN pass-throughs, USB-C vision camera link, and Mini-Fit BMI field bulkhead I/O while validating all 18 DRC checks plus BOM, 1:1 Nailboard SVG, and HTML Build Guide deliverables.", "wires": 14, "ports": 12, "clips": 5, "segments": 6, "length_mm": 976.14, "mass_g": 26.84, "poses": 1, "latency_s": 2.535, "nb_kb": 1352.9, "special": ["Build guide (39 KB)"], "starter_status": "FAIL (no_harness_route)"}];
+let activeTier = 0;
+let lbIdx = 0;
+
+function filterTier(t, btn) {
+  activeTier = t;
+  document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  applyFilters();
+}
+
+function applyFilters() {
+  const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+  document.querySelectorAll('.tier-section').forEach(sec => {
+    const st = Number(sec.dataset.tierSection);
+    let anyVisible = false;
+    sec.querySelectorAll('.case-card').forEach(card => {
+      const tierOk = activeTier === 0 || st === activeTier;
+      const textOk = !q || card.dataset.search.includes(q);
+      const show = tierOk && textOk;
+      card.style.display = show ? '' : 'none';
+      if (show) anyVisible = true;
+    });
+    sec.style.display = anyVisible ? '' : 'none';
+  });
+}
+
+function renderLightbox() {
+  const c = CASES[lbIdx];
+  document.getElementById('lbImg').src = c.img;
+  document.getElementById('lbKicker').textContent = `CASE #${String(c.index).padStart(2,'0')} · TIER ${c.tier} · ${c.tier_name.toUpperCase()}`;
+  document.getElementById('lbTitle').textContent = c.title;
+  document.getElementById('lbId').innerHTML = `<code>${c.id}</code> · ${c.task_type.toUpperCase()} · ${c.difficulty.toUpperCase()}`;
+  document.getElementById('lbPrompt').textContent = c.prompt;
+  document.getElementById('lbMetrics').innerHTML = `
+    <div><span>Wires</span><strong>${c.wires}</strong></div>
+    <div><span>Clips</span><strong>${c.clips}</strong></div>
+    <div><span>Length</span><strong>${c.length_mm.toFixed(1)} mm</strong></div>
+    <div><span>Mass</span><strong>${c.mass_g.toFixed(1)} g</strong></div>`;
+  document.getElementById('lbSpecial').innerHTML = c.special.map(s => `<span class="pill-accent">${s}</span>`).join('');
+  document.getElementById('lbStarter').textContent = `Starter negative check: ${c.starter_status}`;
+  document.getElementById('lbCounter').textContent = `${lbIdx + 1} / ${CASES.length}`;
+}
+
+function openLightbox(idx) {
+  lbIdx = idx;
+  renderLightbox();
+  document.getElementById('lightbox').classList.add('open');
+}
+function closeLightbox() {
+  document.getElementById('lightbox').classList.remove('open');
+}
+function stepLightbox(delta) {
+  lbIdx = (lbIdx + delta + CASES.length) % CASES.length;
+  renderLightbox();
+}
+document.addEventListener('keydown', e => {
+  const lb = document.getElementById('lightbox');
+  if (!lb.classList.contains('open')) return;
+  if (e.key === 'Escape') closeLightbox();
+  if (e.key === 'ArrowLeft') stepLightbox(-1);
+  if (e.key === 'ArrowRight') stepLightbox(1);
+});
+</script>
+</body>
+</html>
