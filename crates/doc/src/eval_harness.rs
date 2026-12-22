@@ -469,12 +469,16 @@ fn port_hardware_exit_extent_mm(
     raw_stub_mm: f64,
     wire_r: f64,
 ) -> (f64, bool, bool, bool) {
-    let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
+    let low = format!("{} {} {}", connector_id.unwrap_or(""), meta.connector_type, meta.mpn).to_ascii_lowercase();
     let is_ring = connector_id
         .and_then(resolve_connector)
         .map_or_else(|| is_ring_lug_connector(meta), |e| e.exit_mode == PortExitMode::TangentToPad);
-    let is_barrel = !is_ring && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
-    let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
+    let is_usb = !is_ring && (low.contains("usb") || low.contains("rj45") || low.contains("hdmi"));
+    let is_barrel = !is_ring && !is_usb && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
+    let is_rect = !is_ring
+        && !is_usb
+        && !is_barrel
+        && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit") || low.contains("xt60") || low.contains("xt90") || low.contains("sb50") || low.contains("wago") || low.contains("kf301"));
 
     let extent = if is_ring {
         let stud = infer_ring_lug_stud_spec(connector_id, meta);
@@ -483,6 +487,8 @@ fn port_hardware_exit_extent_mm(
         let barrel_len = (eff_wire_r * 1.85).clamp(4.0, 9.0);
         let sleeve_extra = (raw_stub_mm * 0.45).clamp(4.5, 9.5);
         barrel_start + barrel_len + sleeve_extra
+    } else if is_usb {
+        11.0_f64.max(raw_stub_mm.min(14.0))
     } else if is_rect {
         let depth = (raw_stub_mm * 0.55).clamp(6.0, 11.0);
         depth * 0.55
@@ -492,6 +498,28 @@ fn port_hardware_exit_extent_mm(
         (raw_stub_mm * 0.48).clamp(4.5, 10.0)
     };
     (extent, is_ring, is_barrel, is_rect)
+}
+
+/// Resolve realistic display RGB color for molded/stamped connector housings.
+fn port_housing_rgb(connector_id: Option<&str>, meta: &ConnectorMeta) -> [f32; 3] {
+    let low = format!("{} {} {}", connector_id.unwrap_or(""), meta.connector_type, meta.mpn).to_ascii_lowercase();
+    if low.contains("xt60") || low.contains("xt90") {
+        [0.90, 0.72, 0.08] // Amass yellow nylon
+    } else if low.contains("sb50") || low.contains("anderson") {
+        [0.78, 0.14, 0.14] // Anderson red polycarbonate
+    } else if low.contains("kf301") || low.contains("phoenix") || low.contains("screw") {
+        [0.12, 0.52, 0.22] // PCB terminal-block green
+    } else if low.contains("jst") {
+        [0.91, 0.90, 0.86] // Natural white JST nylon
+    } else if low.contains("wago") {
+        [0.44, 0.47, 0.52] // Smoked polycarbonate
+    } else if low.contains("bmi") || low.contains("mini-fit") {
+        [0.86, 0.85, 0.82] // Natural white Mini-Fit BMI
+    } else if low.contains("usb") || low.contains("barrel") || low.contains("microfit") || low.contains("micro-fit") || low.contains("molex") {
+        [0.15, 0.16, 0.18] // Matte black PVC / nylon overmold
+    } else {
+        [0.72, 0.74, 0.78]
+    }
 }
 
 /// Build realistic 3-part bolted RingLug hardware (supports stacked multi-wire terminals):
@@ -1147,10 +1175,12 @@ pub(crate) fn eval_harness_route(
                     continue;
                 }
 
+                let single_jacket_cable = pk.slots.len() == 1;
                 let end_trim = |nid: &str| -> f64 {
                     match resolved_nodes.get(nid).map(|n| &n.kind) {
                         Some(ResolvedNodeKind::Port { stub_length_mm, .. }) => match sheath_mode {
                             SheathDisplayMode::Peeled => eff_peel_mm.min(seg.arc_length_mm * 0.42),
+                            _ if single_jacket_cable => (stub_length_mm - 1.5).clamp(2.0, 9.5).min(seg.arc_length_mm * 0.25),
                             _ => (stub_length_mm + 8.0).min(seg.arc_length_mm * 0.30),
                         },
                         Some(ResolvedNodeKind::Branch { .. }) => match sheath_mode {
@@ -1287,13 +1317,17 @@ pub(crate) fn eval_harness_route(
                 .map(|p| p.meta.clone())
                 .or_else(|| doc.harness_netlist.connectors.get(refdes).map(|c| c.meta.clone()))
                 .unwrap_or_default();
-            let low = format!("{} {}", meta.connector_type, meta.mpn).to_ascii_lowercase();
+            let low = format!("{} {} {}", connector_id.as_deref().unwrap_or(""), meta.connector_type, meta.mpn).to_ascii_lowercase();
             let is_ring = connector_id
                 .as_deref()
                 .and_then(resolve_connector)
                 .map_or_else(|| is_ring_lug_connector(&meta), |e| e.exit_mode == PortExitMode::TangentToPad);
-            let is_barrel = low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12");
-            let is_rect = !is_ring && !is_barrel && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit"));
+            let is_usb = !is_ring && (low.contains("usb") || low.contains("rj45") || low.contains("hdmi"));
+            let is_barrel = !is_ring && !is_usb && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
+            let is_rect = !is_ring
+                && !is_usb
+                && !is_barrel
+                && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit") || low.contains("xt60") || low.contains("xt90") || low.contains("sb50") || low.contains("wago") || low.contains("kf301"));
 
             if is_ring {
                 let (lug_wire_r, wire_count) = port_wire_radii.get(refdes).map_or((max_r, 1), |v| packed_port_wire_radius(v));
@@ -1329,21 +1363,69 @@ pub(crate) fn eval_harness_route(
             }
 
             let raw_stub = port_raw_stub_mm.get(refdes).copied().unwrap_or(*stub_length_mm);
+            let h_rgb = port_housing_rgb(connector_id.as_deref(), &meta);
             let solid_opt = if let Some(plane) = Plane::from_normal(node.position, *exit_dir) {
-                if is_rect {
+                if is_usb {
+                    // Realistic rectangular overmolded USB-C / USB-A plug + tapered strain-relief boot + metallic shell tip.
+                    let is_usba = low.contains("usb_a") || low.contains("usb-a") || low.contains("usb3");
+                    let (bw, bh, shell_w, shell_h) = if is_usba { (14.6, 7.4, 12.0, 4.5) } else { (11.4, 6.2, 8.4, 2.8) };
+                    let overmold_len = (raw_stub.max(7.5)).min(8.5);
+                    let boot_end = (*stub_length_mm - 0.5).clamp(overmold_len + 2.5, 13.5);
+                    let mut usb_parts = Vec::new();
+                    if let Ok(mut v) = kernel::extrude(&plane, &[rect_region(bw, bh)], 0.0, overmold_len)
+                        && let Some(b) = v.pop()
+                    {
+                        usb_parts.push(b);
+                    }
+                    if let Ok(mut v) = kernel::extrude(&plane, &[circle_region((max_r + 1.0).clamp(2.8, 3.6))], overmold_len - 0.5, boot_end)
+                        && let Some(b) = v.pop()
+                    {
+                        usb_parts.push(b);
+                    }
+                    // Emit distinct metallic silver plug nose protruding -2.0..0.4 mm into the mating socket.
+                    if let Ok(mut v) = kernel::extrude(&plane, &[rect_region(shell_w, shell_h)], -2.0, 0.4)
+                        && let Some(shell) = v.pop()
+                    {
+                        let sname = format!("{}:port_{refdes}_shell", spec.name);
+                        st.bodies.retain(|b| b.name != sname);
+                        let mut mb = ModelBody::new(sname.clone(), shell.with_color(Some([0.76, 0.79, 0.82])), f.id);
+                        mb.component = f.component;
+                        st.bodies.push(mb);
+                        created_bodies.push(sname.clone());
+                        hardware_bodies.push(sname);
+                    }
+                    match usb_parts.len() {
+                        0 => None,
+                        1 => usb_parts.pop(),
+                        _ => {
+                            let refs: Vec<&Body> = usb_parts.iter().collect();
+                            kernel::union_all(&refs).ok().or_else(|| usb_parts.into_iter().next())
+                        }
+                    }
+                    .map(|b| b.with_color(Some(h_rgb)))
+                } else if is_rect {
                     let pins = meta.pincount.max(2);
                     let (cols, rows) = if pins >= 6 { (pins.div_ceil(2), 2) } else { (pins, 1) };
                     let pitch = if low.contains("jst") || low.contains("ph") { 2.2 } else { 4.2 };
                     let w = (f64::from(cols) * pitch + 2.6).clamp(max_r * 2.1, 34.0);
                     let h = (f64::from(rows) * pitch + 2.4).clamp(max_r * 1.9, 14.0);
                     let depth = (raw_stub * 0.55).clamp(6.0, 11.0).min((*stub_length_mm - 0.5).max(3.0) / 0.55);
-                    kernel::extrude(&plane, &[rect_region(w, h)], -depth * 0.45, depth * 0.55).ok().and_then(|mut v| v.pop())
+                    kernel::extrude(&plane, &[rect_region(w, h)], -depth * 0.45, depth * 0.55)
+                        .ok()
+                        .and_then(|mut v| v.pop())
+                        .map(|b| b.with_color(Some(h_rgb)))
                 } else if is_barrel {
                     let len = (raw_stub * 0.75).clamp(8.0, 15.0).min((*stub_length_mm - 0.5).max(4.0));
-                    kernel::extrude(&plane, &[circle_region((max_r + 2.0).clamp(4.5, 6.5))], -2.0, len).ok().and_then(|mut v| v.pop())
+                    kernel::extrude(&plane, &[circle_region((max_r + 2.0).clamp(4.5, 6.5))], -2.0, len)
+                        .ok()
+                        .and_then(|mut v| v.pop())
+                        .map(|b| b.with_color(Some(h_rgb)))
                 } else {
                     let boot_len = (raw_stub * 0.48).clamp(4.5, 10.0).min((*stub_length_mm - 0.5).max(3.0));
-                    kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len).ok().and_then(|mut v| v.pop())
+                    kernel::extrude(&plane, &[annulus_region(max_r + 2.2, max_r + 0.1)], 0.2, boot_len)
+                        .ok()
+                        .and_then(|mut v| v.pop())
+                        .map(|b| b.with_color(Some(h_rgb)))
                 }
             } else {
                 None
