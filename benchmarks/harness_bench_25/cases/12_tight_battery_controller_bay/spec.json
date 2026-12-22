@@ -1,0 +1,78 @@
+{
+  "id": "12_tight_battery_controller_bay",
+  "index": 12,
+  "tier": 3,
+  "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+  "title": "Compact Battery & Dual-Controller Enclosure Bay",
+  "difficulty": "hard",
+  "task_type": "create",
+  "description": "Compact 3-wall U-channel enclosure (360 x 220 mm deck, 64 mm tall rear/left/right walls) housing BatteryPack (M5 ring lugs), MainContactor (M5 ring lugs), finned MotorDriver (XT90 power + JST-PH CAN), and standoff-mounted ComputeBoard (Mini-Fit BMI power + JST-PH CAN). Enforces strict enclosure stay-inside bounds, PCB and heatsink keepout zones, stacked 10 AWG + 16 AWG lugs, twisted 24 AWG CAN bus, >= 10 mm EMI separation, and zero wire crossings.",
+  "prompt": "Route the complete 4-cable (7-wire) harness inside problem.sc strictly inside the 3-wall enclosure envelope while respecting PCB_SERVICE_KEEPOUT above ComputeBoard and DRIVER_HEATSINK_KEEPOUT above MotorDriver. Use twisted lay_mode for the 24 AWG CAN bus, maintain >= 10 mm EMI separation from 10 AWG power runs, and achieve 0 DRC violations.",
+  "keep_inside_bounds": {
+    "name": "BAY_ENCLOSURE_ENVELOPE",
+    "min": [
+      6.0,
+      2.0,
+      4.0
+    ],
+    "max": [
+      354.0,
+      214.0,
+      66.0
+    ]
+  },
+  "keepout_zones": [
+    {
+      "name": "PCB_SERVICE_KEEPOUT",
+      "min": [
+        238.0,
+        168.0,
+        16.0
+      ],
+      "max": [
+        348.0,
+        210.0,
+        68.0
+      ],
+      "reason": "Reserve probe and service clearance above ComputeBoard"
+    },
+    {
+      "name": "DRIVER_HEATSINK_KEEPOUT",
+      "min": [
+        270.0,
+        20.0,
+        32.0
+      ],
+      "max": [
+        348.0,
+        98.0,
+        68.0
+      ],
+      "reason": "Reserve thermal clearance above MotorDriver cooling fins"
+    }
+  ],
+  "check_params": {
+    "check_clearance": true,
+    "clearance_mm": 0.0
+  },
+  "allowed_clip_surfaces": [
+    "BayFloor",
+    "BayRearWall",
+    "BayLeftWall",
+    "BayRightWall"
+  ],
+  "grading": {
+    "required_wire_count": 7,
+    "required_port_count": 8,
+    "min_clip_count": 4,
+    "required_twisted_segments": 1,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 941.78,
+    "clip_count": 4,
+    "segment_count": 6
+  }
+}

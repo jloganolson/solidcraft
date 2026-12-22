@@ -1,0 +1,49 @@
+{
+  "id": "13_mixed_pcb_breakout",
+  "index": 13,
+  "tier": 3,
+  "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+  "title": "Mixed-Interface Power & Logic PCB Perimeter Breakout",
+  "difficulty": "hard",
+  "task_type": "create",
+  "custom_catalog": "assets/custom_catalog.json",
+  "description": "Multi-interface Power/Logic PCB (160 x 120 x 4 mm on standoffs inside a 320 x 220 mm chassis deck) combining custom catalog press-fit REDCUBE M4 studs (10 AWG power from XT90), KF301 screw terminal (16 AWG aux load), JST-PH 4-pin sensor header (24 AWG), and Molex Micro-Fit 3.0 4-pin logic bus (20 AWG). Enforces PCB_TOP_KEEPOUT over the central PCB zone so all four harnesses exit outward cleanly.",
+  "prompt": "Load assets/custom_catalog.json and route all 4 cables (12 wires) off MainPcb inside problem.sc to their peripheral blocks without violating PCB_TOP_KEEPOUT, ensuring tangent exit on both REDCUBE M4 press-fit studs, >= 10 mm EMI separation, and 0 DRC violations.",
+  "keepout_zones": [
+    {
+      "name": "PCB_TOP_KEEPOUT",
+      "min": [
+        126.0,
+        72.0,
+        12.0
+      ],
+      "max": [
+        242.0,
+        162.0,
+        64.0
+      ],
+      "reason": "Keep central PCB component zone clear; exit outward from board perimeter"
+    }
+  ],
+  "check_params": {
+    "check_clearance": true,
+    "clearance_mm": 0.0
+  },
+  "allowed_clip_surfaces": [
+    "ChassisDeck"
+  ],
+  "grading": {
+    "required_wire_count": 12,
+    "required_port_count": 9,
+    "min_clip_count": 4,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1420.3,
+    "clip_count": 4,
+    "segment_count": 9
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "id": "19_dense_multiclamp_corridor",
+  "index": 19,
+  "tier": 4,
+  "tier_name": "Dynamic Motion & Tight Packaging",
+  "title": "Dense Multi-Clamp Avionics Spine Corridor",
+  "difficulty": "hard",
+  "task_type": "create",
+  "description": "Route 4 distinct bundles (W_PWR_BUS 10 AWG power, W_ACT_BUS 18 AWG actuator, W_SENS_IO 22 AWG sensor I/O, and W_CAN_BUS 24 AWG twisted CAN) across a narrow 56 mm avionics spine corridor flanked by raised walls (Y in [32, 88]). Consolidate parallel same-class runs into shared multi-wire P-clamps staggered cleanly (>= 28 mm bolt spacing) while keeping >= 10 mm EMI separation between 10 AWG power and 24 AWG CAN, achieving zero clip crowding, zero wire crossings, zero EMI violations, and zero clearance hits.",
+  "keep_inside_bounds": {
+    "name": "CORRIDOR_ENVELOPE",
+    "min": [
+      0,
+      0,
+      0
+    ],
+    "max": [
+      340,
+      120,
+      60
+    ]
+  },
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 8,
+    "required_port_count": 8,
+    "min_clip_count": 4,
+    "required_twisted_segments": 1,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 2269.03,
+    "clip_count": 6,
+    "segment_count": 10
+  }
+}

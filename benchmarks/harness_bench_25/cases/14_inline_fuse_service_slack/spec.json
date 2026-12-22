@@ -1,0 +1,33 @@
+{
+  "id": "14_inline_fuse_service_slack",
+  "index": 14,
+  "tier": 3,
+  "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+  "title": "Mounted Inline Fuse Holder with Service Slack",
+  "difficulty": "medium",
+  "task_type": "create",
+  "custom_catalog": "assets/custom_catalog.json",
+  "description": "Power distribution tray (320 x 180 x 4 mm) with BatteryPack (M5 ring lugs), a physically mounted multi-feature inline ATC fuse holder seated in FuseBracket (FUSE_IN and FUSE_OUT using inline_fuse_atc_port), feeding LOAD_A (XT60) and LOAD_B (Mini-Fit BMI) through a clamped branch tap with 12% service slack on fuse branches and zero floating breakouts.",
+  "prompt": "Load assets/custom_catalog.json and route the 3-cable (5-wire) fused power distribution harness inside problem.sc with face-normal exits at FUSE_IN and FUSE_OUT, 12% service slack on serviceable fuse branches, a clamped distribution tap, and 0 DRC violations.",
+  "check_params": {
+    "check_clearance": true,
+    "clearance_mm": 0.0
+  },
+  "allowed_clip_surfaces": [
+    "DistTray"
+  ],
+  "grading": {
+    "required_wire_count": 5,
+    "required_port_count": 6,
+    "min_clip_count": 2,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 838.66,
+    "clip_count": 2,
+    "segment_count": 5
+  }
+}

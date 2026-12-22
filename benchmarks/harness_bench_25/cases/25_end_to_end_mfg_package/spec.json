@@ -1,0 +1,70 @@
+{
+  "id": "25_end_to_end_mfg_package",
+  "index": 25,
+  "tier": 5,
+  "tier_name": "Adversarial Repair & Full-System Synthesis",
+  "title": "End-to-End Manufacturing Package Synthesis",
+  "difficulty": "expert",
+  "task_type": "create",
+  "description": "Synthesize an end-to-end production harness inside a 400 x 240 mm dual-bay enclosure divided by a 3 mm sheet-metal bulkhead with pass-through cutouts. Routes 10 AWG M5 ring-lug battery feeds, grommeted bulkhead power & twisted CAN pass-throughs, USB-C vision camera link, and Mini-Fit BMI field bulkhead I/O while validating all 18 DRC checks plus BOM, 1:1 Nailboard SVG, and HTML Build Guide deliverables.",
+  "keep_inside_bounds": {
+    "name": "ENCLOSURE_ENVELOPE",
+    "min": [
+      5,
+      5,
+      4
+    ],
+    "max": [
+      395,
+      235,
+      85
+    ]
+  },
+  "keepout_zones": [
+    {
+      "name": "PCB_SERVICE_KEEPOUT",
+      "min": [
+        18,
+        140,
+        18
+      ],
+      "max": [
+        138,
+        220,
+        84
+      ],
+      "reason": "PowerPCB probe & service zone"
+    },
+    {
+      "name": "CPU_HEATSINK_KEEPOUT",
+      "min": [
+        224,
+        140,
+        30
+      ],
+      "max": [
+        312,
+        214,
+        84
+      ],
+      "reason": "ComputeModule thermal fins"
+    }
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 14,
+    "required_port_count": 12,
+    "min_clip_count": 4,
+    "required_twisted_segments": 1,
+    "require_bom": true,
+    "require_nailboard": true,
+    "require_build_guide": true
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 976.14,
+    "clip_count": 5,
+    "segment_count": 6
+  }
+}

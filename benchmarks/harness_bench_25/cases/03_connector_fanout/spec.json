@@ -1,0 +1,30 @@
+{
+  "id": "03_connector_fanout",
+  "index": 3,
+  "tier": 1,
+  "tier_name": "Atomic Fundamentals",
+  "title": "1-to-3 Trunk Fan-Out Harness",
+  "difficulty": "easy",
+  "task_type": "create",
+  "description": "Route all 6 wires (22 AWG) from main 6-pin trunk receptacle J_MAIN (molex_minifit_bmi_rcpt) through a shared clamped trunk and deck-supported branch node to three 2-pin peripheral sensor connectors J_SENS_A, J_SENS_B, and J_SENS_C (jst_eh) on the 300x180 mm BackplaneDeck with zero DRC violations.",
+  "allowed_clip_surfaces": [
+    "BackplaneDeck"
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 6,
+    "required_port_count": 4,
+    "min_clip_count": 4,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1452.07,
+    "clip_count": 5,
+    "segment_count": 4
+  }
+}

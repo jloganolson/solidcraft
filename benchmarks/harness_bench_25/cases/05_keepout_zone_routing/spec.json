@@ -1,0 +1,73 @@
+{
+  "id": "05_keepout_zone_routing",
+  "index": 5,
+  "tier": 1,
+  "tier_name": "Atomic Fundamentals",
+  "title": "Keepout Zone & Perimeter Envelope Routing",
+  "difficulty": "easy",
+  "task_type": "create",
+  "description": "Route the 2-wire 18 AWG power run (J_PWR_SRC -> J_PWR_LOAD, molex_minifit_bmi_rcpt) and 2-wire 24 AWG signal run (J_SIG_SRC -> J_SIG_LOAD, jst_ph) strictly along the perimeter lanes of the 300x200 mm ElectronicsTray, respecting both explicit 3D keepout volumes (PCB_SERVICE_KEEPOUT >= 25 mm above MainPCB and HEATSINK_THERMAL_KEEPOUT >= 25 mm above ThermalBlock) and the tight TRAY_ENVELOPE stay-inside bounds.",
+  "allowed_clip_surfaces": [
+    "ElectronicsTray"
+  ],
+  "keepout_zones": [
+    {
+      "name": "PCB_SERVICE_KEEPOUT",
+      "min": [
+        -76.0,
+        -48.0,
+        4.0
+      ],
+      "max": [
+        -2.0,
+        48.0,
+        40.0
+      ],
+      "reason": "Reserve >= 25 mm vertical service & probe clearance above MainPCB"
+    },
+    {
+      "name": "HEATSINK_THERMAL_KEEPOUT",
+      "min": [
+        6.0,
+        -44.0,
+        4.0
+      ],
+      "max": [
+        76.0,
+        44.0,
+        72.0
+      ],
+      "reason": "Reserve >= 25 mm thermal airflow & clearance envelope above ThermalBlock"
+    }
+  ],
+  "keep_inside_bounds": {
+    "name": "TRAY_ENVELOPE",
+    "min": [
+      -148.0,
+      -98.0,
+      2.0
+    ],
+    "max": [
+      148.0,
+      98.0,
+      80.0
+    ]
+  },
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 4,
+    "min_clip_count": 4,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1015.67,
+    "clip_count": 4,
+    "segment_count": 2
+  }
+}

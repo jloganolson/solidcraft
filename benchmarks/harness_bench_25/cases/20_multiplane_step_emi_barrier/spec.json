@@ -1,0 +1,40 @@
+{
+  "id": "20_multiplane_step_emi_barrier",
+  "index": 20,
+  "tier": 4,
+  "tier_name": "Dynamic Motion & Tight Packaging",
+  "title": "Two-Level Stepped Chassis with Protected EMI Barrier Cutout",
+  "difficulty": "hard",
+  "task_type": "create",
+  "description": "Route a multi-plane harness across a two-level stepped robotics chassis separated by a 3 mm sheet-metal EMI Divider Wall (EmiBarrierWall at X=170 mm with a pass-through cutout). Keep heavy 10 AWG battery-to-ESC power (BATT_OUT -> ESC_IN) on the lower power bay, while climbing 18 AWG regulated logic power (REG_OUT -> FC_PWR) and 24 AWG twisted CAN telemetry (ESC_CAN -> FC_CAN) cleanly through the protected EMI barrier cutout (using grommet clips and/or corrugated loom) to the upper avionics deck with >= 10 mm EMI separation, zero edge-protection violations, zero floating wires, and zero clearance hits.",
+  "keep_inside_bounds": {
+    "name": "STEPPED_CHASSIS_ENVELOPE",
+    "min": [
+      0,
+      0,
+      0
+    ],
+    "max": [
+      340,
+      180,
+      110
+    ]
+  },
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 6,
+    "required_port_count": 6,
+    "min_clip_count": 4,
+    "required_twisted_segments": 1,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 964.89,
+    "clip_count": 6,
+    "segment_count": 3
+  }
+}

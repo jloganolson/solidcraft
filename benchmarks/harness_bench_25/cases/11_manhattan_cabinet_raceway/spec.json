@@ -1,0 +1,32 @@
+{
+  "id": "11_manhattan_cabinet_raceway",
+  "index": 11,
+  "tier": 3,
+  "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+  "title": "Industrial Cabinet Orthogonal Manhattan Raceway",
+  "difficulty": "medium",
+  "task_type": "create",
+  "description": "Industrial control cabinet backplane (360 x 260 x 4 mm) with DIN-rail PowerSupply, PlcModule, 2-channel RelayBank, and bottom TermStrip. Route 3 cables (8 total wires: 16 AWG 24V bus, 20 AWG relay coils, 22 AWG sensor I/O) along crisp orthogonal horizontal and vertical raceways using shared multi-wire P-clamps with zero wire crossings and zero clip crowding.",
+  "prompt": "Route the complete 3-cable (8-wire) control cabinet harness inside problem.sc along clean orthogonal horizontal and vertical raceways mounted to CabinetBackplane. Consolidate parallel runs into shared multi-wire P-clamps (>= 26 mm spacing) with zero diagonal shortcuts, zero wire crossings, zero clip crowding, and 0 DRC violations.",
+  "check_params": {
+    "check_clearance": true,
+    "clearance_mm": 0.0
+  },
+  "allowed_clip_surfaces": [
+    "CabinetBackplane"
+  ],
+  "grading": {
+    "required_wire_count": 8,
+    "required_port_count": 7,
+    "min_clip_count": 5,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 2155.64,
+    "clip_count": 7,
+    "segment_count": 10
+  }
+}

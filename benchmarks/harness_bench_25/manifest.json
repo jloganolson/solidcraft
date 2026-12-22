@@ -1,0 +1,1246 @@
+{
+  "name": "HarnessBench-25",
+  "version": "1.0.0",
+  "description": "Public, deterministic 25-case 3D electromechanical wire-harness benchmark suite built on SolidCraft's native 18-check B-Rep DRC engine (NASA-STD-8739.4 / IPC/WHMA-A-620).",
+  "license": "Apache-2.0 / MIT (same as repository)",
+  "total_cases": 25,
+  "smoke_case_indices": [
+    1,
+    6,
+    11,
+    16,
+    21
+  ],
+  "grader": "evaluate.py",
+  "assets": {
+    "custom_catalog": "assets/custom_catalog.json",
+    "case24_wireviz": "assets/case24_wireviz.yml"
+  },
+  "tiers": [
+    {
+      "tier": 1,
+      "name": "Atomic Fundamentals",
+      "cases": [
+        "01_obstacle_avoidance",
+        "02_min_bend_radius",
+        "03_connector_fanout",
+        "04_twisted_diff_pair",
+        "05_keepout_zone_routing"
+      ]
+    },
+    {
+      "tier": 2,
+      "name": "Terminals & Mechanical Interfacing",
+      "cases": [
+        "06_ring_lug_orientation",
+        "07_bulkhead_grommet_pass",
+        "08_flush_pclamp_rules",
+        "09_power_signal_emi",
+        "10_terminal_plating_parity"
+      ]
+    },
+    {
+      "tier": 3,
+      "name": "Multi-Branch Enclosures & Sub-Assemblies",
+      "cases": [
+        "11_manhattan_cabinet_raceway",
+        "12_tight_battery_controller_bay",
+        "13_mixed_pcb_breakout",
+        "14_inline_fuse_service_slack",
+        "15_mixed_cots_and_loom"
+      ]
+    },
+    {
+      "tier": 4,
+      "name": "Dynamic Motion & Tight Packaging",
+      "cases": [
+        "16_hinged_panel_z_knee",
+        "17_sliding_service_loop",
+        "18_rotary_joint_passthrough",
+        "19_dense_multiclamp_corridor",
+        "20_multiplane_step_emi_barrier"
+      ]
+    },
+    {
+      "tier": 5,
+      "name": "Adversarial Repair & Full-System Synthesis",
+      "cases": [
+        "21_adversarial_repair",
+        "22_rover_power_control_12cable",
+        "23_avionics_gimbal_bay_15cable",
+        "24_wireviz_roundtrip",
+        "25_end_to_end_mfg_package"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "index": 1,
+      "id": "01_obstacle_avoidance",
+      "tier": 1,
+      "tier_name": "Atomic Fundamentals",
+      "title": "Obstacle Avoidance Routing",
+      "task_type": "create",
+      "difficulty": "easy",
+      "tags": [],
+      "path": "cases/01_obstacle_avoidance",
+      "files": {
+        "problem": "cases/01_obstacle_avoidance/problem.sc",
+        "spec": "cases/01_obstacle_avoidance/spec.json",
+        "reference_solution": "cases/01_obstacle_avoidance/reference_solution.sc",
+        "reference_preview": "cases/01_obstacle_avoidance/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 2,
+        "reference_clips": 2,
+        "reference_segments": 1
+      },
+      "constraints": [
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 2,
+        "min_clip_count": 2,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 928.51,
+        "clip_count": 2,
+        "segment_count": 1
+      }
+    },
+    {
+      "index": 2,
+      "id": "02_min_bend_radius",
+      "tier": 1,
+      "tier_name": "Atomic Fundamentals",
+      "title": "Heavy-Gauge Minimum Bend Radius",
+      "task_type": "create",
+      "difficulty": "easy",
+      "tags": [],
+      "path": "cases/02_min_bend_radius",
+      "files": {
+        "problem": "cases/02_min_bend_radius/problem.sc",
+        "spec": "cases/02_min_bend_radius/spec.json",
+        "reference_solution": "cases/02_min_bend_radius/reference_solution.sc",
+        "reference_preview": "cases/02_min_bend_radius/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 2,
+        "min_clips": 3,
+        "reference_clips": 3,
+        "reference_segments": 1
+      },
+      "constraints": [
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 2,
+        "required_port_count": 2,
+        "min_clip_count": 3,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 510.79,
+        "clip_count": 3,
+        "segment_count": 1
+      }
+    },
+    {
+      "index": 3,
+      "id": "03_connector_fanout",
+      "tier": 1,
+      "tier_name": "Atomic Fundamentals",
+      "title": "1-to-3 Trunk Fan-Out Harness",
+      "task_type": "create",
+      "difficulty": "easy",
+      "tags": [],
+      "path": "cases/03_connector_fanout",
+      "files": {
+        "problem": "cases/03_connector_fanout/problem.sc",
+        "spec": "cases/03_connector_fanout/spec.json",
+        "reference_solution": "cases/03_connector_fanout/reference_solution.sc",
+        "reference_preview": "cases/03_connector_fanout/reference_preview.png"
+      },
+      "counts": {
+        "ports": 4,
+        "cables": 0,
+        "wires": 6,
+        "min_clips": 4,
+        "reference_clips": 5,
+        "reference_segments": 4
+      },
+      "constraints": [
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 6,
+        "required_port_count": 4,
+        "min_clip_count": 4,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1452.07,
+        "clip_count": 5,
+        "segment_count": 4
+      }
+    },
+    {
+      "index": 4,
+      "id": "04_twisted_diff_pair",
+      "tier": 1,
+      "tier_name": "Atomic Fundamentals",
+      "title": "Twisted Differential Pair & RS-485 Triple",
+      "task_type": "create",
+      "difficulty": "easy",
+      "tags": [],
+      "path": "cases/04_twisted_diff_pair",
+      "files": {
+        "problem": "cases/04_twisted_diff_pair/problem.sc",
+        "spec": "cases/04_twisted_diff_pair/spec.json",
+        "reference_solution": "cases/04_twisted_diff_pair/reference_solution.sc",
+        "reference_preview": "cases/04_twisted_diff_pair/reference_preview.png"
+      },
+      "counts": {
+        "ports": 4,
+        "cables": 0,
+        "wires": 5,
+        "min_clips": 4,
+        "reference_clips": 4,
+        "reference_segments": 2
+      },
+      "constraints": [
+        "twisted_segments>=2",
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 5,
+        "required_port_count": 4,
+        "min_clip_count": 4,
+        "required_twisted_segments": 2,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 970.0,
+        "clip_count": 4,
+        "segment_count": 2
+      }
+    },
+    {
+      "index": 5,
+      "id": "05_keepout_zone_routing",
+      "tier": 1,
+      "tier_name": "Atomic Fundamentals",
+      "title": "Keepout Zone & Perimeter Envelope Routing",
+      "task_type": "create",
+      "difficulty": "easy",
+      "tags": [],
+      "path": "cases/05_keepout_zone_routing",
+      "files": {
+        "problem": "cases/05_keepout_zone_routing/problem.sc",
+        "spec": "cases/05_keepout_zone_routing/spec.json",
+        "reference_solution": "cases/05_keepout_zone_routing/reference_solution.sc",
+        "reference_preview": "cases/05_keepout_zone_routing/reference_preview.png"
+      },
+      "counts": {
+        "ports": 4,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 4,
+        "reference_clips": 4,
+        "reference_segments": 2
+      },
+      "constraints": [
+        "keepout_zones(2)",
+        "keep_inside_bounds",
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 4,
+        "min_clip_count": 4,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1015.67,
+        "clip_count": 4,
+        "segment_count": 2
+      }
+    },
+    {
+      "index": 6,
+      "id": "06_ring_lug_orientation",
+      "tier": 2,
+      "tier_name": "Terminals & Mechanical Interfacing",
+      "title": "Ring Lug Orientation & Overhead Wrench Clearance",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/06_ring_lug_orientation",
+      "files": {
+        "problem": "cases/06_ring_lug_orientation/problem.sc",
+        "spec": "cases/06_ring_lug_orientation/spec.json",
+        "reference_solution": "cases/06_ring_lug_orientation/reference_solution.sc",
+        "reference_preview": "cases/06_ring_lug_orientation/reference_preview.png"
+      },
+      "counts": {
+        "ports": 5,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 2,
+        "reference_clips": 2,
+        "reference_segments": 7
+      },
+      "constraints": [],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 5,
+        "min_clip_count": 2,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 737.05,
+        "clip_count": 2,
+        "segment_count": 7
+      }
+    },
+    {
+      "index": 7,
+      "id": "07_bulkhead_grommet_pass",
+      "tier": 2,
+      "tier_name": "Terminals & Mechanical Interfacing",
+      "title": "Sheet-Metal Bulkhead Cutout & Edge-Protection Grommet",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/07_bulkhead_grommet_pass",
+      "files": {
+        "problem": "cases/07_bulkhead_grommet_pass/problem.sc",
+        "spec": "cases/07_bulkhead_grommet_pass/spec.json",
+        "reference_solution": "cases/07_bulkhead_grommet_pass/reference_solution.sc",
+        "reference_preview": "cases/07_bulkhead_grommet_pass/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 1,
+        "reference_clips": 2,
+        "reference_segments": 1
+      },
+      "constraints": [],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 2,
+        "min_clip_count": 1,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 816.0,
+        "clip_count": 2,
+        "segment_count": 1
+      }
+    },
+    {
+      "index": 8,
+      "id": "08_flush_pclamp_rules",
+      "tier": 2,
+      "tier_name": "Terminals & Mechanical Interfacing",
+      "title": "Flush P-Clamp Anchoring, Spacing & Braid Standoff",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/08_flush_pclamp_rules",
+      "files": {
+        "problem": "cases/08_flush_pclamp_rules/problem.sc",
+        "spec": "cases/08_flush_pclamp_rules/spec.json",
+        "reference_solution": "cases/08_flush_pclamp_rules/reference_solution.sc",
+        "reference_preview": "cases/08_flush_pclamp_rules/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 2,
+        "min_clips": 3,
+        "reference_clips": 3,
+        "reference_segments": 1
+      },
+      "constraints": [
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 2,
+        "required_port_count": 2,
+        "min_clip_count": 3,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 760.0,
+        "clip_count": 3,
+        "segment_count": 1
+      }
+    },
+    {
+      "index": 9,
+      "id": "09_power_signal_emi",
+      "tier": 2,
+      "tier_name": "Terminals & Mechanical Interfacing",
+      "title": "High-Current Power vs. Twisted CAN EMI Separation",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/09_power_signal_emi",
+      "files": {
+        "problem": "cases/09_power_signal_emi/problem.sc",
+        "spec": "cases/09_power_signal_emi/spec.json",
+        "reference_solution": "cases/09_power_signal_emi/reference_solution.sc",
+        "reference_preview": "cases/09_power_signal_emi/reference_preview.png"
+      },
+      "counts": {
+        "ports": 4,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 2,
+        "reference_clips": 4,
+        "reference_segments": 2
+      },
+      "constraints": [
+        "twisted_segments>=1"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 4,
+        "min_clip_count": 2,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 800.0,
+        "clip_count": 4,
+        "segment_count": 2
+      }
+    },
+    {
+      "index": 10,
+      "id": "10_terminal_plating_parity",
+      "tier": 2,
+      "tier_name": "Terminals & Mechanical Interfacing",
+      "title": "Bulkhead Disconnect Mates & Contact Plating Parity",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/10_terminal_plating_parity",
+      "files": {
+        "problem": "cases/10_terminal_plating_parity/problem.sc",
+        "spec": "cases/10_terminal_plating_parity/spec.json",
+        "reference_solution": "cases/10_terminal_plating_parity/reference_solution.sc",
+        "reference_preview": "cases/10_terminal_plating_parity/reference_preview.png"
+      },
+      "counts": {
+        "ports": 8,
+        "cables": 0,
+        "wires": 12,
+        "min_clips": 4,
+        "reference_clips": 4,
+        "reference_segments": 4
+      },
+      "constraints": [],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 12,
+        "required_port_count": 8,
+        "min_clip_count": 4,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1236.0,
+        "clip_count": 4,
+        "segment_count": 4
+      }
+    },
+    {
+      "index": 11,
+      "id": "11_manhattan_cabinet_raceway",
+      "tier": 3,
+      "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+      "title": "Industrial Cabinet Orthogonal Manhattan Raceway",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/11_manhattan_cabinet_raceway",
+      "files": {
+        "problem": "cases/11_manhattan_cabinet_raceway/problem.sc",
+        "spec": "cases/11_manhattan_cabinet_raceway/spec.json",
+        "reference_solution": "cases/11_manhattan_cabinet_raceway/reference_solution.sc",
+        "reference_preview": "cases/11_manhattan_cabinet_raceway/reference_preview.png"
+      },
+      "counts": {
+        "ports": 7,
+        "cables": 0,
+        "wires": 8,
+        "min_clips": 5,
+        "reference_clips": 7,
+        "reference_segments": 10
+      },
+      "constraints": [
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 8,
+        "required_port_count": 7,
+        "min_clip_count": 5,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 2155.64,
+        "clip_count": 7,
+        "segment_count": 10
+      }
+    },
+    {
+      "index": 12,
+      "id": "12_tight_battery_controller_bay",
+      "tier": 3,
+      "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+      "title": "Compact Battery & Dual-Controller Enclosure Bay",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/12_tight_battery_controller_bay",
+      "files": {
+        "problem": "cases/12_tight_battery_controller_bay/problem.sc",
+        "spec": "cases/12_tight_battery_controller_bay/spec.json",
+        "reference_solution": "cases/12_tight_battery_controller_bay/reference_solution.sc",
+        "reference_preview": "cases/12_tight_battery_controller_bay/reference_preview.png"
+      },
+      "counts": {
+        "ports": 8,
+        "cables": 0,
+        "wires": 7,
+        "min_clips": 4,
+        "reference_clips": 4,
+        "reference_segments": 6
+      },
+      "constraints": [
+        "keepout_zones(2)",
+        "keep_inside_bounds",
+        "twisted_segments>=1",
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 7,
+        "required_port_count": 8,
+        "min_clip_count": 4,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 941.78,
+        "clip_count": 4,
+        "segment_count": 6
+      }
+    },
+    {
+      "index": 13,
+      "id": "13_mixed_pcb_breakout",
+      "tier": 3,
+      "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+      "title": "Mixed-Interface Power & Logic PCB Perimeter Breakout",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/13_mixed_pcb_breakout",
+      "files": {
+        "problem": "cases/13_mixed_pcb_breakout/problem.sc",
+        "spec": "cases/13_mixed_pcb_breakout/spec.json",
+        "reference_solution": "cases/13_mixed_pcb_breakout/reference_solution.sc",
+        "reference_preview": "cases/13_mixed_pcb_breakout/reference_preview.png"
+      },
+      "counts": {
+        "ports": 9,
+        "cables": 0,
+        "wires": 12,
+        "min_clips": 4,
+        "reference_clips": 4,
+        "reference_segments": 9
+      },
+      "constraints": [
+        "keepout_zones(1)",
+        "custom_catalog",
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 12,
+        "required_port_count": 9,
+        "min_clip_count": 4,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1420.3,
+        "clip_count": 4,
+        "segment_count": 9
+      }
+    },
+    {
+      "index": 14,
+      "id": "14_inline_fuse_service_slack",
+      "tier": 3,
+      "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+      "title": "Mounted Inline Fuse Holder with Service Slack",
+      "task_type": "create",
+      "difficulty": "medium",
+      "tags": [],
+      "path": "cases/14_inline_fuse_service_slack",
+      "files": {
+        "problem": "cases/14_inline_fuse_service_slack/problem.sc",
+        "spec": "cases/14_inline_fuse_service_slack/spec.json",
+        "reference_solution": "cases/14_inline_fuse_service_slack/reference_solution.sc",
+        "reference_preview": "cases/14_inline_fuse_service_slack/reference_preview.png"
+      },
+      "counts": {
+        "ports": 6,
+        "cables": 0,
+        "wires": 5,
+        "min_clips": 2,
+        "reference_clips": 2,
+        "reference_segments": 5
+      },
+      "constraints": [
+        "custom_catalog",
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 5,
+        "required_port_count": 6,
+        "min_clip_count": 2,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 838.66,
+        "clip_count": 2,
+        "segment_count": 5
+      }
+    },
+    {
+      "index": 15,
+      "id": "15_mixed_cots_and_loom",
+      "tier": 3,
+      "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+      "title": "Mixed COTS USB-C, Corrugated Motor Loom & Open I/O Tray",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/15_mixed_cots_and_loom",
+      "files": {
+        "problem": "cases/15_mixed_cots_and_loom/problem.sc",
+        "spec": "cases/15_mixed_cots_and_loom/spec.json",
+        "reference_solution": "cases/15_mixed_cots_and_loom/reference_solution.sc",
+        "reference_preview": "cases/15_mixed_cots_and_loom/reference_preview.png"
+      },
+      "counts": {
+        "ports": 6,
+        "cables": 0,
+        "wires": 8,
+        "min_clips": 6,
+        "reference_clips": 6,
+        "reference_segments": 3
+      },
+      "constraints": [
+        "twisted_segments>=1",
+        "allowed_clip_surfaces"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 8,
+        "required_port_count": 6,
+        "min_clip_count": 6,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1296.0,
+        "clip_count": 6,
+        "segment_count": 3
+      }
+    },
+    {
+      "index": 16,
+      "id": "16_hinged_panel_z_knee",
+      "tier": 4,
+      "tier_name": "Dynamic Motion & Tight Packaging",
+      "title": "Hinged Service Panel Coaxial Z-Knee Torsion Harness",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/16_hinged_panel_z_knee",
+      "files": {
+        "problem": "cases/16_hinged_panel_z_knee/problem.sc",
+        "spec": "cases/16_hinged_panel_z_knee/spec.json",
+        "reference_solution": "cases/16_hinged_panel_z_knee/reference_solution.sc",
+        "reference_preview": "cases/16_hinged_panel_z_knee/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 2,
+        "reference_clips": 2,
+        "reference_segments": 3
+      },
+      "constraints": [
+        "sweep_joints(1)",
+        "max_delta_l_pct<=3.0%"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 2,
+        "min_clip_count": 2,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": 3.0,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 839.33,
+        "clip_count": 2,
+        "segment_count": 3
+      }
+    },
+    {
+      "index": 17,
+      "id": "17_sliding_service_loop",
+      "tier": 4,
+      "tier_name": "Dynamic Motion & Tight Packaging",
+      "title": "Linear Stage Sliding Drawer Dynamic Service Loop",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/17_sliding_service_loop",
+      "files": {
+        "problem": "cases/17_sliding_service_loop/problem.sc",
+        "spec": "cases/17_sliding_service_loop/spec.json",
+        "reference_solution": "cases/17_sliding_service_loop/reference_solution.sc",
+        "reference_preview": "cases/17_sliding_service_loop/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 2,
+        "reference_clips": 2,
+        "reference_segments": 3
+      },
+      "constraints": [
+        "sweep_joints(1)"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 2,
+        "min_clip_count": 2,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 609.41,
+        "clip_count": 2,
+        "segment_count": 3
+      }
+    },
+    {
+      "index": 18,
+      "id": "18_rotary_joint_passthrough",
+      "tier": 4,
+      "tier_name": "Dynamic Motion & Tight Packaging",
+      "title": "Rotary Gimbal Yaw Turret Coaxial Bore Passthrough",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/18_rotary_joint_passthrough",
+      "files": {
+        "problem": "cases/18_rotary_joint_passthrough/problem.sc",
+        "spec": "cases/18_rotary_joint_passthrough/spec.json",
+        "reference_solution": "cases/18_rotary_joint_passthrough/reference_solution.sc",
+        "reference_preview": "cases/18_rotary_joint_passthrough/reference_preview.png"
+      },
+      "counts": {
+        "ports": 2,
+        "cables": 0,
+        "wires": 4,
+        "min_clips": 2,
+        "reference_clips": 2,
+        "reference_segments": 3
+      },
+      "constraints": [
+        "sweep_joints(1)"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 4,
+        "required_port_count": 2,
+        "min_clip_count": 2,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 620.74,
+        "clip_count": 2,
+        "segment_count": 3
+      }
+    },
+    {
+      "index": 19,
+      "id": "19_dense_multiclamp_corridor",
+      "tier": 4,
+      "tier_name": "Dynamic Motion & Tight Packaging",
+      "title": "Dense Multi-Clamp Avionics Spine Corridor",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/19_dense_multiclamp_corridor",
+      "files": {
+        "problem": "cases/19_dense_multiclamp_corridor/problem.sc",
+        "spec": "cases/19_dense_multiclamp_corridor/spec.json",
+        "reference_solution": "cases/19_dense_multiclamp_corridor/reference_solution.sc",
+        "reference_preview": "cases/19_dense_multiclamp_corridor/reference_preview.png"
+      },
+      "counts": {
+        "ports": 8,
+        "cables": 0,
+        "wires": 8,
+        "min_clips": 4,
+        "reference_clips": 6,
+        "reference_segments": 10
+      },
+      "constraints": [
+        "keep_inside_bounds",
+        "twisted_segments>=1"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 8,
+        "required_port_count": 8,
+        "min_clip_count": 4,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 2269.03,
+        "clip_count": 6,
+        "segment_count": 10
+      }
+    },
+    {
+      "index": 20,
+      "id": "20_multiplane_step_emi_barrier",
+      "tier": 4,
+      "tier_name": "Dynamic Motion & Tight Packaging",
+      "title": "Two-Level Stepped Chassis with Protected EMI Barrier Cutout",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/20_multiplane_step_emi_barrier",
+      "files": {
+        "problem": "cases/20_multiplane_step_emi_barrier/problem.sc",
+        "spec": "cases/20_multiplane_step_emi_barrier/spec.json",
+        "reference_solution": "cases/20_multiplane_step_emi_barrier/reference_solution.sc",
+        "reference_preview": "cases/20_multiplane_step_emi_barrier/reference_preview.png"
+      },
+      "counts": {
+        "ports": 6,
+        "cables": 0,
+        "wires": 6,
+        "min_clips": 4,
+        "reference_clips": 6,
+        "reference_segments": 3
+      },
+      "constraints": [
+        "keep_inside_bounds",
+        "twisted_segments>=1"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 6,
+        "required_port_count": 6,
+        "min_clip_count": 4,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 964.89,
+        "clip_count": 6,
+        "segment_count": 3
+      }
+    },
+    {
+      "index": 21,
+      "id": "21_adversarial_repair",
+      "tier": 5,
+      "tier_name": "Adversarial Repair & Full-System Synthesis",
+      "title": "Adversarial Multi-Defect Harness Repair",
+      "task_type": "repair",
+      "difficulty": "expert",
+      "tags": [],
+      "path": "cases/21_adversarial_repair",
+      "files": {
+        "problem": "cases/21_adversarial_repair/problem.sc",
+        "spec": "cases/21_adversarial_repair/spec.json",
+        "reference_solution": "cases/21_adversarial_repair/reference_solution.sc",
+        "reference_preview": "cases/21_adversarial_repair/reference_preview.png"
+      },
+      "counts": {
+        "ports": 10,
+        "cables": 0,
+        "wires": 10,
+        "min_clips": 3,
+        "reference_clips": 4,
+        "reference_segments": 5
+      },
+      "constraints": [
+        "keepout_zones(1)",
+        "keep_inside_bounds",
+        "twisted_segments>=1"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 10,
+        "required_port_count": 10,
+        "min_clip_count": 3,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1366.16,
+        "clip_count": 4,
+        "segment_count": 5
+      }
+    },
+    {
+      "index": 22,
+      "id": "22_rover_power_control_12cable",
+      "tier": 5,
+      "tier_name": "Adversarial Repair & Full-System Synthesis",
+      "title": "Mobile Rover 12-Cable Power & Control Base",
+      "task_type": "create",
+      "difficulty": "expert",
+      "tags": [],
+      "path": "cases/22_rover_power_control_12cable",
+      "files": {
+        "problem": "cases/22_rover_power_control_12cable/problem.sc",
+        "spec": "cases/22_rover_power_control_12cable/spec.json",
+        "reference_solution": "cases/22_rover_power_control_12cable/reference_solution.sc",
+        "reference_preview": "cases/22_rover_power_control_12cable/reference_preview.png"
+      },
+      "counts": {
+        "ports": 27,
+        "cables": 0,
+        "wires": 24,
+        "min_clips": 6,
+        "reference_clips": 11,
+        "reference_segments": 18
+      },
+      "constraints": [
+        "keepout_zones(2)",
+        "keep_inside_bounds",
+        "twisted_segments>=4"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 24,
+        "required_port_count": 27,
+        "min_clip_count": 6,
+        "required_twisted_segments": 4,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 3340.54,
+        "clip_count": 11,
+        "segment_count": 18
+      }
+    },
+    {
+      "index": 23,
+      "id": "23_avionics_gimbal_bay_15cable",
+      "tier": 5,
+      "tier_name": "Adversarial Repair & Full-System Synthesis",
+      "title": "UAV Avionics & Gimbal Bay 15-Cable Harness",
+      "task_type": "create",
+      "difficulty": "expert",
+      "tags": [],
+      "path": "cases/23_avionics_gimbal_bay_15cable",
+      "files": {
+        "problem": "cases/23_avionics_gimbal_bay_15cable/problem.sc",
+        "spec": "cases/23_avionics_gimbal_bay_15cable/spec.json",
+        "reference_solution": "cases/23_avionics_gimbal_bay_15cable/reference_solution.sc",
+        "reference_preview": "cases/23_avionics_gimbal_bay_15cable/reference_preview.png"
+      },
+      "counts": {
+        "ports": 30,
+        "cables": 0,
+        "wires": 32,
+        "min_clips": 6,
+        "reference_clips": 9,
+        "reference_segments": 15
+      },
+      "constraints": [
+        "keepout_zones(4)",
+        "keep_inside_bounds",
+        "twisted_segments>=7"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 32,
+        "required_port_count": 30,
+        "min_clip_count": 6,
+        "required_twisted_segments": 7,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 2843.65,
+        "clip_count": 9,
+        "segment_count": 15
+      }
+    },
+    {
+      "index": 24,
+      "id": "24_wireviz_roundtrip",
+      "tier": 5,
+      "tier_name": "Adversarial Repair & Full-System Synthesis",
+      "title": "WireViz Bulkhead & Sensor Round-Trip Sync",
+      "task_type": "create",
+      "difficulty": "hard",
+      "tags": [],
+      "path": "cases/24_wireviz_roundtrip",
+      "files": {
+        "problem": "cases/24_wireviz_roundtrip/problem.sc",
+        "spec": "cases/24_wireviz_roundtrip/spec.json",
+        "reference_solution": "cases/24_wireviz_roundtrip/reference_solution.sc",
+        "reference_preview": "cases/24_wireviz_roundtrip/reference_preview.png"
+      },
+      "counts": {
+        "ports": 6,
+        "cables": 0,
+        "wires": 10,
+        "min_clips": 3,
+        "reference_clips": 4,
+        "reference_segments": 3
+      },
+      "constraints": [
+        "keep_inside_bounds",
+        "custom_catalog",
+        "wireviz_roundtrip_sync"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 10,
+        "required_port_count": 6,
+        "min_clip_count": 3,
+        "required_twisted_segments": 0,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": false,
+        "require_wireviz_sync": true
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 1236.0,
+        "clip_count": 4,
+        "segment_count": 3
+      }
+    },
+    {
+      "index": 25,
+      "id": "25_end_to_end_mfg_package",
+      "tier": 5,
+      "tier_name": "Adversarial Repair & Full-System Synthesis",
+      "title": "End-to-End Manufacturing Package Synthesis",
+      "task_type": "create",
+      "difficulty": "expert",
+      "tags": [],
+      "path": "cases/25_end_to_end_mfg_package",
+      "files": {
+        "problem": "cases/25_end_to_end_mfg_package/problem.sc",
+        "spec": "cases/25_end_to_end_mfg_package/spec.json",
+        "reference_solution": "cases/25_end_to_end_mfg_package/reference_solution.sc",
+        "reference_preview": "cases/25_end_to_end_mfg_package/reference_preview.png"
+      },
+      "counts": {
+        "ports": 12,
+        "cables": 0,
+        "wires": 14,
+        "min_clips": 4,
+        "reference_clips": 5,
+        "reference_segments": 6
+      },
+      "constraints": [
+        "keepout_zones(2)",
+        "keep_inside_bounds",
+        "twisted_segments>=1",
+        "build_guide_export"
+      ],
+      "pass_criteria": {
+        "zero_p0_drc_with_brep_clearance": true,
+        "clearance_mm": 0.0,
+        "required_wire_count": 14,
+        "required_port_count": 12,
+        "min_clip_count": 4,
+        "required_twisted_segments": 1,
+        "max_dynamic_delta_l_pct": null,
+        "require_bom": true,
+        "require_nailboard": true,
+        "require_build_guide": true,
+        "require_wireviz_sync": false
+      },
+      "reference_metrics": {
+        "total_wire_length_mm": 976.14,
+        "clip_count": 5,
+        "segment_count": 6
+      }
+    }
+  ]
+}

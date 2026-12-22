@@ -1,0 +1,68 @@
+{
+  "id": "22_rover_power_control_12cable",
+  "index": 22,
+  "tier": 5,
+  "tier_name": "Adversarial Repair & Full-System Synthesis",
+  "title": "Mobile Rover 12-Cable Power & Control Base",
+  "difficulty": "expert",
+  "task_type": "create",
+  "description": "Synthesize the complete 12-cable power and control base harness for a standalone mobile rover chassis (440 x 300 mm deck) connecting BatteryPack, MainFuseBlock, EStopSwitch, MainContactor, LeftMotorDrive, RightMotorDrive, PowerDistPCB, ComputeModule, LidarSensor, ImuModule, and TelemetryRadio. Maintain >= 10 mm EMI separation between 10 AWG power trunks and 24 AWG twisted signal buses, respect PCB_SERVICE_KEEPOUT and DRIVER_HEATSINK_KEEPOUT, and stay within the chassis envelope.",
+  "keep_inside_bounds": {
+    "name": "ROVER_CHASSIS_ENVELOPE",
+    "min": [
+      5,
+      5,
+      4
+    ],
+    "max": [
+      435,
+      295,
+      92
+    ]
+  },
+  "keepout_zones": [
+    {
+      "name": "PCB_SERVICE_KEEPOUT",
+      "min": [
+        130,
+        140,
+        18
+      ],
+      "max": [
+        218,
+        194,
+        90
+      ],
+      "reason": "PowerDistPCB service & probe access"
+    },
+    {
+      "name": "DRIVER_HEATSINK_KEEPOUT",
+      "min": [
+        294,
+        52,
+        30
+      ],
+      "max": [
+        430,
+        102,
+        90
+      ],
+      "reason": "Dual motor drive thermal fins"
+    }
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 24,
+    "required_port_count": 27,
+    "min_clip_count": 6,
+    "required_twisted_segments": 4,
+    "require_nailboard": true
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 3340.54,
+    "clip_count": 11,
+    "segment_count": 18
+  }
+}

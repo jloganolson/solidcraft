@@ -1,0 +1,27 @@
+{
+  "id": "06_ring_lug_orientation",
+  "index": 6,
+  "tier": 2,
+  "tier_name": "Terminals & Mechanical Interfacing",
+  "title": "Ring Lug Orientation & Overhead Wrench Clearance",
+  "difficulty": "medium",
+  "task_type": "create",
+  "description": "Route heavy 10 AWG silicone power leads between raised copper M5 battery studs, M8 busbar distribution studs, and an XT90 load output with tangent lug exits and unobstructed overhead socket-wrench access.",
+  "prompt": "Route all 10 AWG silicone power conductors in `problem.sc` from battery M5 ring lugs (`BATT_POS`, `BATT_NEG`) to busbar M8 ring lugs (`BUS_POS`, `BUS_NEG`) and onward to the `J_LOAD` XT90 load port. Keep every ring lug seated flush on its copper pad with tangent-to-pad exit direction (`harness.route.relax`), maintain >= 24 mm overhead socket-wrench clearance directly above every stud, clamp runs cleanly to `ChassisDeck`, and pass all 18 DRC checks with exact B-Rep clearance.",
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 5,
+    "min_clip_count": 2,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 737.05,
+    "clip_count": 2,
+    "segment_count": 7
+  }
+}

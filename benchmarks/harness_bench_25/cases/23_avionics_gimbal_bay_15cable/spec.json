@@ -1,0 +1,96 @@
+{
+  "id": "23_avionics_gimbal_bay_15cable",
+  "index": 23,
+  "tier": 5,
+  "tier_name": "Adversarial Repair & Full-System Synthesis",
+  "title": "UAV Avionics & Gimbal Bay 15-Cable Harness",
+  "difficulty": "expert",
+  "task_type": "create",
+  "description": "Synthesize the complete 15-cable aerospace/UAV avionics & payload bay harness on a 460 x 320 mm dual-level deck with raised rear avionics shelf housing PowerDistBoard, FlightController, CompanionCPU, EscLeft, EscRight, GimbalController, OpticalCamera (USB-C), RfTransceiver (SMA coax), GnssReceiver, AirspeedSensor, TelemetryModem, and StatusPanel. Enforce PDB and ESC/CPU heatsink keepouts, stay-inside envelope, EMI separation, and clean elevation transitions to the rear shelf.",
+  "keep_inside_bounds": {
+    "name": "AVIONICS_BAY_ENVELOPE",
+    "min": [
+      5,
+      5,
+      4
+    ],
+    "max": [
+      455,
+      315,
+      92
+    ]
+  },
+  "keepout_zones": [
+    {
+      "name": "PDB_SERVICE_KEEPOUT",
+      "min": [
+        152,
+        16,
+        18
+      ],
+      "max": [
+        252,
+        74,
+        90
+      ],
+      "reason": "PowerDistBoard service access"
+    },
+    {
+      "name": "ESC_L_HEATSINK_KEEPOUT",
+      "min": [
+        18,
+        20,
+        28
+      ],
+      "max": [
+        74,
+        72,
+        90
+      ],
+      "reason": "EscLeft thermal fins"
+    },
+    {
+      "name": "ESC_R_HEATSINK_KEEPOUT",
+      "min": [
+        328,
+        20,
+        28
+      ],
+      "max": [
+        384,
+        72,
+        90
+      ],
+      "reason": "EscRight thermal fins"
+    },
+    {
+      "name": "CPU_HEATSINK_KEEPOUT",
+      "min": [
+        282,
+        136,
+        30
+      ],
+      "max": [
+        360,
+        186,
+        90
+      ],
+      "reason": "CompanionCPU thermal fins"
+    }
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 32,
+    "required_port_count": 30,
+    "min_clip_count": 6,
+    "required_twisted_segments": 7,
+    "require_nailboard": true
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 2843.65,
+    "clip_count": 9,
+    "segment_count": 15
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "id": "04_twisted_diff_pair",
+  "index": 4,
+  "tier": 1,
+  "tier_name": "Atomic Fundamentals",
+  "title": "Twisted Differential Pair & RS-485 Triple",
+  "difficulty": "easy",
+  "task_type": "create",
+  "description": "Route the 2-wire 24 AWG differential CAN pair (W_CAN_DIFF: J_CTRL_CAN -> J_CAN_NODE) and 3-wire 24 AWG RS-485/Hall triple (W_RS485_TRIPLE: J_CTRL_485 -> J_RS485_NODE) on the 280x160 mm InstrTray. Both segments MUST use lay_mode='twisted' with peelable PET braid and non-crowded P-clamps (>= 26 mm spacing) and zero DRC violations.",
+  "allowed_clip_surfaces": [
+    "InstrTray"
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 5,
+    "required_port_count": 4,
+    "min_clip_count": 4,
+    "required_twisted_segments": 2,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 970.0,
+    "clip_count": 4,
+    "segment_count": 2
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "id": "21_adversarial_repair",
+  "index": 21,
+  "tier": 5,
+  "tier_name": "Adversarial Repair & Full-System Synthesis",
+  "title": "Adversarial Multi-Defect Harness Repair",
+  "difficulty": "expert",
+  "task_type": "repair",
+  "description": "Repair an intentionally defective pre-routed actuator bay harness (`Broken_Harness`) containing 5+ distinct DRC failure classes: a floating sensor connector (`J_SENS`), a skewed diagonal housing exit (`J_DRV_SIG`), a power cable colliding with an insulating barrier while a return cable blocks overhead ring-lug socket-wrench access on `LUG_BATT_POS`, floating/undersized-standoff/crowded clips, and a missing netlist cable (`W_AUX_IO`). Repair the harness cleanly without modifying any chassis solids to achieve 0 DRC violations.",
+  "keep_inside_bounds": {
+    "name": "BAY_ENVELOPE",
+    "min": [
+      5,
+      5,
+      4
+    ],
+    "max": [
+      315,
+      195,
+      70
+    ]
+  },
+  "keepout_zones": [
+    {
+      "name": "DRIVE_HEATSINK_KEEPOUT",
+      "min": [
+        232,
+        22,
+        34
+      ],
+      "max": [
+        300,
+        92,
+        70
+      ],
+      "reason": "MotorDrive thermal fins"
+    }
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 10,
+    "required_port_count": 10,
+    "min_clip_count": 3,
+    "required_twisted_segments": 1,
+    "require_nailboard": true
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1366.16,
+    "clip_count": 4,
+    "segment_count": 5
+  }
+}

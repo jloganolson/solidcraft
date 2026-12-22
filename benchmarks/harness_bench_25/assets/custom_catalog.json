@@ -1,0 +1,107 @@
+{
+  "connectors": [
+    {
+      "id": "deutsch_dt06_4s",
+      "family": "TE Deutsch DT06-4S Sealed 4-Pin Plug",
+      "gender": "plug",
+      "exit_mode": "fixed_axial",
+      "default_plating": "nickel",
+      "min_stub_mm": 12.0,
+      "mating_clearance_mm": 24.0,
+      "mating_ids": ["deutsch_dt04_4p"],
+      "crimp_contacts": [
+        {
+          "mpn": "0462-201-16141",
+          "awg_min": 16,
+          "awg_max": 20,
+          "max_od_mm": 3.4,
+          "plating": "nickel"
+        }
+      ]
+    },
+    {
+      "id": "deutsch_dt04_4p",
+      "family": "TE Deutsch DT04-4P Sealed 4-Pin Receptacle",
+      "gender": "receptacle",
+      "exit_mode": "fixed_axial",
+      "default_plating": "nickel",
+      "min_stub_mm": 12.0,
+      "mating_clearance_mm": 24.0,
+      "mating_ids": ["deutsch_dt06_4s"],
+      "crimp_contacts": [
+        {
+          "mpn": "0460-202-16141",
+          "awg_min": 16,
+          "awg_max": 20,
+          "max_od_mm": 3.4,
+          "plating": "nickel"
+        }
+      ]
+    },
+    {
+      "id": "m12_a_5p",
+      "family": "IEC 61076-2-101 M12 A-Coded 5-Pin Sensor Connector",
+      "gender": "receptacle",
+      "exit_mode": "fixed_axial",
+      "default_plating": "gold",
+      "min_stub_mm": 12.0,
+      "mating_clearance_mm": 22.0,
+      "mating_ids": ["m12_a_5p"],
+      "crimp_contacts": [
+        {
+          "mpn": "M12-A5-AU-22",
+          "awg_min": 20,
+          "awg_max": 26,
+          "max_od_mm": 2.4,
+          "plating": "gold"
+        }
+      ]
+    },
+    {
+      "id": "redcube_m4_pressfit",
+      "family": "Wurth REDCUBE M4 Press-Fit High-Current PCB Stud",
+      "gender": "ring_lug",
+      "exit_mode": "tangent_to_pad",
+      "default_plating": "tin",
+      "min_stub_mm": 10.0,
+      "mating_clearance_mm": 0.0,
+      "wrench_clearance_mm": 24.0,
+      "mating_ids": [],
+      "crimp_contacts": [
+        {
+          "mpn": "REDCUBE-M4-LUG-10",
+          "awg_min": 8,
+          "awg_max": 12,
+          "max_od_mm": 6.4,
+          "plating": "tin"
+        },
+        {
+          "mpn": "REDCUBE-M4-LUG-14",
+          "awg_min": 14,
+          "awg_max": 16,
+          "max_od_mm": 4.3,
+          "plating": "tin"
+        }
+      ]
+    },
+    {
+      "id": "inline_fuse_atc_port",
+      "family": "Sealed Inline ATC Blade Fuse Holder Entry",
+      "gender": "receptacle",
+      "exit_mode": "fixed_axial",
+      "default_plating": "tin",
+      "min_stub_mm": 10.0,
+      "mating_clearance_mm": 12.0,
+      "mating_ids": [],
+      "crimp_contacts": [
+        {
+          "mpn": "ATC-SEALED-10-16",
+          "awg_min": 10,
+          "awg_max": 16,
+          "max_od_mm": 6.2,
+          "plating": "tin"
+        }
+      ]
+    }
+  ]
+}

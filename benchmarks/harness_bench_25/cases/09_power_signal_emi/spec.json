@@ -1,0 +1,29 @@
+{
+  "id": "09_power_signal_emi",
+  "index": 9,
+  "tier": 2,
+  "tier_name": "Terminals & Mechanical Interfacing",
+  "title": "High-Current Power vs. Twisted CAN EMI Separation",
+  "difficulty": "medium",
+  "task_type": "create",
+  "description": "Route a 10 AWG high-current battery-to-inverter trunk and a sensitive 24 AWG twisted CAN bus across a dual-bus avionics tray while maintaining >= 10 mm parallel EMI separation and zero wire crossings.",
+  "prompt": "Route both the 10 AWG high-current power trunk (`W_PWR_BUS`: `BATT_PWR` -> `INV_PWR`) and the sensitive 24 AWG twisted CAN bus (`W_CAN_BUS`: `CTRL_CAN` -> `SENS_CAN`, `lay_mode: twisted`) across `AvionicsTray` in `problem.sc`. Separate power on the North corridor (`Y ~ 155 mm`) and CAN signal on the South corridor (`Y ~ 45 mm`) with >= 10.0 mm EMI gap, clamp both buses cleanly to the tray, and pass all 18 DRC checks with zero wire crossings and exact B-Rep clearance.",
+  "check_params": {
+    "clearance_mm": 0.0,
+    "min_emi_gap_mm": 10.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 4,
+    "min_clip_count": 2,
+    "required_twisted_segments": 1,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 800.0,
+    "clip_count": 4,
+    "segment_count": 2
+  }
+}

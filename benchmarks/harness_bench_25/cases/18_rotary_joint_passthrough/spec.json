@@ -1,0 +1,35 @@
+{
+  "id": "18_rotary_joint_passthrough",
+  "index": 18,
+  "tier": 4,
+  "tier_name": "Dynamic Motion & Tight Packaging",
+  "title": "Rotary Gimbal Yaw Turret Coaxial Bore Passthrough",
+  "difficulty": "hard",
+  "task_type": "create",
+  "description": "Route a 4-wire 24 AWG silicone encoder/sensor harness between J_PEDESTAL (BasePedestal:1) and J_TURRET (YawTurret:1) coaxially through the central hollow yaw bore across the revolute YawJoint sweeping -90 -> +90 deg (step 45 deg). Use dual is_strain_relief clips (SR_PED, SR_TURRET) centered on the yaw axis so all 5 yaw poses pass with zero over-stretch, zero bend violations, and zero clearance collisions.",
+  "sweep_joints": [
+    {
+      "joint": "YawJoint",
+      "from": -90,
+      "to": 90,
+      "step": 45
+    }
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 2,
+    "min_clip_count": 2,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 620.74,
+    "clip_count": 2,
+    "segment_count": 3
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "id": "24_wireviz_roundtrip",
+  "index": 24,
+  "tier": 5,
+  "tier_name": "Adversarial Repair & Full-System Synthesis",
+  "title": "WireViz Bulkhead & Sensor Round-Trip Sync",
+  "difficulty": "hard",
+  "task_type": "create",
+  "custom_catalog": "assets/custom_catalog.json",
+  "wireviz_file": "assets/case24_wireviz.yml",
+  "description": "Route the complete field-robotics bulkhead and sensor deck harness imported from `assets/case24_wireviz.yml` using custom Deutsch DT and M12 connectors from `assets/custom_catalog.json`. Verify mated bulkhead connector alignment (`J_BULK_IN === J_BULK_OUT`), zero DRC violations, and WireViz cut-length back-sync.",
+  "keep_inside_bounds": {
+    "name": "SENSOR_DECK_ENVELOPE",
+    "min": [
+      4,
+      4,
+      4
+    ],
+    "max": [
+      356,
+      196,
+      65
+    ]
+  },
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 10,
+    "required_port_count": 6,
+    "min_clip_count": 3,
+    "require_nailboard": true,
+    "require_wireviz_sync": true
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1236.0,
+    "clip_count": 4,
+    "segment_count": 3
+  }
+}

@@ -1,0 +1,61 @@
+# HarnessBench-25 Case 24 — Public Field Robotics Sensor & Bulkhead WireViz Netlist
+# Used to validate WireViz YAML -> 3D harness routing -> cut-length back-sync round-trip.
+metadata:
+  title: Field Robotics Sensor & Bulkhead Telemetry Harness
+  pn: HB25-CASE24-WV
+  revision: A
+
+connectors:
+  J_CTRL_DT:
+    type: TE Deutsch DT06-4S
+    subtype: female
+    pincount: 4
+    pinlabels: [24V_SW, GND, CAN_H, CAN_L]
+  J_BULK_IN:
+    type: TE Deutsch DT04-4P
+    subtype: male
+    pincount: 4
+    pinlabels: [24V_SW, GND, CAN_H, CAN_L]
+  J_BULK_OUT:
+    type: TE Deutsch DT06-4S
+    subtype: female
+    pincount: 4
+    pinlabels: [24V_SW, GND, CAN_H, CAN_L]
+  J_IMU_M12:
+    type: M12 A-Coded 5P
+    subtype: female
+    pincount: 5
+    pinlabels: [24V_SW, GND, CAN_H, CAN_L, SHLD]
+  J_CTRL_AUX:
+    type: JST-PH 2P
+    subtype: female
+    pincount: 2
+    pinlabels: [5V_SENS, GND]
+  J_AUX_PH:
+    type: JST-PH 2P
+    subtype: female
+    pincount: 2
+    pinlabels: [5V_SENS, GND]
+
+cables:
+  W_TRUNK:
+    gauge: 18 AWG
+    wirecount: 4
+    length: 0.25
+    colors: [RD, BK, YE, GN]
+  W_IMU_TAP:
+    gauge: 20 AWG
+    wirecount: 4
+    length: 0.18
+    colors: [RD, BK, YE, GN]
+  W_AUX_5V:
+    gauge: 24 AWG
+    wirecount: 2
+    length: 0.20
+    colors: [OG, BK]
+
+connections:
+  - [J_CTRL_DT: [1-4], W_TRUNK: [1-4], J_BULK_IN: [1-4]]
+  - [J_BULK_IN: [1-4], ===, J_BULK_OUT: [1-4]]
+  - [J_BULK_OUT: [1-4], W_IMU_TAP: [1-4], J_IMU_M12: [1-4]]
+  - [J_CTRL_AUX: [1-2], W_AUX_5V: [1-2], J_AUX_PH: [1-2]]

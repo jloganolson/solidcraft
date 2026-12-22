@@ -1,0 +1,27 @@
+{
+  "id": "07_bulkhead_grommet_pass",
+  "index": 7,
+  "tier": 2,
+  "tier_name": "Terminals & Mechanical Interfacing",
+  "title": "Sheet-Metal Bulkhead Cutout & Edge-Protection Grommet",
+  "difficulty": "medium",
+  "task_type": "create",
+  "description": "Route a 4-wire 18 AWG Molex Mini-Fit BMI harness transversely through a thin 3 mm aluminum divider bulkhead cutout with grommet/edge protection and valid deck clamp anchoring.",
+  "prompt": "Route the 4-wire 18 AWG link (`W_BAY_LINK`) from `J_BAY_A` to `J_BAY_B` in `problem.sc` cleanly through the 34 x 26 mm pass-through cutout in `BulkheadWall`. Protect the thin 3 mm sheet-metal cutout crossing using a deck-anchored grommet/edge-guard clip within 26 mm of the cutout (or corrugated loom with valid deck clamps), maintain face-normal port exits, and pass all 18 DRC checks with exact B-Rep clearance.",
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 2,
+    "min_clip_count": 1,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 816.0,
+    "clip_count": 2,
+    "segment_count": 1
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "id": "15_mixed_cots_and_loom",
+  "index": 15,
+  "tier": 3,
+  "tier_name": "Multi-Branch Enclosures & Sub-Assemblies",
+  "title": "Mixed COTS USB-C, Corrugated Motor Loom & Open I/O Tray",
+  "difficulty": "hard",
+  "task_type": "create",
+  "description": "Vision and drive compute tray (360 x 220 x 4 mm) combining three distinct cable technologies in one clean layout: a factory-jacketed USB-C camera data pair (24 AWG, pvc_sleeve), a heavy 12 AWG motor power trunk (XT60, corrugated_loom), and an open clamped 20 AWG 4-wire I/O loom (Molex Micro-Fit 3.0, pet_braid). Enforces >= 10 mm EMI separation between the 12 AWG motor trunk and the USB-C camera cable, zero wire crossings, and zero clip crowding.",
+  "prompt": "Route all 3 distinct cable assemblies (8 total wires) on ComputeTray inside problem.sc: jacketed USB-C camera data pair, corrugated-loom 12 AWG motor power trunk, and clamped 20 AWG 4-wire PET-braided I/O loom. Maintain >= 10 mm EMI separation between motor power and USB-C data, zero wire crossings, zero clip crowding, and 0 DRC violations.",
+  "check_params": {
+    "check_clearance": true,
+    "clearance_mm": 0.0
+  },
+  "allowed_clip_surfaces": [
+    "ComputeTray"
+  ],
+  "grading": {
+    "required_wire_count": 8,
+    "required_port_count": 6,
+    "min_clip_count": 6,
+    "required_twisted_segments": 1,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1296.0,
+    "clip_count": 6,
+    "segment_count": 3
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "id": "10_terminal_plating_parity",
+  "index": 10,
+  "tier": 2,
+  "tier_name": "Terminals & Mechanical Interfacing",
+  "title": "Bulkhead Disconnect Mates & Contact Plating Parity",
+  "difficulty": "medium",
+  "task_type": "create",
+  "description": "Route left and right harnesses across a dual-station bulkhead disconnect fixture verifying Gold-to-Gold XT60 power mates, Tin-to-Tin Molex Mini-Fit BMI control mates, co-located opposing axes, and exact B-Rep clearance.",
+  "prompt": "Route both the left source whips (`W_PWR_L`, `W_CTL_L`) and right load whips (`W_PWR_R`, `W_CTL_R`) across the central `DisconnectBulkhead` in `problem.sc`. Preserve contact plating parity (Gold-to-Gold on `J_PWR_PLUG === J_PWR_RCPT` XT60 12 AWG power, Tin-to-Tin on `J_CTL_PLUG === J_CTL_RCPT` Molex Mini-Fit BMI 18 AWG control) and opposing mated port alignment, clamp runs cleanly to `FixtureBase`, and pass all 18 DRC checks with exact B-Rep clearance.",
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 12,
+    "required_port_count": 8,
+    "min_clip_count": 4,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 1236.0,
+    "clip_count": 4,
+    "segment_count": 4
+  }
+}

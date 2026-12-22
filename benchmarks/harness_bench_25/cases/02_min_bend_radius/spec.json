@@ -1,0 +1,30 @@
+{
+  "id": "02_min_bend_radius",
+  "index": 2,
+  "tier": 1,
+  "tier_name": "Atomic Fundamentals",
+  "title": "Heavy-Gauge Minimum Bend Radius",
+  "difficulty": "easy",
+  "task_type": "create",
+  "description": "Route heavy 10 AWG 2-wire silicone power leads (W_PWR_BUS: RD/BK) between AMASS XT60 ports J_PWR_IN and J_PWR_OUT around the interior structural CornerRib on the 240x220 mm ChassisDeck. Use a wide outer-lane sweep satisfying min_bend_factor >= 5.0 with properly offset P-clamps (normal_offset >= bundle+braid outer radius) and <= 120 mm heavy-gauge spans.",
+  "allowed_clip_surfaces": [
+    "ChassisDeck"
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 2,
+    "required_port_count": 2,
+    "min_clip_count": 3,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 510.79,
+    "clip_count": 3,
+    "segment_count": 1
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "id": "08_flush_pclamp_rules",
+  "index": 8,
+  "tier": 2,
+  "tier_name": "Terminals & Mechanical Interfacing",
+  "title": "Flush P-Clamp Anchoring, Spacing & Braid Standoff",
+  "difficulty": "medium",
+  "task_type": "create",
+  "description": "Route a 380 mm braided 10 AWG dual-conductor power trunk along a structural aluminum C-rail channel with >= 3 evenly spaced P-clamps satisfying <= 120 mm heavy-gauge span limits, >= 3.5 mm edge margin, >= 26 mm clamp spacing, and braid-aware standoff.",
+  "prompt": "Route the 380 mm 10 AWG silicone dual-conductor trunk (`W_TRUNK_10`, covered with 0.5 mm `pet_braid`) from `J_FEED_IN` to `J_FEED_OUT` along `ChannelDeck` in `problem.sc`. Place at least 3 evenly spaced P-clamps flush-anchored on `ChannelDeck` so every span is <= 120 mm, edge margin >= 3.5 mm, clamp spacing >= 26 mm, and `normal_offset` strictly exceeds the braided bundle outer radius. Pass all 18 DRC checks with exact B-Rep clearance.",
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "allowed_clip_surfaces": [
+    "ChannelDeck"
+  ],
+  "grading": {
+    "required_wire_count": 2,
+    "required_port_count": 2,
+    "min_clip_count": 3,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 760.0,
+    "clip_count": 3,
+    "segment_count": 1
+  }
+}

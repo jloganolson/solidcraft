@@ -1,0 +1,30 @@
+{
+  "id": "01_obstacle_avoidance",
+  "index": 1,
+  "tier": 1,
+  "tier_name": "Atomic Fundamentals",
+  "title": "Obstacle Avoidance Routing",
+  "difficulty": "easy",
+  "task_type": "create",
+  "description": "Route the 4-wire 20 AWG control bundle (W_CTRL: RD/BK/YE/GN) between J_SRC and J_DST (Molex Micro-Fit 3.0 4-pin receptacles) across the 260x160 mm aluminum ChassisDeck while cleanly clearing the central 64x64x42 mm finned CentralHeatsink obstacle. Anchor the loom onto ChassisDeck with P-clamps, apply peeled PET braided sleeving, and achieve zero DRC violations.",
+  "allowed_clip_surfaces": [
+    "ChassisDeck"
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 2,
+    "min_clip_count": 2,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 928.51,
+    "clip_count": 2,
+    "segment_count": 1
+  }
+}

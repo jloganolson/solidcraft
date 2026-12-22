@@ -1,0 +1,50 @@
+{
+  "id": "16_hinged_panel_z_knee",
+  "index": 16,
+  "tier": 4,
+  "tier_name": "Dynamic Motion & Tight Packaging",
+  "title": "Hinged Service Panel Coaxial Z-Knee Torsion Harness",
+  "difficulty": "hard",
+  "task_type": "create",
+  "description": "Route a 4-wire 22 AWG silicone harness between J_BASE (FixedBase:1) and J_PANEL (HingedPanel:1) across the revolute HingeJoint sweeping 0 -> 90 -> 180 deg. Place dual strain-relief clips (SR_BASE on FixedBase:1, SR_PANEL on HingedPanel:1) coaxially along the hinge axis so the dynamic torsion span maintains < 3.0% arc-length variation (\u0394L) with zero over-stretch, zero bend violations, and zero solid clearance collisions across all poses.",
+  "sweep_joints": [
+    {
+      "joint": "HingeJoint",
+      "from": 0,
+      "to": 180,
+      "step": 90
+    }
+  ],
+  "check_params": {
+    "clearance_mm": 0.0
+  },
+  "grading": {
+    "required_wire_count": 4,
+    "required_port_count": 2,
+    "min_clip_count": 2,
+    "required_twisted_segments": 0,
+    "require_nailboard": true,
+    "require_build_guide": false,
+    "require_wireviz_sync": false,
+    "max_dynamic_delta_l_pct": 3.0,
+    "dynamic_delta_l_poses": [
+      {
+        "joint": "HingeJoint",
+        "value": 0
+      },
+      {
+        "joint": "HingeJoint",
+        "value": 90
+      },
+      {
+        "joint": "HingeJoint",
+        "value": 180
+      }
+    ]
+  },
+  "reference_metrics": {
+    "total_wire_length_mm": 839.33,
+    "clip_count": 2,
+    "segment_count": 3
+  }
+}
