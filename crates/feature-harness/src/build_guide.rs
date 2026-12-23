@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::drc::ClipMountingHole;
+use crate::drc::{ClipKind, ClipMountingHole};
 use crate::nailboard::FlattenedNailboard;
 use crate::netlist::{HarnessBom, HarnessMetadata, HarnessNetlist};
 use crate::spline_graph::EvaluatedSegment;
@@ -21,8 +21,10 @@ pub struct BuildGuideContext {
     pub moving_joints: Vec<String>,
     /// Extra robot-specific installation notes.
     pub extra_notes: Vec<String>,
-    /// Verified frame-bolted P-clamp mounting holes (1:1 link to sheet metal DXF / frame CAD).
+    /// Verified frame mounting holes / cutouts (1:1 link to sheet metal DXF / frame CAD).
     pub mounting_holes: Vec<ClipMountingHole>,
+    /// Optional map of clip tag -> [`ClipKind`] (defaults to [`ClipKind::PClamp`] when absent).
+    pub clip_kinds: BTreeMap<String, ClipKind>,
 }
 
 /// Termination hardware family inferred from connector type/MPN.
@@ -230,14 +232,47 @@ pub fn generate_build_guide_markdown(
         }
     }
     if !clamp_rows.is_empty() {
-        let _ = writeln!(md, "### P-Clamps & Strain-Relief Mounting Hardware");
-        let _ = writeln!(md, "| Done | Clip Tag | Segment | Bundle OD | Recommended Cushioned P-Clamp ID | Strain Relief |");
-        let _ = writeln!(md, "|---|---|---|---:|---:|---|");
+        let mut kind_counts: BTreeMap<ClipKind, usize> = BTreeMap::new();
+        for (tag, _, _, _) in &clamp_rows {
+            let kind = ctx
+                .clip_kinds
+                .get(tag)
+                .copied()
+                .or_else(|| ctx.mounting_holes.iter().find(|h| &h.clip_tag == tag).map(|h| h.clip_kind))
+                .unwrap_or(ClipKind::PClamp);
+            *kind_counts.entry(kind).or_insert(0) += 1;
+        }
+        let bolted_count = kind_counts.get(&ClipKind::PClamp).copied().unwrap_or(0);
+        let _ = writeln!(md, "### Wire Restraints & Strain-Relief Mounting Hardware");
+        let _ = writeln!(
+            md,
+            "*Total restraints: **{}** ({} bolted M4 P-clamps, {} tool-free / integrated / grommet).*\n",
+            clamp_rows.len(),
+            bolted_count,
+            clamp_rows.len().saturating_sub(bolted_count)
+        );
+        let _ = writeln!(md, "| Done | Clip Tag | Restraint Kind | Segment | Bundle OD | Recommended Hardware | Strain Relief |");
+        let _ = writeln!(md, "|---|---|---|---|---:|---|---|");
         for (tag, seg_id, od, sr) in clamp_rows {
+            let kind = ctx
+                .clip_kinds
+                .get(&tag)
+                .copied()
+                .or_else(|| ctx.mounting_holes.iter().find(|h| h.clip_tag == tag).map(|h| h.clip_kind))
+                .unwrap_or(ClipKind::PClamp);
             let clamp_id = (od + 0.5).ceil().max(6.0);
+            let grom_bore = (od + 3.0).ceil().max(8.0);
+            let hw = match kind {
+                ClipKind::PClamp => format!("Ø{clamp_id:.0} mm EPDM-cushioned 304 SS P-clamp (e.g. McMaster 3225T) + M4 bolt"),
+                ClipKind::PrintedSaddle => "Integral ASA/PETG-CF printed U-saddle + Nylon 6/6 zip-tie (0 bolts)".into(),
+                ClipKind::FirTree => "Ø6.5 mm push-mount fir-tree cable tie (e.g. HellermannTyton T50RFT6, 0 bolts)".into(),
+                ClipKind::ZipTieBridge => "Dual 4.5×2.0 mm sheet-metal laser slots + Nylon 6/6 zip-tie (0 bolts)".into(),
+                ClipKind::Grommet => format!("Snap-in EPDM/Heyco grommet for Ø{grom_bore:.0} mm panel bore (0 bolts)"),
+            };
             let _ = writeln!(
                 md,
-                "| [ ] | `{tag}` | `{seg_id}` | Ø{od:.1} mm | Ø{clamp_id:.0} mm EPDM-cushioned 304 SS (e.g. McMaster 3225T / Heyco) | {} |",
+                "| [ ] | `{tag}` | {} | `{seg_id}` | Ø{od:.1} mm | {hw} | {} |",
+                kind.display_label(),
                 if sr { "Yes (lock snugly)" } else { "Guide" }
             );
         }
@@ -546,13 +581,35 @@ pub fn generate_build_guide_markdown(
                     .mounting_holes
                     .iter()
                     .find(|h| h.clip_tag == cs.tag)
-                    .map(|h| {
-                        format!(
-                            " bolted flush onto **`{}`** at `[{:.2}, {:.2}, {:.2}] mm` (Ø{:.1} mm hole)",
+                    .map(|h| match h.clip_kind {
+                        ClipKind::PClamp => format!(
+                            " bolted flush onto **`{}`** at `[{:.2}, {:.2}, {:.2}] mm` (Ø{:.1} mm M4 hole)",
                             h.frame_body, h.hole_xyz_mm[0], h.hole_xyz_mm[1], h.hole_xyz_mm[2], h.hole_diameter_mm
-                        )
+                        ),
+                        ClipKind::FirTree => format!(
+                            " push-mounted into **`{}`** at `[{:.2}, {:.2}, {:.2}] mm` (Ø{:.1} mm fir-tree hole, 0 bolts)",
+                            h.frame_body, h.hole_xyz_mm[0], h.hole_xyz_mm[1], h.hole_xyz_mm[2], h.hole_diameter_mm
+                        ),
+                        ClipKind::ZipTieBridge => format!(
+                            " zip-tied through **`{}`** dual slots at `[{:.2}, {:.2}, {:.2}] mm` (2× 4.5×2.0 mm slots, 0 bolts)",
+                            h.frame_body, h.hole_xyz_mm[0], h.hole_xyz_mm[1], h.hole_xyz_mm[2]
+                        ),
+                        ClipKind::Grommet => format!(
+                            " seated in EPDM grommet on **`{}`** at `[{:.2}, {:.2}, {:.2}] mm` (Ø{:.1} mm panel bore, 0 bolts)",
+                            h.frame_body, h.hole_xyz_mm[0], h.hole_xyz_mm[1], h.hole_xyz_mm[2], h.hole_diameter_mm
+                        ),
+                        ClipKind::PrintedSaddle => format!(
+                            " seated in integral printed saddle on **`{}`** (0 bolts)",
+                            h.frame_body
+                        ),
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        if matches!(ctx.clip_kinds.get(&cs.tag), Some(ClipKind::PrintedSaddle)) {
+                            " seated in integral 3D-printed saddle + zip-tie (0 bolts)".into()
+                        } else {
+                            String::new()
+                        }
+                    });
                 let _ = writeln!(
                     md,
                     "{step_num}. Secure bundle **`{}`** at clip **`{}`** (station **{:.0} mm** from `{}`){frame_hint}{sr}.",
@@ -563,14 +620,20 @@ pub fn generate_build_guide_markdown(
         }
     }
     if !ctx.mounting_holes.is_empty() {
-        let _ = writeln!(md, "\n### Frame P-Clamp Mounting Holes (1:1 Sheet-Metal / Chassis Link)\n");
-        let _ = writeln!(md, "| Clip Tag | Frame / Sheet-Metal Body | Hole Center (X, Y, Z mm) | Surface Normal | Hole Ø |");
-        let _ = writeln!(md, "| --- | --- | --- | --- | ---: |");
+        let _ = writeln!(md, "\n### Frame P-Clamp Mounting Holes & Cutouts (1:1 Sheet-Metal / Chassis Link)\n");
+        let _ = writeln!(md, "| Clip Tag | Restraint Kind | Frame / Sheet-Metal Body | Feature Center (X, Y, Z mm) | Surface Normal | Hole / Cutout |");
+        let _ = writeln!(md, "| --- | --- | --- | --- | --- | ---: |");
         for h in &ctx.mounting_holes {
+            let feat_spec = match (h.clip_kind, h.slot_size_mm) {
+                (ClipKind::ZipTieBridge, Some([l, w])) => format!("2× {l:.1}×{w:.1} mm slots"),
+                (ClipKind::ZipTieBridge, None) => "2× 4.5×2.0 mm slots".into(),
+                _ => format!("Ø{:.1} mm", h.hole_diameter_mm),
+            };
             let _ = writeln!(
                 md,
-                "| `{}` | `{}` | `[{:.2}, {:.2}, {:.2}]` | `[{:.2}, {:.2}, {:.2}]` | Ø{:.1} mm |",
+                "| `{}` | {} | `{}` | `[{:.2}, {:.2}, {:.2}]` | `[{:.2}, {:.2}, {:.2}]` | {} |",
                 h.clip_tag,
+                h.clip_kind.display_label(),
                 h.frame_body,
                 h.hole_xyz_mm[0],
                 h.hole_xyz_mm[1],
@@ -578,7 +641,7 @@ pub fn generate_build_guide_markdown(
                 h.surface_normal[0],
                 h.surface_normal[1],
                 h.surface_normal[2],
-                h.hole_diameter_mm
+                feat_spec
             );
         }
         let _ = writeln!(md);
@@ -809,5 +872,118 @@ mod tests {
         );
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("type=\"checkbox\""));
+    }
+
+    #[test]
+    fn build_guide_groups_and_labels_all_five_clip_kinds() {
+        use crate::bend_check::BendCertification;
+        use crate::bundle_od::BundleSizing;
+        use crate::spline_graph::ClipStation;
+
+        let seg = EvaluatedSegment {
+            id: "SEG_MIX".into(),
+            from_node: "P1".into(),
+            to_node: "P2".into(),
+            pieces: vec![],
+            arc_length_mm: 200.0,
+            start_tangent: cad_values::Vec3::X,
+            end_tangent: cad_values::Vec3::X,
+            sizing: BundleSizing {
+                wire_count: 2,
+                core_od_mm: 7.0,
+                bundle_od_mm: 7.0,
+                packing_factor: 1.0,
+                copper_mass_g_per_m: 10.0,
+                total_mass_g_per_m: 15.0,
+            },
+            covering: None,
+            slack_fraction: 0.0,
+            extra_length_mm: 0.0,
+            is_dynamic: false,
+            required_bend_radius_mm: 28.0,
+            bend_cert: BendCertification {
+                min_radius_mm: 60.0,
+                attained_radius_mm: 60.0,
+                worst_t: 0.5,
+                worst_point: cad_values::Vec3::ZERO,
+                has_cusp: false,
+            },
+            clip_stations: vec![
+                ClipStation { tag: "CL_PC".into(), arc_length_mm: 20.0, max_bundle_od_mm: 12.0, is_strain_relief: true, zone: None },
+                ClipStation { tag: "CL_PS".into(), arc_length_mm: 60.0, max_bundle_od_mm: 12.0, is_strain_relief: true, zone: None },
+                ClipStation { tag: "CL_FT".into(), arc_length_mm: 100.0, max_bundle_od_mm: 10.0, is_strain_relief: false, zone: None },
+                ClipStation { tag: "CL_ZT".into(), arc_length_mm: 140.0, max_bundle_od_mm: 10.0, is_strain_relief: false, zone: None },
+                ClipStation { tag: "CL_GR".into(), arc_length_mm: 180.0, max_bundle_od_mm: 14.0, is_strain_relief: false, zone: None },
+            ],
+        };
+        let mut clip_kinds = BTreeMap::new();
+        clip_kinds.insert("CL_PC".into(), ClipKind::PClamp);
+        clip_kinds.insert("CL_PS".into(), ClipKind::PrintedSaddle);
+        clip_kinds.insert("CL_FT".into(), ClipKind::FirTree);
+        clip_kinds.insert("CL_ZT".into(), ClipKind::ZipTieBridge);
+        clip_kinds.insert("CL_GR".into(), ClipKind::Grommet);
+
+        let mounting_holes = vec![
+            ClipMountingHole {
+                clip_tag: "CL_PC".into(),
+                frame_body: "SCS_C2".into(),
+                surface_point_mm: [10.0, 0.0, 0.0],
+                hole_xyz_mm: [10.0, 8.0, 0.0],
+                surface_normal: [0.0, 0.0, 1.0],
+                clip_offset_mm: 10.0,
+                hole_diameter_mm: 4.5,
+                edge_margin_ok: true,
+                clip_kind: ClipKind::PClamp,
+                slot_size_mm: None,
+            },
+            ClipMountingHole {
+                clip_tag: "CL_FT".into(),
+                frame_body: "SCS_C2".into(),
+                surface_point_mm: [100.0, 0.0, 0.0],
+                hole_xyz_mm: [100.0, 0.0, 0.0],
+                surface_normal: [0.0, 0.0, 1.0],
+                clip_offset_mm: 8.0,
+                hole_diameter_mm: 6.5,
+                edge_margin_ok: true,
+                clip_kind: ClipKind::FirTree,
+                slot_size_mm: None,
+            },
+            ClipMountingHole {
+                clip_tag: "CL_ZT".into(),
+                frame_body: "SCS_C2".into(),
+                surface_point_mm: [140.0, 0.0, 0.0],
+                hole_xyz_mm: [140.0, 0.0, 0.0],
+                surface_normal: [0.0, 0.0, 1.0],
+                clip_offset_mm: 7.0,
+                hole_diameter_mm: 0.0,
+                edge_margin_ok: true,
+                clip_kind: ClipKind::ZipTieBridge,
+                slot_size_mm: Some([4.5, 2.0]),
+            },
+            ClipMountingHole {
+                clip_tag: "CL_GR".into(),
+                frame_body: "SCS_C1".into(),
+                surface_point_mm: [180.0, 0.0, 0.0],
+                hole_xyz_mm: [180.0, 0.0, 0.0],
+                surface_normal: [0.0, 0.0, 1.0],
+                clip_offset_mm: 10.0,
+                hole_diameter_mm: 10.0,
+                edge_margin_ok: true,
+                clip_kind: ClipKind::Grommet,
+                slot_size_mm: None,
+            },
+        ];
+
+        let ctx = BuildGuideContext { mounting_holes, clip_kinds, ..Default::default() };
+        let bom = HarnessBom { harness_name: "H_KINDS".into(), ..Default::default() };
+        let md = generate_build_guide_markdown("H_KINDS", &HarnessMetadata::default(), &HarnessNetlist::default(), &bom, &[seg], None, &ctx);
+        assert!(md.contains("1 bolted M4 P-clamps, 4 tool-free / integrated / grommet"));
+        assert!(md.contains("P-Clamp (M4 Bolted)"));
+        assert!(md.contains("Integral Printed Saddle + Zip-Tie"));
+        assert!(md.contains("Ø6.5 mm Fir-Tree Tie"));
+        assert!(md.contains("Dual-Slot Zip-Tie Bridge"));
+        assert!(md.contains("EPDM Snap-In Grommet"));
+        assert!(md.contains("Frame P-Clamp Mounting Holes"));
+        assert!(md.contains("2× 4.5×2.0 mm slots"));
     }
 }

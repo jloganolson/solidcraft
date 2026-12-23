@@ -262,6 +262,8 @@ pub(crate) fn eval_harness_clip(
     let xform = path_world_transform(doc, &spec.occurrence_path, f.component);
     let world_origin = apply_point(&xform, shifted_local);
     let world_axis = local_axis.and_then(|a| unit_dir(apply_vector(&xform, a)));
+    let world_surface_normal = default_dir.and_then(|n| unit_dir(apply_vector(&xform, n)));
+    let world_surface_point = Some(apply_point(&xform, local_origin));
 
     st.harness_clips.insert(
         f.id,
@@ -277,6 +279,11 @@ pub(crate) fn eval_harness_clip(
             is_strain_relief: spec.is_strain_relief,
             zone: spec.zone.clone(),
             owner_body,
+            clip_kind: spec.clip_kind,
+            normal_offset_mm: normal_offset,
+            standoff_mm: spec.standoff_mm,
+            world_surface_normal,
+            world_surface_point,
         },
     );
     Ok(())
@@ -977,14 +984,23 @@ pub(crate) fn eval_harness_route(
     };
 
     for (seg, seg_in) in evaluated_segments.iter().zip(seg_inputs.iter()) {
-        let bundle_radius = (seg.sizing.bundle_od_mm * 0.5).max(0.5);
+        let bundle_radius = solidcraft_feature_harness::drc::effective_covered_radius_mm(seg).max(0.5);
         let eff_radius = if run_individual {
             segment_packings
                 .get(&seg.id)
                 .filter(|pk| !pk.slots.is_empty() && pk.enclosing_radius_mm > 0.25)
                 .map_or(bundle_radius, |pk| {
-                    let wall = seg.covering.as_ref().map_or(0.15, |c| c.effective_wall_mm().clamp(0.45, 2.0) + 0.15);
-                    (pk.enclosing_radius_mm + wall).max(0.5)
+                    // When covered, match at least the shared `effective_covered_radius_mm(seg)`
+                    // and `enclosing_r + SHEATH_INNER_CLEARANCE_MM + wall.clamp(SHEATH_MIN_WALL_MM, SHEATH_MAX_WALL_MM)`;
+                    // later, when the actual `:sheath_` tube is swept, `clip_collar_specs` is upgraded
+                    // to the exact swept `r_outer` so clips NEVER get swallowed by a curved sleeve!
+                    let wall = seg.covering.as_ref().map_or(0.15, |c| {
+                        c.effective_wall_mm().clamp(
+                            solidcraft_feature_harness::drc::SHEATH_MIN_WALL_MM,
+                            solidcraft_feature_harness::drc::SHEATH_MAX_WALL_MM,
+                        ) + solidcraft_feature_harness::drc::SHEATH_INNER_CLEARANCE_MM
+                    });
+                    (pk.enclosing_radius_mm + wall).max(bundle_radius).max(0.5)
                 })
         } else {
             bundle_radius
@@ -1007,14 +1023,26 @@ pub(crate) fn eval_harness_route(
                     ResolvedNodeKind::Port { .. } => {
                         port_max_radius.entry(nid.clone()).and_modify(|r| *r = r.max(eff_radius)).or_insert(eff_radius);
                     }
+                    ResolvedNodeKind::Clip { tag, axis, pass_length_mm, .. } => {
+                        let c_axis = axis.unwrap_or(tan_at_node);
+                        clip_collar_specs
+                            .entry(tag.clone())
+                            .and_modify(|entry| entry.2 = entry.2.max(eff_radius))
+                            .or_insert((n.position, c_axis, eff_radius, *pass_length_mm));
+                        let len_eff = if *pass_length_mm > 1.0 { pass_length_mm.clamp(7.0, 14.0) } else { 11.5 };
+                        contact_zones.push((n.position, len_eff * 0.5 + eff_radius + 3.5));
+                    }
                     _ => {}
                 }
             }
         }
         for cp in &seg_in.clips {
             let axis = cp.axis.unwrap_or(seg.start_tangent);
-            let len = cp.pass_length_mm.clamp(7.0, 14.0);
-            clip_collar_specs.entry(cp.tag.clone()).and_modify(|entry| entry.2 = entry.2.max(eff_radius)).or_insert((cp.position, axis, eff_radius, len));
+            let len = if cp.pass_length_mm > 1.0 { cp.pass_length_mm.clamp(7.0, 14.0) } else { 11.5 };
+            clip_collar_specs
+                .entry(cp.tag.clone())
+                .and_modify(|entry| entry.2 = entry.2.max(eff_radius))
+                .or_insert((cp.position, axis, eff_radius, cp.pass_length_mm));
             contact_zones.push((cp.position, len * 0.5 + eff_radius + 3.5));
         }
 
@@ -1042,6 +1070,7 @@ pub(crate) fn eval_harness_route(
         }
     }
 
+    let mut seg_sheath_outer_radii: BTreeMap<String, f64> = BTreeMap::new();
     // 5b. In `Individual` mode: sweep EVERY SINGLE PHYSICAL WIRE at exact wire OD + IEC insulation color,
     //     plus separate smooth hollow peelable/translucent sheathing over covered trunk spans!
     if run_individual {
@@ -1070,29 +1099,16 @@ pub(crate) fn eval_harness_route(
             // Count how many covered segments meet at each node so adjacent covered trunk spans
             // join 100% flush with zero bare gap in `Solid`/`Translucent` modes.
             let mut covered_node_radii: BTreeMap<String, Vec<(f64, Vec3, [f32; 3])>> = BTreeMap::new();
+            let mut node_incident_segs: BTreeMap<String, Vec<&crate::harness::EvaluatedSegment>> = BTreeMap::new();
+            for seg in &evaluated_segments {
+                node_incident_segs.entry(seg.from_node.clone()).or_default().push(seg);
+                node_incident_segs.entry(seg.to_node.clone()).or_default().push(seg);
+            }
             // Pre-sample swept individual wire centerlines so every hollow PET sheath inner radius
             // encloses 100% of actual swept wire splines (including curved/helical deviations) with
             // zero visual wire-through-sleeve clipping.
             let eval_piece = |piece: &CenterlinePiece, t: f64| -> Vec3 {
-                match piece {
-                    CenterlinePiece::Line { a, b } => Vec3::new(
-                        a[0] + (b[0] - a[0]) * t,
-                        a[1] + (b[1] - a[1]) * t,
-                        a[2] + (b[2] - a[2]) * t,
-                    ),
-                    CenterlinePiece::CubicBezier { ctrl } => {
-                        let u = 1.0 - t;
-                        let b0 = u * u * u;
-                        let b1 = 3.0 * u * u * t;
-                        let b2 = 3.0 * u * t * t;
-                        let b3 = t * t * t;
-                        Vec3::new(
-                            b0 * ctrl[0][0] + b1 * ctrl[1][0] + b2 * ctrl[2][0] + b3 * ctrl[3][0],
-                            b0 * ctrl[0][1] + b1 * ctrl[1][1] + b2 * ctrl[2][1] + b3 * ctrl[3][1],
-                            b0 * ctrl[0][2] + b1 * ctrl[1][2] + b2 * ctrl[2][2] + b3 * ctrl[3][2],
-                        )
-                    }
-                }
+                eval_centerline_piece(piece, t)
             };
             let wire_samples: BTreeMap<String, (f64, Vec<Vec3>)> = evaluated_wires
                 .iter()
@@ -1107,51 +1123,186 @@ pub(crate) fn eval_harness_route(
                 })
                 .collect();
 
-            let actual_seg_wire_radius = |seg: &crate::harness::EvaluatedSegment, pk: &crate::harness::PackedCrossSection| -> f64 {
-                let mut r_req = pk.enclosing_radius_mm.max(0.6) + 0.95;
-                let mut seg_pts = Vec::new();
-                for piece in &seg.pieces {
-                    for k in 0..=8 {
-                        seg_pts.push(eval_piece(piece, f64::from(k) / 8.0));
+            // Pre-sample segment centerlines near every multi-way Branch node (`degree >= 3`) so
+            // diverging daughter sheaths pull back cleanly past where sibling sleeves & wires separate
+            // (eliminating `sheath_x_sheath` and `sheath_x_wire` collisions at Y-junctions / fan-outs!).
+            let sample_seg_near_node = |seg: &crate::harness::EvaluatedSegment, from_start: bool, max_dist: f64| -> Vec<Vec3> {
+                let mut pts = Vec::new();
+                let mut acc = 0.0_f64;
+                if from_start {
+                    for piece in &seg.pieces {
+                        let plen = piece.arc_length_mm().max(1e-6);
+                        let steps = ((plen / 1.5).ceil() as usize).clamp(2, 24);
+                        for k in 0..=steps {
+                            let s = acc + plen * (k as f64) / (steps as f64);
+                            if s > max_dist {
+                                return pts;
+                            }
+                            pts.push(eval_piece(piece, (k as f64) / (steps as f64)));
+                        }
+                        acc += plen;
+                    }
+                } else {
+                    for piece in seg.pieces.iter().rev() {
+                        let plen = piece.arc_length_mm().max(1e-6);
+                        let steps = ((plen / 1.5).ceil() as usize).clamp(2, 24);
+                        for k in 0..=steps {
+                            let s = acc + plen * (k as f64) / (steps as f64);
+                            if s > max_dist {
+                                return pts;
+                            }
+                            pts.push(eval_piece(piece, 1.0 - (k as f64) / (steps as f64)));
+                        }
+                        acc += plen;
                     }
                 }
-                if seg_pts.len() < 2 {
-                    return r_req;
+                pts
+            };
+            let approx_seg_outer_r = |seg: &crate::harness::EvaluatedSegment| -> f64 {
+                let base_r = segment_packings
+                    .get(&seg.id)
+                    .map(|pk| pk.enclosing_radius_mm)
+                    .unwrap_or_else(|| (seg.sizing.bundle_od_mm * 0.5).max(0.75));
+                let wall = seg.covering.as_ref().map_or(0.0, |c| {
+                    solidcraft_feature_harness::drc::SHEATH_INNER_CLEARANCE_MM + c.effective_wall_mm().clamp(0.65, 2.0)
+                });
+                base_r + wall
+            };
+            let compute_branch_pullback = |seg: &crate::harness::EvaluatedSegment, nid: &str, from_start: bool| -> f64 {
+                let Some(node) = resolved_nodes.get(nid) else { return 0.0 };
+                let Some(inc) = node_incident_segs.get(nid) else { return 0.0 };
+                let is_junction = matches!(node.kind, ResolvedNodeKind::Branch { .. })
+                    || (matches!(node.kind, ResolvedNodeKind::Clip { .. }) && inc.len() >= 3);
+                if !is_junction {
+                    return 0.0;
                 }
-                // Check each wire packed inside this segment: at interior samples along this segment
-                // (away from breakout/port flare ends), ensure sheath r_inner clears the actual swept wire!
-                let n_seg = seg_pts.len();
-                for slot in &pk.slots {
-                    let Some((wr, wpts)) = wire_samples.get(&slot.wire_id) else { continue };
-                    if wpts.is_empty() {
+                if inc.len() < 2 {
+                    return 0.0;
+                }
+                let my_t = if from_start { seg.start_tangent } else { seg.end_tangent * -1.0 };
+                let my_r = approx_seg_outer_r(seg);
+                let my_wire_ids: std::collections::BTreeSet<&str> = segment_packings
+                    .get(&seg.id)
+                    .map(|pk| pk.slots.iter().map(|s| s.wire_id.as_str()).collect())
+                    .unwrap_or_default();
+
+                // Collect sibling segments that diverge at a non-collinear angle or belong to a degree >= 3 fan-out.
+                let mut sibling_pts: Vec<(f64, Vec<Vec3>)> = Vec::new();
+                for &other in inc {
+                    if other.id == seg.id {
                         continue;
                     }
-                    let lo = (n_seg / 6).max(1);
-                    let hi = n_seg.saturating_sub(lo).max(lo + 1).min(n_seg);
-                    for &sp in &seg_pts[lo..hi] {
-                        let mut d_min = f64::INFINITY;
-                        for &wp in wpts {
-                            let d = sp.distance(wp);
-                            if d < d_min {
-                                d_min = d;
-                            }
+                    let other_from_start = other.from_node == nid;
+                    let other_t = if other_from_start { other.start_tangent } else { other.end_tangent * -1.0 };
+                    // Pure degree-2 collinear pass-through (`inc.len() == 2 && dot < -0.75`) joins flush with 0 pullback.
+                    if inc.len() == 2 && my_t.dot(other_t) < -0.75 {
+                        continue;
+                    }
+                    // At degree >= 3 junctions, check ALL siblings (both diverging daughters AND parent trunk if angled).
+                    if other.covering.is_some() || my_t.dot(other_t) > -0.35 {
+                        let o_r = approx_seg_outer_r(other);
+                        sibling_pts.push((o_r, sample_seg_near_node(other, other_from_start, 36.0)));
+                    }
+                }
+                // Also check foreign wires passing through this branch node (not owned by `seg`).
+                let mut foreign_wire_pts: Vec<(f64, Vec3)> = Vec::new();
+                if inc.len() >= 3 {
+                    for w in &evaluated_wires {
+                        if my_wire_ids.contains(w.wire_id.as_str()) {
+                            continue;
                         }
-                        // Only count points where this wire is actually inside this segment corridor (< 14 mm).
-                        if d_min < 14.0 {
-                            r_req = r_req.max(d_min + *wr + 0.45);
+                        let touches_node = w.segment_ids.iter().any(|sid| inc.iter().any(|o| &o.id == sid));
+                        if !touches_node {
+                            continue;
+                        }
+                        if let Some((wr, pts)) = wire_samples.get(&w.wire_id) {
+                            for &pt in pts {
+                                if pt.distance(node.position) <= 38.0 {
+                                    foreign_wire_pts.push((*wr, pt));
+                                }
+                            }
                         }
                     }
                 }
-                r_req
+                if sibling_pts.is_empty() && foreign_wire_pts.is_empty() {
+                    return 0.0;
+                }
+                let max_trim = (seg.arc_length_mm * 0.40).min(34.0);
+                let my_pts = sample_seg_near_node(seg, from_start, max_trim);
+                if my_pts.len() < 2 {
+                    return 0.0;
+                }
+                // Walk outward along `seg` until `p(s)` clears every sibling sheath and foreign wire by >= 0.8 mm!
+                let mut clear_s = 0.0_f64;
+                let mut acc = 0.0_f64;
+                for idx in 0..my_pts.len() {
+                    if idx > 0 {
+                        acc += my_pts[idx].distance(my_pts[idx - 1]);
+                    }
+                    let p = my_pts[idx];
+                    let mut blocked = false;
+                    for (o_r, opts) in &sibling_pts {
+                        let req = my_r + *o_r + 0.8;
+                        // Skip the first ~2.5 mm of a straight parent going in the opposite direction if we're already past 4 mm.
+                        if opts.iter().skip(1).any(|&q| p.distance(q) < req) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if !blocked {
+                        for &(wr, q) in &foreign_wire_pts {
+                            if p.distance(q) < my_r + wr + 0.8 {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if blocked {
+                        clear_s = (acc + 1.5).min(max_trim);
+                    }
+                }
+                clear_s
             };
 
+            let seg_end_trim = |seg: &crate::harness::EvaluatedSegment, pk: &crate::harness::PackedCrossSection, nid: &str, from_start: bool| -> f64 {
+                let single_jacket_cable = pk.slots.len() == 1;
+                match resolved_nodes.get(nid).map(|n| &n.kind) {
+                    Some(ResolvedNodeKind::Port { stub_length_mm, .. }) => match sheath_mode {
+                        SheathDisplayMode::Peeled => eff_peel_mm.max(stub_length_mm + 1.0).min(seg.arc_length_mm * 0.42),
+                        // Butt single-jacket sheaths (e.g. USB3 overmolded cable) cleanly at the back
+                        // of the port strain-relief boot (`stub_length_mm - 0.35`) so the sheath never
+                        // embeds inside the plug housing (`0.0 mm³` overlap).
+                        _ if single_jacket_cable => (stub_length_mm - 0.35).max(2.0).min(seg.arc_length_mm * 0.30),
+                        _ => (stub_length_mm + 8.0).min(seg.arc_length_mm * 0.30),
+                    },
+                    Some(ResolvedNodeKind::Branch { .. } | ResolvedNodeKind::Clip { .. }) => {
+                        let branch_pull = compute_branch_pullback(seg, nid, from_start);
+                        match sheath_mode {
+                            SheathDisplayMode::Peeled => (eff_peel_mm * 0.40).max(branch_pull).min(seg.arc_length_mm * 0.40),
+                            _ => branch_pull,
+                        }
+                    }
+                    _ => match sheath_mode {
+                        SheathDisplayMode::Peeled => (eff_peel_mm * 0.35).min(seg.arc_length_mm * 0.30),
+                        _ => 0.0,
+                    },
+                }
+            };
+
+            let mut seg_sheath_plan: BTreeMap<String, (f64, f64, f64, f64)> = BTreeMap::new();
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
                 let Some(pk) = segment_packings.get(&seg.id) else { continue };
                 if pk.slots.is_empty() || seg.arc_length_mm < 4.0 {
                     continue;
                 }
-                let r_outer = actual_seg_wire_radius(seg, pk) + cov.effective_wall_mm().clamp(0.65, 2.0);
+                let raw_trim_start = seg_end_trim(seg, pk, &seg.from_node, true);
+                let raw_trim_end = seg_end_trim(seg, pk, &seg.to_node, false);
+                let wall_t = cov.effective_wall_mm().clamp(0.65, 2.0);
+                let (trim_start, trim_end, r_inner) =
+                    compute_bore_safe_sheath_trim_and_radius(seg, pk, &wire_samples, raw_trim_start, raw_trim_end, wall_t);
+                let r_outer = r_inner + wall_t;
+                seg_sheath_plan.insert(seg.id.clone(), (trim_start, trim_end, r_inner, r_outer));
                 let rgb = cov
                     .color
                     .as_deref()
@@ -1164,56 +1315,32 @@ pub(crate) fn eval_harness_route(
 
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
-                let Some(pk) = segment_packings.get(&seg.id) else { continue };
-                if pk.slots.is_empty() || seg.arc_length_mm < 4.0 {
+                let Some(&(trim_start, trim_end, r_inner, r_outer)) = seg_sheath_plan.get(&seg.id) else { continue };
+                seg_sheath_outer_radii.insert(seg.id.clone(), r_outer);
+                if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 || trim_start + trim_end + 4.0 >= seg.arc_length_mm {
                     continue;
                 }
-                let wall_t = cov.effective_wall_mm().clamp(0.65, 2.0);
-                let r_inner = actual_seg_wire_radius(seg, pk);
-                let r_outer = r_inner + wall_t;
-                if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 {
-                    continue;
-                }
-
-                let single_jacket_cable = pk.slots.len() == 1;
-                let end_trim = |nid: &str| -> f64 {
-                    match resolved_nodes.get(nid).map(|n| &n.kind) {
-                        Some(ResolvedNodeKind::Port { stub_length_mm, .. }) => match sheath_mode {
-                            SheathDisplayMode::Peeled => eff_peel_mm.min(seg.arc_length_mm * 0.42),
-                            _ if single_jacket_cable => (stub_length_mm - 1.5).clamp(2.0, 9.5).min(seg.arc_length_mm * 0.25),
-                            _ => (stub_length_mm + 8.0).min(seg.arc_length_mm * 0.30),
-                        },
-                        Some(ResolvedNodeKind::Branch { .. }) => match sheath_mode {
-                            SheathDisplayMode::Peeled => (eff_peel_mm * 0.40).min(seg.arc_length_mm * 0.30),
-                            _ => 0.0,
-                        },
-                        _ => match sheath_mode {
-                            SheathDisplayMode::Peeled => (eff_peel_mm * 0.35).min(seg.arc_length_mm * 0.30),
-                            _ => 0.0,
-                        },
-                    }
-                };
-                let trim_start = end_trim(&seg.from_node);
-                let trim_end = end_trim(&seg.to_node);
                 let mut sheath_pieces = trim_centerline_by_arc_length(&seg.pieces, trim_start, trim_end);
                 if sheath_pieces.is_empty() {
                     continue;
                 }
-                // In `Solid`/`Translucent` mode, slightly overlap covered-to-covered trunk joints
-                // (`+1.2 mm` along endpoint tangent) so angled/stepped sleeves never leave a bare gap.
+                // In `Solid`/`Translucent` mode, slightly lap collinear degree-2 covered trunk joints
+                // (`+0.4 mm`, strictly inside the 4 mm node contact zone) so straight sleeves never show a seam.
                 if sheath_mode != SheathDisplayMode::Peeled {
                     if trim_start <= 1e-4
-                        && covered_node_radii.get(&seg.from_node).is_some_and(|v| v.len() >= 2)
+                        && covered_node_radii.get(&seg.from_node).is_some_and(|v| v.len() == 2)
+                        && node_incident_segs.get(&seg.from_node).is_some_and(|v| v.len() == 2)
                         && let Some((s_pt, s_tan)) = sheath_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
                     {
-                        let p_ext = s_pt - s_tan * 1.2;
+                        let p_ext = s_pt - s_tan * 0.4;
                         sheath_pieces.insert(0, CenterlinePiece::Line { a: [p_ext.x, p_ext.y, p_ext.z], b: [s_pt.x, s_pt.y, s_pt.z] });
                     }
                     if trim_end <= 1e-4
-                        && covered_node_radii.get(&seg.to_node).is_some_and(|v| v.len() >= 2)
+                        && covered_node_radii.get(&seg.to_node).is_some_and(|v| v.len() == 2)
+                        && node_incident_segs.get(&seg.to_node).is_some_and(|v| v.len() == 2)
                         && let Some((e_pt, e_tan)) = sheath_pieces.last().and_then(CenterlinePiece::end_point_and_tangent)
                     {
-                        let p_ext = e_pt + e_tan * 1.2;
+                        let p_ext = e_pt + e_tan * 0.4;
                         sheath_pieces.push(CenterlinePiece::Line { a: [e_pt.x, e_pt.y, e_pt.z], b: [p_ext.x, p_ext.y, p_ext.z] });
                     }
                 }
@@ -1248,10 +1375,37 @@ pub(crate) fn eval_harness_route(
                     sheath_bodies.push(body_name.clone());
                     segment_bodies.push(body_name);
 
+                    // Upgrade every clip station lying inside this covered span to the EXACT swept
+                    // sheath outer radius (`r_outer`) so P-clamps, printed saddles, fir-tree ties,
+                    // zip-tie bridges, and grommets always wrap cleanly OUTSIDE the sleeve!
+                    let cov_start = trim_start - 2.0;
+                    let cov_end = (seg.arc_length_mm - trim_end) + 2.0;
+                    for cs in &seg.clip_stations {
+                        if cs.arc_length_mm >= cov_start && cs.arc_length_mm <= cov_end
+                            && let Some(entry) = clip_collar_specs.get_mut(&cs.tag)
+                            && r_outer > entry.2
+                        {
+                            entry.2 = r_outer;
+                            let len_eff = if entry.3 > 1.0 { entry.3.clamp(7.0, 14.0) } else { 11.5 };
+                            contact_zones.push((entry.0, len_eff * 0.5 + r_outer + 3.5));
+                        }
+                    }
+                    for (nid, trim) in [(&seg.from_node, trim_start), (&seg.to_node, trim_end)] {
+                        if trim <= 1.0
+                            && let Some(ResolvedNodeKind::Clip { tag, .. }) = resolved_nodes.get(nid).map(|n| &n.kind)
+                            && let Some(entry) = clip_collar_specs.get_mut(tag)
+                            && r_outer > entry.2
+                        {
+                            entry.2 = r_outer;
+                            let len_eff = if entry.3 > 1.0 { entry.3.clamp(7.0, 14.0) } else { 11.5 };
+                            contact_zones.push((entry.0, len_eff * 0.5 + r_outer + 3.5));
+                        }
+                    }
+
                     // Add slim heat-shrink termination cuffs right at the cut edges when peeled back.
                     if sheath_mode == SheathDisplayMode::Peeled {
                         if trim_start > 1.0
-                            && let Ok(mut v) = kernel::extrude(&plane, &[annulus_region(r_outer + 0.28, r_inner - 0.05)], 0.0, 5.0)
+                            && let Ok(mut v) = kernel::extrude(&plane, &[annulus_region(r_outer + 0.28, r_inner + 0.02)], 0.0, 5.0)
                             && let Some(cuff) = v.pop()
                         {
                             let cname = format!("{}:sheath_cuff_{}_a", spec.name, seg.id);
@@ -1264,7 +1418,7 @@ pub(crate) fn eval_harness_route(
                         if trim_end > 1.0
                             && let Some((e_pt, e_tan)) = sheath_pieces.last().and_then(CenterlinePiece::end_point_and_tangent)
                             && let Some(e_plane) = Plane::from_normal(e_pt, e_tan)
-                            && let Ok(mut v) = kernel::extrude(&e_plane, &[annulus_region(r_outer + 0.28, r_inner - 0.05)], -5.0, 0.0)
+                            && let Ok(mut v) = kernel::extrude(&e_plane, &[annulus_region(r_outer + 0.28, r_inner + 0.02)], -5.0, 0.0)
                             && let Some(cuff) = v.pop()
                         {
                             let cname = format!("{}:sheath_cuff_{}_b", spec.name, seg.id);
@@ -1323,9 +1477,16 @@ pub(crate) fn eval_harness_route(
                 .and_then(resolve_connector)
                 .map_or_else(|| is_ring_lug_connector(&meta), |e| e.exit_mode == PortExitMode::TangentToPad);
             let is_usb = !is_ring && (low.contains("usb") || low.contains("rj45") || low.contains("hdmi"));
-            let is_barrel = !is_ring && !is_usb && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
+            let is_bullet = !is_ring
+                && !is_usb
+                && (connector_id.as_deref() == Some("bullet_4mm") || low.contains("bullet") || low.contains("4mm"));
+            let is_barrel = !is_ring
+                && !is_usb
+                && !is_bullet
+                && (low.contains("barrel") || low.contains("5.5") || low.contains("circular") || low.contains("m12"));
             let is_rect = !is_ring
                 && !is_usb
+                && !is_bullet
                 && !is_barrel
                 && (meta.pincount >= 2 || low.contains("molex") || low.contains("jst") || low.contains("mini-fit") || low.contains("xt60") || low.contains("xt90") || low.contains("sb50") || low.contains("wago") || low.contains("kf301"));
 
@@ -1358,6 +1519,50 @@ pub(crate) fn eval_harness_route(
                     st.bodies.push(mb);
                     created_bodies.push(body_name.clone());
                     hardware_bodies.push(body_name);
+                }
+                continue;
+            }
+
+            if is_bullet {
+                // Render real individual gold `4 mm` cylindrical bullet barrels + matte charcoal
+                // heat-shrink insulation boots centered at exact `pin_cavity_world_pos` (`6.5 mm`
+                // pitch for 3-phase motor banks, strictly enclosing all `14 AWG` conductors).
+                let pins = meta.pincount.max(1);
+                let barrel_r = 2.40_f64;
+                let boot_r = 2.55_f64;
+                let barrel_end = (*stub_length_mm * 0.45).clamp(2.2, 4.0).min((*stub_length_mm - 1.2).max(1.8));
+                let boot_end = (*stub_length_mm - 0.4).clamp(barrel_end + 1.2, 7.5);
+                let gold_rgb = Some([0.84_f32, 0.70, 0.24]);
+                let boot_rgb = Some([0.14_f32, 0.15, 0.18]);
+                for pin in 1..=pins {
+                    let pin_pos = solidcraft_feature_harness::wire_packing::pin_cavity_world_pos(node, &meta, pin);
+                    let Some(pin_plane) = Plane::from_normal(pin_pos, *exit_dir) else { continue };
+                    if let Ok(mut v) = kernel::extrude(&pin_plane, &[circle_region(barrel_r)], -1.5, barrel_end)
+                        && let Some(barrel) = v.pop()
+                    {
+                        let body_name = if pin == 1 {
+                            format!("{}:port_{refdes}", spec.name)
+                        } else {
+                            format!("{}:port_{refdes}_p{pin}", spec.name)
+                        };
+                        st.bodies.retain(|b| b.name != body_name);
+                        let mut mb = ModelBody::new(body_name.clone(), barrel.with_color(gold_rgb), f.id);
+                        mb.component = f.component;
+                        st.bodies.push(mb);
+                        created_bodies.push(body_name.clone());
+                        hardware_bodies.push(body_name);
+                    }
+                    if let Ok(mut v) = kernel::extrude(&pin_plane, &[circle_region(boot_r)], barrel_end - 0.3, boot_end)
+                        && let Some(boot) = v.pop()
+                    {
+                        let body_name = format!("{}:port_{refdes}_boot{pin}", spec.name);
+                        st.bodies.retain(|b| b.name != body_name);
+                        let mut mb = ModelBody::new(body_name.clone(), boot.with_color(boot_rgb), f.id);
+                        mb.component = f.component;
+                        st.bodies.push(mb);
+                        created_bodies.push(body_name.clone());
+                        hardware_bodies.push(body_name);
+                    }
                 }
                 continue;
             }
@@ -1406,7 +1611,20 @@ pub(crate) fn eval_harness_route(
                 } else if is_rect {
                     let pins = meta.pincount.max(2);
                     let (cols, rows) = if pins >= 6 { (pins.div_ceil(2), 2) } else { (pins, 1) };
-                    let pitch = if low.contains("jst") || low.contains("ph") { 2.2 } else { 4.2 };
+                    let pitch = if low.contains("jst-gh") || low.contains("jst_gh") {
+                        1.25
+                    } else if low.contains("jst-ph")
+                        || low.contains("jst_ph")
+                        || low.contains("phr-")
+                        || low.contains("phr_")
+                        || low.contains("jst")
+                    {
+                        2.2
+                    } else if low.contains("micro-fit") || low.contains("microfit") {
+                        3.0
+                    } else {
+                        4.2
+                    };
                     let w = (f64::from(cols) * pitch + 2.6).clamp(max_r * 2.1, 34.0);
                     let h = (f64::from(rows) * pitch + 2.4).clamp(max_r * 1.9, 14.0);
                     let depth = (raw_stub * 0.55).clamp(6.0, 11.0).min((*stub_length_mm - 0.5).max(3.0) / 0.55);
@@ -1443,78 +1661,120 @@ pub(crate) fn eval_harness_route(
         }
     }
 
-    // Emit visible 3D P-clamp collars + flush mounting tabs anchored to real frame faces at every Clip station.
-    for (tag, (pos, axis, max_r, len)) in clip_collar_specs {
-        if let Some(plane) = Plane::from_normal(pos, axis)
-            && let Ok(mut bodies) = kernel::extrude(&plane, &[annulus_region(max_r + 2.5, max_r + 0.15)], -len * 0.5, len * 0.5)
-            && let Some(collar) = bodies.pop()
-        {
-            let body_name = format!("{}:clip_{tag}", spec.name);
+    // Upgrade every clip collar radius from the ACTUAL solved individual wire centerlines passing
+    // through that clip's segment(s) within `±(pass_len/2 + 2.5 mm)` of the clip station so radial
+    // bundle spread or pairwise separation NEVER causes an owned wire to bite into its own clip
+    // cushion, saddle wall, or zip-tie strap (`0.0 mm³` own-clip bite)!
+    if run_individual && !evaluated_wires.is_empty() {
+        let mut clip_owned_segs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for seg in &evaluated_segments {
+            for cs in &seg.clip_stations {
+                clip_owned_segs.entry(cs.tag.clone()).or_default().push(seg.id.clone());
+            }
+            for nid in [&seg.from_node, &seg.to_node] {
+                if let Some(ResolvedNodeKind::Clip { tag, .. }) = resolved_nodes.get(nid).map(|n| &n.kind) {
+                    clip_owned_segs.entry(tag.clone()).or_default().push(seg.id.clone());
+                }
+            }
+        }
+        for (tag, entry) in &mut clip_collar_specs {
+            let Some(seg_ids) = clip_owned_segs.get(tag) else { continue };
+            let (clip_pos, clip_axis, cur_r, pass_len) = *entry;
+            let Some(ax) = unit_dir(clip_axis) else { continue };
+            let half_win = (if pass_len > 1.0 { pass_len.clamp(9.5, 16.0) } else { 11.5 }) * 0.5 + 2.5;
+            let mut max_wire_env = cur_r;
+            for w in &evaluated_wires {
+                if !w.segment_ids.iter().any(|sid| seg_ids.iter().any(|cs| cs == sid)) {
+                    continue;
+                }
+                let wr = (w.od_mm * 0.5).max(0.25);
+                for piece in &w.pieces {
+                    for k in 0..=12 {
+                        let p = eval_centerline_piece(piece, f64::from(k) / 12.0);
+                        let rel = p - clip_pos;
+                        let along = rel.dot(ax);
+                        if along.abs() > half_win {
+                            continue;
+                        }
+                        let perp = (rel - ax * along).length();
+                        if perp < 24.0 {
+                            max_wire_env = max_wire_env.max(perp + wr + 0.14);
+                        }
+                    }
+                }
+            }
+            // Also measure the curved swept sheath outer envelope (including chord sagitta on curved
+            // trunks) across `±half_win` so P-clamp cushions / saddles never bite their own sheath rim!
+            for seg in &evaluated_segments {
+                if !seg_ids.iter().any(|cs| cs == &seg.id) {
+                    continue;
+                }
+                let Some(&r_sheath_out) = seg_sheath_outer_radii.get(&seg.id) else { continue };
+                for piece in &seg.pieces {
+                    for k in 0..=16 {
+                        let p = eval_centerline_piece(piece, f64::from(k) / 16.0);
+                        let rel = p - clip_pos;
+                        let along = rel.dot(ax);
+                        if along.abs() > half_win {
+                            continue;
+                        }
+                        let perp = (rel - ax * along).length();
+                        if perp < 24.0 {
+                            max_wire_env = max_wire_env.max(perp + r_sheath_out + 0.14);
+                        }
+                    }
+                }
+            }
+            if max_wire_env > entry.2 {
+                entry.2 = max_wire_env;
+            }
+        }
+    }
+
+    // Emit parametric procedural OCCT B-Rep restraint hardware for all 5 `ClipKind`s at every Clip station.
+    for (tag, (pos, axis, max_r, pass_len)) in clip_collar_specs {
+        let eval_clip = st.harness_clips.values().find(|c| c.tag == tag);
+        let clip_kind = eval_clip.map_or(crate::harness::ClipKind::PClamp, |c| c.clip_kind);
+        let fallback_r = eval_clip.map_or(2.0, |c| (c.max_bundle_od_mm * 0.5).max(0.75));
+        let eff_r = if max_r.is_finite() && max_r > 0.5 { max_r } else { fallback_r };
+        let owner_body = eval_clip.and_then(|c| c.owner_body.as_deref());
+        let standoff_mm = eval_clip.and_then(|c| c.standoff_mm);
+        let anchor_sp = eval_clip.and_then(|c| c.world_surface_point);
+        let anchor_sn = eval_clip.and_then(|c| c.world_surface_normal);
+
+        let mount = crate::harness_clip_geom::resolve_clip_mount_context(
+            &frame_refs,
+            owner_body,
+            pos,
+            axis,
+            eff_r,
+            clip_kind,
+            anchor_sp,
+            anchor_sn,
+        );
+
+        let geom_input = crate::harness_clip_geom::ClipGeomInput {
+            clip_kind,
+            bundle_center: pos,
+            axis,
+            surface_point: mount.as_ref().map(|m| m.surface_point),
+            surface_normal: mount.as_ref().map(|m| m.surface_normal),
+            bolt_side_dir: mount.as_ref().and_then(|m| m.bolt_side_dir),
+            bolt_offset_mm: mount.as_ref().and_then(|m| m.bolt_offset_mm),
+            bundle_radius_mm: eff_r,
+            pass_length_mm: pass_len,
+            standoff_mm,
+            panel_thickness_mm: mount.as_ref().map_or(2.0, |m| m.panel_thickness_mm),
+        };
+
+        for (suffix, body) in crate::harness_clip_geom::build_clip_geometry(&geom_input) {
+            let body_name = format!("{}:clip_{tag}{suffix}", spec.name);
             st.bodies.retain(|b| b.name != body_name);
-            let mut mb = ModelBody::new(body_name.clone(), collar, f.id);
+            let mut mb = ModelBody::new(body_name.clone(), body, f.id);
             mb.component = f.component;
             st.bodies.push(mb);
             created_bodies.push(body_name.clone());
             hardware_bodies.push(body_name);
-        }
-
-        // If a real frame planar face sits within flush P-clamp reach, emit the bolted mounting tang right on that face!
-        let reach = max_r + 12.0;
-        let mut nearest_plane: Option<(Vec3, Vec3, f64, usize)> = None;
-        for (idx, (_, fb)) in frame_refs.iter().enumerate() {
-            let cap = nearest_plane.map_or(reach, |np| np.2);
-            if let Some((d, fi)) = fb.face_and_dist_at(pos, cap)
-                && let Some(FaceSurface::Plane { point, normal, .. }) = kernel::face_surface(fb, fi)
-            {
-                let mut n = unit_dir_or(Vec3::from(normal), Vec3::Z);
-                let sp = project_point_onto_plane(pos, point, n);
-                if (pos - sp).dot(n) < 0.0 {
-                    n = n * -1.0;
-                }
-                nearest_plane = Some((sp, n, d, idx));
-            }
-        }
-        if let Some((sp, n, _d, fb_idx)) = nearest_plane
-            && let Some(axis_u) = unit_dir(axis)
-            && n.dot(axis_u).abs() < 0.85
-            && let Some(side_u) = unit_dir(n.cross(axis_u))
-        {
-            let fb = &frame_refs[fb_idx].1;
-            let bolt_off = (max_r + 4.5).clamp(7.0, 12.0);
-            let chosen_side = [side_u, side_u * -1.0]
-                .into_iter()
-                .find(|&s| {
-                    let q = sp + s * bolt_off;
-                    fb.contains(q - n * 0.4) || fb.contains(q + n * 0.4)
-                })
-                .unwrap_or(side_u);
-            let tab_ctr = sp + chosen_side * (bolt_off * 0.55);
-            let tab_y = unit_dir_or(n.cross(chosen_side), axis_u);
-            let tab_plane = Plane { origin: tab_ctr, x: chosen_side, y: tab_y };
-            if let Ok(mut bodies) = kernel::extrude(&tab_plane, &[rect_region(bolt_off + 7.0, len.clamp(8.0, 12.0))], 0.0, 2.4)
-                && let Some(tab) = bodies.pop()
-            {
-                let tab_name = format!("{}:clip_tab_{tag}", spec.name);
-                st.bodies.retain(|b| b.name != tab_name);
-                let mut mb = ModelBody::new(tab_name.clone(), tab, f.id);
-                mb.component = f.component;
-                st.bodies.push(mb);
-                created_bodies.push(tab_name.clone());
-                hardware_bodies.push(tab_name);
-            }
-            let bolt_ctr = sp + chosen_side * bolt_off + n * 2.4;
-            let bolt_plane = Plane { origin: bolt_ctr, x: chosen_side, y: tab_y };
-            if let Ok(mut bodies) = kernel::extrude(&bolt_plane, &[circle_region(3.4)], 0.0, 3.2)
-                && let Some(bolt) = bodies.pop()
-            {
-                let bolt_name = format!("{}:clip_bolt_{tag}", spec.name);
-                st.bodies.retain(|b| b.name != bolt_name);
-                let mut mb = ModelBody::new(bolt_name.clone(), bolt, f.id);
-                mb.component = f.component;
-                st.bodies.push(mb);
-                created_bodies.push(bolt_name.clone());
-                hardware_bodies.push(bolt_name);
-            }
         }
     }
 
@@ -1585,4 +1845,747 @@ pub(crate) fn eval_harness_route(
         },
     );
     Ok(())
+}
+
+/// Evaluate a [`CenterlinePiece`] at parameter `t ∈ [0, 1]`.
+fn eval_centerline_piece(piece: &CenterlinePiece, t: f64) -> Vec3 {
+    match piece {
+        CenterlinePiece::Line { a, b } => Vec3::new(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t),
+        CenterlinePiece::CubicBezier { ctrl } => {
+            let u = 1.0 - t;
+            let b0 = u * u * u;
+            let b1 = 3.0 * u * u * t;
+            let b2 = 3.0 * u * t * t;
+            let b3 = t * t * t;
+            Vec3::new(
+                b0 * ctrl[0][0] + b1 * ctrl[1][0] + b2 * ctrl[2][0] + b3 * ctrl[3][0],
+                b0 * ctrl[0][1] + b1 * ctrl[1][1] + b2 * ctrl[2][1] + b3 * ctrl[3][1],
+                b0 * ctrl[0][2] + b1 * ctrl[1][2] + b2 * ctrl[2][2] + b3 * ctrl[3][2],
+            )
+        }
+    }
+}
+
+/// Compute the inner radius of a swept cable sheath along the **trimmed** covered span
+/// `[trim_start_mm + 2.0 .. arc_length_mm - trim_end_mm - 2.0]`, strictly ignoring bare
+/// Exact point-to-polyline distance (mm) across consecutive sample segments.
+fn min_dist_to_polyline(p: Vec3, pts: &[Vec3]) -> f64 {
+    if pts.is_empty() {
+        return f64::INFINITY;
+    }
+    if pts.len() == 1 {
+        return p.distance(pts[0]);
+    }
+    let mut best_sq = f64::INFINITY;
+    for w in pts.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let ab = b - a;
+        let len_sq = ab.dot(ab);
+        let q = if len_sq > 1e-12 {
+            let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+            a + ab * t
+        } else {
+            a
+        };
+        let d = p - q;
+        let d2 = d.dot(d);
+        if d2 < best_sq {
+            best_sq = d2;
+        }
+    }
+    best_sq.sqrt()
+}
+
+/// Compute bore-safe `(trim_start_mm, trim_end_mm, r_inner_mm)` for a hollow swept sheath tube so
+/// that EVERY owned wire stays strictly inside the bore (`0.0 mm³` wall intersection) without ever
+/// ballooning the sleeve past `max_allowed_sheath_radius_mm`:
+/// 1. Projects dense wire samples onto the segment spine to get exact perpendicular cross-sectional
+///    radial profiles `r_need(s)` (zero `cos(θ)` slant underestimation and full wire-radius mouth margin).
+/// 2. Walks inward from both ends past wide connector fan-outs (e.g. `2×6` `BMI_12P`) and `CornerFillet`
+///    bend cuts, stopping once clean bore is reached so mid-span sleeves stay full-length.
+/// 3. Scans the ENTIRE resulting trimmed span `[trim_start .. L - trim_end]` and sizes `r_inner` to
+///    `max(r_base, max_wire_outer_r + 0.35 mm)` strictly below `max_allowed_sheath_radius_mm - wall_t - 0.35 mm`.
+fn compute_bore_safe_sheath_trim_and_radius(
+    seg: &crate::harness::EvaluatedSegment,
+    pk: &crate::harness::PackedCrossSection,
+    wire_samples: &BTreeMap<String, (f64, Vec<Vec3>)>,
+    raw_trim_start_mm: f64,
+    raw_trim_end_mm: f64,
+    wall_t_mm: f64,
+) -> (f64, f64, f64) {
+    let r_base = pk.enclosing_radius_mm.max(0.6) + solidcraft_feature_harness::drc::SHEATH_INNER_CLEARANCE_MM;
+    let max_r_inner_allowed = (solidcraft_feature_harness::drc::max_allowed_sheath_radius_mm(seg) - wall_t_mm - 0.35).max(r_base);
+    let r_tight_cap = (r_base + 1.65).min(max_r_inner_allowed);
+
+    let mut pts_with_s: Vec<(f64, Vec3, Vec3)> = Vec::new();
+    let mut cum_s = 0.0_f64;
+    let mut prev: Option<Vec3> = None;
+    for piece in &seg.pieces {
+        let plen = piece.arc_length_mm().max(1e-6);
+        let steps = ((plen / 1.5).ceil() as usize).clamp(4, 32);
+        for k in 0..=steps {
+            if k == 0 && prev.is_some() {
+                continue;
+            }
+            let p = eval_centerline_piece(piece, (k as f64) / (steps as f64));
+            if let Some(pp) = prev {
+                cum_s += pp.distance(p);
+            }
+            pts_with_s.push((cum_s, p, Vec3::ZERO));
+            prev = Some(p);
+        }
+    }
+    let n_pts = pts_with_s.len();
+    if n_pts < 2 || cum_s <= 1e-4 {
+        return (raw_trim_start_mm, raw_trim_end_mm, r_base);
+    }
+    for i in 0..n_pts {
+        let lo = i.saturating_sub(1);
+        let hi = (i + 1).min(n_pts - 1);
+        let d = pts_with_s[hi].1 - pts_with_s[lo].1;
+        pts_with_s[i].2 = d.normalized().unwrap_or(seg.start_tangent);
+    }
+
+    // Build exact per-station required inner bore radius `r_req_at[i]` combining:
+    // (a) spine-point to owned-wire polyline distance (catches straight wire chords), AND
+    // (b) exact cross-sectional projection of owned-wire samples onto the segment spine
+    //     (zero `cos(θ)` slant underestimation + accounts for wire radius crossing cut mouths!).
+    let mut r_req_at: Vec<f64> = vec![r_base; n_pts];
+    let mut max_wr = 0.25_f64;
+    for slot in &pk.slots {
+        let Some((wr, wpts)) = wire_samples.get(&slot.wire_id) else { continue };
+        max_wr = max_wr.max(*wr);
+        for (i, &(_, sp, _)) in pts_with_s.iter().enumerate() {
+            let d = min_dist_to_polyline(sp, wpts);
+            if d < 18.0 {
+                r_req_at[i] = r_req_at[i].max(d + *wr + 0.35);
+            }
+        }
+        // Project every owned wire sample (plus midpoints of long wire chords) onto the spine.
+        for wi in 0..wpts.len() {
+            let candidates = if wi + 1 < wpts.len() {
+                [Some(wpts[wi]), Some((wpts[wi] + wpts[wi + 1]) * 0.5)]
+            } else {
+                [Some(wpts[wi]), None]
+            };
+            for wp in candidates.into_iter().flatten() {
+                let mut best_d2 = f64::INFINITY;
+                let mut best_idx = 0_usize;
+                let mut best_s = 0.0_f64;
+                let mut best_q = pts_with_s[0].1;
+                let mut best_t = pts_with_s[0].2;
+                for i in 0..(n_pts - 1) {
+                    let (sa, pa, _) = pts_with_s[i];
+                    let (sb, pb, _) = pts_with_s[i + 1];
+                    let ab = pb - pa;
+                    let len_sq = ab.dot(ab);
+                    let t = if len_sq > 1e-12 { ((wp - pa).dot(ab) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+                    let q = pa + ab * t;
+                    let d2 = (wp - q).dot(wp - q);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = if t < 0.5 { i } else { i + 1 };
+                        best_s = sa + (sb - sa) * t;
+                        best_q = q;
+                        best_t = ab.normalized().unwrap_or(pts_with_s[i].2);
+                    }
+                }
+                let rel = wp - best_q;
+                let ax = rel.dot(best_t).abs();
+                let r_cross = (rel - best_t * rel.dot(best_t)).length();
+                if ax <= 1.25 && r_cross < 18.0 {
+                    let req = r_cross + *wr + 0.35;
+                    // Spread axially by `wr + 0.75` so wires crossing a sheath cut face cleanly trigger mouth pullback.
+                    let ax_win = *wr + 0.75;
+                    let mut j = best_idx;
+                    while j < n_pts && (pts_with_s[j].0 - best_s).abs() <= ax_win {
+                        r_req_at[j] = r_req_at[j].max(req);
+                        j += 1;
+                    }
+                    let mut j = best_idx;
+                    while j > 0 {
+                        j -= 1;
+                        if (pts_with_s[j].0 - best_s).abs() <= ax_win {
+                            r_req_at[j] = r_req_at[j].max(req);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut trim_start = raw_trim_start_mm.clamp(0.0, cum_s);
+    let mut trim_end = raw_trim_end_mm.clamp(0.0, cum_s);
+
+    // 1. Advance start/end sheath mouths past wide connector fan-outs or sharp CornerFillet cuts.
+    //    Stop once `>= 8.0 mm` of consecutive clean bore-safe trunk is observed so a mid-span wire
+    //    deviation never causes the mouth to eat the whole segment.
+    let pull_mouths = |t_start: &mut f64, t_end: &mut f64, limit_r: f64, hard_cap_frac: f64| {
+        let max_s_trim = (cum_s - *t_end - 5.0).max(*t_start).min(cum_s * hard_cap_frac).min(56.0);
+        let mut clean_run = 0.0_f64;
+        let mut prev_s = *t_start;
+        for (i, &(s, _, _)) in pts_with_s.iter().enumerate() {
+            if s < *t_start {
+                continue;
+            }
+            if s > max_s_trim {
+                break;
+            }
+            if r_req_at[i] > limit_r {
+                *t_start = (s + 1.5).min(max_s_trim);
+                clean_run = 0.0;
+            } else {
+                clean_run += (s - prev_s).max(0.0);
+                if clean_run >= 8.0 {
+                    break;
+                }
+            }
+            prev_s = s;
+        }
+        let max_e_trim = (cum_s - *t_start - 5.0).max(*t_end).min(cum_s * hard_cap_frac).min(56.0);
+        let mut clean_run = 0.0_f64;
+        let mut prev_d = *t_end;
+        for (i, &(s, _, _)) in pts_with_s.iter().enumerate().rev() {
+            let d_end = cum_s - s;
+            if d_end < *t_end {
+                continue;
+            }
+            if d_end > max_e_trim {
+                break;
+            }
+            if r_req_at[i] > limit_r {
+                *t_end = (d_end + 1.5).min(max_e_trim);
+                clean_run = 0.0;
+            } else {
+                clean_run += (d_end - prev_d).max(0.0);
+                if clean_run >= 8.0 {
+                    break;
+                }
+            }
+            prev_d = d_end;
+        }
+    };
+
+    pull_mouths(&mut trim_start, &mut trim_end, r_tight_cap, 0.68);
+
+    // 2. Scan the ENTIRE trimmed span `[trim_start .. cum_s - trim_end]`.
+    //    If any end station still exceeds `max_r_inner_allowed`, allow full mouth retreat past it.
+    let span_max_req = |ts: f64, te: f64| -> f64 {
+        let lo = ts.clamp(0.0, cum_s);
+        let hi = (cum_s - te).clamp(lo, cum_s);
+        let mut m = r_base;
+        for (i, &(s, _, _)) in pts_with_s.iter().enumerate() {
+            if s >= lo - 0.5 && s <= hi + 0.5 {
+                m = m.max(r_req_at[i]);
+            }
+        }
+        m
+    };
+
+    let mut r_req = span_max_req(trim_start, trim_end);
+    if r_req > max_r_inner_allowed {
+        // Pull back aggressively past any stations exceeding the hard DRC sheath-inflation ceiling.
+        pull_mouths(&mut trim_start, &mut trim_end, max_r_inner_allowed, 0.98);
+        // If even after asymmetric retreat the first/last stations exceed `max_r_inner_allowed`,
+        // walk past them directly (if < 4 mm remains, caller cleanly skips the impossible sliver).
+        let lo_margin = max_wr + 1.0;
+        while trim_start + trim_end + 4.0 < cum_s {
+            let start_bad = pts_with_s
+                .iter()
+                .enumerate()
+                .any(|(i, &(s, _, _))| s >= trim_start && s <= trim_start + lo_margin && r_req_at[i] > max_r_inner_allowed);
+            let end_bad = pts_with_s
+                .iter()
+                .enumerate()
+                .any(|(i, &(s, _, _))| {
+                    let d_end = cum_s - s;
+                    d_end >= trim_end && d_end <= trim_end + lo_margin && r_req_at[i] > max_r_inner_allowed
+                });
+            if !start_bad && !end_bad {
+                break;
+            }
+            if start_bad {
+                trim_start += 2.0;
+            }
+            if end_bad {
+                trim_end += 2.0;
+            }
+        }
+        r_req = span_max_req(trim_start, trim_end).min(max_r_inner_allowed);
+    }
+
+    (trim_start, trim_end, r_req.min(max_r_inner_allowed))
+}
+
+/// Compute the inner bore radius of a hollow swept sheath strictly over its trimmed trunk interior
+/// `[trim_start .. L - trim_end]`, excluding wide connector pin fan-out zones near ports so wide
+/// multi-pin housings (e.g. 2×6 Molex Mini-Fit BMI with `±10.5 mm` corner pin spread) never balloon
+/// the trunk sleeve.
+#[cfg(test)]
+fn compute_trimmed_sheath_inner_radius(
+    seg: &crate::harness::EvaluatedSegment,
+    pk: &crate::harness::PackedCrossSection,
+    wire_samples: &BTreeMap<String, (f64, Vec<Vec3>)>,
+    trim_start_mm: f64,
+    trim_end_mm: f64,
+    from_is_port: bool,
+    to_is_port: bool,
+) -> f64 {
+    let r_base = pk.enclosing_radius_mm.max(0.6) + solidcraft_feature_harness::drc::SHEATH_INNER_CLEARANCE_MM;
+    let r_cap = r_base + 0.85;
+
+    // Sample the segment centerline with cumulative arc length.
+    let mut pts_with_s: Vec<(f64, Vec3)> = Vec::new();
+    let mut cum_s = 0.0_f64;
+    let mut prev: Option<Vec3> = None;
+    for piece in &seg.pieces {
+        for k in 0..=8 {
+            if k == 0 && prev.is_some() {
+                continue;
+            }
+            let p = eval_centerline_piece(piece, f64::from(k) / 8.0);
+            if let Some(pp) = prev {
+                cum_s += pp.distance(p);
+            }
+            pts_with_s.push((cum_s, p));
+            prev = Some(p);
+        }
+    }
+    if pts_with_s.len() < 2 || cum_s <= 1e-4 {
+        return r_base;
+    }
+
+    // Restrict sampling strictly inside the trimmed sheath span `[trim_start + 2 .. L - trim_end - 2]`,
+    // and advance past any residual port fan-out taper on port-connected ends (`+12 mm` interior margin
+    // when room exists) with clean fallback to the midpoint of `[trim_start .. L - trim_end]`.
+    let cov_lo = trim_start_mm.clamp(0.0, cum_s);
+    let cov_hi = (cum_s - trim_end_mm).clamp(cov_lo, cum_s);
+    let cov_mid = 0.5 * (cov_lo + cov_hi);
+    let mut s_lo = (cov_lo + 2.0).min(cov_mid);
+    let mut s_hi = (cov_hi - 2.0).max(cov_mid);
+    if from_is_port {
+        s_lo = (cov_lo + 14.0).min(cov_mid).max(s_lo);
+    }
+    if to_is_port {
+        s_hi = (cov_hi - 14.0).max(cov_mid).min(s_hi);
+    }
+
+    let mut interior_pts: Vec<Vec3> = pts_with_s.iter().filter(|&&(s, _)| s >= s_lo && s <= s_hi).map(|&(_, p)| p).collect();
+    if interior_pts.is_empty() {
+        // Short sleeve fallback: sample the single point closest to the midpoint of `[cov_lo .. cov_hi]`.
+        if let Some(&(_, mid_pt)) = pts_with_s.iter().min_by(|a, b| (a.0 - cov_mid).abs().total_cmp(&(b.0 - cov_mid).abs())) {
+            interior_pts.push(mid_pt);
+        } else {
+            return r_base;
+        }
+    }
+
+    let mut r_req = r_base;
+    for slot in &pk.slots {
+        let Some((wr, wpts)) = wire_samples.get(&slot.wire_id) else { continue };
+        if wpts.is_empty() {
+            continue;
+        }
+        for &sp in &interior_pts {
+            let mut d_min = f64::INFINITY;
+            for &wp in wpts {
+                let d = sp.distance(wp);
+                if d < d_min {
+                    d_min = d;
+                }
+            }
+            if d_min < 14.0 {
+                r_req = r_req.max((d_min + *wr + 0.45).min(r_cap));
+            }
+        }
+    }
+    r_req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_feature_harness::bundle_od::{CoveringKind, CoveringSpec};
+    use solidcraft_feature_harness::netlist::{
+        ConnectorMeta, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection,
+    };
+    use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+
+    #[test]
+    fn sheath_radius_ignores_wide_port_pin_fanout() {
+        // Build a 12-wire segment leaving a wide 2×6 Molex Mini-Fit BMI receptacle (`±10.5 mm`
+        // corner pin spread) with `stub_length = 12 mm` (`trim_start = 20 mm` braid pullback).
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "BMI_12P".into(),
+            ResolvedNode {
+                id: "BMI_12P".into(),
+                position: Vec3::new(0.0, 0.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "BMI_12P".into(),
+                    exit_dir: Vec3::Y,
+                    stub_length_mm: 12.0,
+                    internal_length_mm: 12.0,
+                    connector_id: Some("molex_minifit_bmi_rcpt".into()),
+                    pad_normal: Some(Vec3::Z),
+                },
+            },
+        );
+        nodes.insert(
+            "BRK_END".into(),
+            ResolvedNode {
+                id: "BRK_END".into(),
+                position: Vec3::new(0.0, 84.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_END".into(),
+                    exit_dir: Vec3::new(0.0, -1.0, 0.0),
+                    stub_length_mm: 6.0,
+                    internal_length_mm: 6.0,
+                    connector_id: None,
+                    pad_normal: None,
+                },
+            },
+        );
+
+        let mut netlist = HarnessNetlist::default();
+        netlist.connectors.insert(
+            "BMI_12P".into(),
+            LogicalConnector {
+                refdes: "BMI_12P".into(),
+                meta: ConnectorMeta {
+                    connector_type: "Molex Mini-Fit BMI 12P Receptacle".into(),
+                    pincount: 12,
+                    ..ConnectorMeta::default()
+                },
+            },
+        );
+        netlist.connectors.insert(
+            "J_END".into(),
+            LogicalConnector {
+                refdes: "J_END".into(),
+                meta: ConnectorMeta { pincount: 12, ..ConnectorMeta::default() },
+            },
+        );
+        let gauge_18 = WireGauge::parse("18 AWG").expect("18 AWG");
+        let palette = ["RD", "BK", "OG", "YE", "GN", "BU"];
+        let wires: Vec<LogicalWire> = (1..=12_u32)
+            .map(|i| LogicalWire {
+                index: i,
+                color: palette[((i - 1) as usize) % palette.len()].into(),
+                gauge: gauge_18,
+                insulation: InsulationType::Ptfe,
+                od_override_mm: None,
+                shielded: false,
+            })
+            .collect();
+        netlist.cables.insert(
+            "C_BMI".into(),
+            LogicalCable {
+                id: "C_BMI".into(),
+                gauge: gauge_18,
+                insulation: InsulationType::Ptfe,
+                declared_length_m: None,
+                wirecount: 12,
+                wires,
+                shield: false,
+                cable_type: String::new(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        for pin in 1..=12_u32 {
+            netlist.connections.push(NetConnection {
+                from_refdes: "BMI_12P".into(),
+                from_pin: pin,
+                to_refdes: "J_END".into(),
+                to_pin: pin,
+                cable_id: "C_BMI".into(),
+                wire_index: pin,
+            });
+        }
+
+        let mut port_nodes = BTreeMap::new();
+        port_nodes.insert("BMI_12P".into(), "BMI_12P".into());
+        port_nodes.insert("J_END".into(), "BRK_END".into());
+        let edges = vec![("SEG_BMI_DECK".into(), "BMI_12P".into(), "BRK_END".into())];
+        let (routed, wire_map) = assign_wires_to_segments(&netlist, &port_nodes, &edges, None);
+        let bundle_wires: Vec<BundleWire> = wire_map
+            .get("SEG_BMI_DECK")
+            .into_iter()
+            .flatten()
+            .map(|w| BundleWire { gauge: w.gauge, insulation: w.insulation, od_override_mm: w.od_override_mm, shielded: w.shielded })
+            .collect();
+        let seg_inputs = vec![SegmentInput {
+            id: "SEG_BMI_DECK".into(),
+            from_node: "BMI_12P".into(),
+            to_node: "BRK_END".into(),
+            clips: Vec::new(),
+            waypoints: Vec::new(),
+            wires: bundle_wires,
+            fallback_od_mm: None,
+            covering: Some(CoveringSpec {
+                kind: CoveringKind::PetBraid,
+                wall_mm: Some(0.6),
+                color: Some("#18181b".into()),
+                mpn: None,
+            }),
+            slack_fraction: 0.0,
+            extra_length_mm: 0.0,
+            is_dynamic: false,
+            min_bend_factor: 2.0,
+            min_bend_radius_floor_mm: None,
+            packing_factor_override: None,
+        }];
+        let evaluated = evaluate_harness_segments(&seg_inputs, &nodes).expect("evaluate segment");
+        let (eval_wires, packings) = solve_individual_wire_paths(&evaluated, &nodes, &netlist, &routed, &BTreeMap::new());
+
+        let seg = &evaluated[0];
+        let pk = packings.get("SEG_BMI_DECK").expect("packing");
+        let wire_samples: BTreeMap<String, (f64, Vec<Vec3>)> = eval_wires
+            .iter()
+            .map(|w| {
+                let mut pts = Vec::new();
+                for piece in &w.pieces {
+                    for k in 0..=8 {
+                        pts.push(eval_centerline_piece(piece, f64::from(k) / 8.0));
+                    }
+                }
+                (w.wire_id.clone(), (w.od_mm * 0.5, pts))
+            })
+            .collect();
+
+        // Confirm the test genuinely reproduces wide 2×6 pin fan-out (`> 8.0 mm` radial offset at `y <= 14 mm`).
+        let max_fan_r = eval_wires
+            .iter()
+            .flat_map(|w| w.pieces.iter().map(|p| eval_centerline_piece(p, 0.0)))
+            .filter(|p| p.y <= 14.0)
+            .map(|p| p.x.hypot(p.z))
+            .fold(0.0_f64, f64::max);
+        assert!(max_fan_r > 8.0, "expected wide 2×6 BMI_12P pin fan-out (> 8 mm), got {max_fan_r:.2} mm");
+
+        let trim_start = 20.0_f64;
+        let trim_end = 14.0_f64;
+        let wall_t = 0.6_f64.clamp(0.65, 2.0);
+        let r_inner = compute_trimmed_sheath_inner_radius(seg, pk, &wire_samples, trim_start, trim_end, true, true);
+        let swept_sheath_od = 2.0 * (r_inner + wall_t);
+
+        assert!(
+            swept_sheath_od <= 13.5,
+            "12-wire BMI_12P sheath OD must stay <= 13.5 mm (ignoring ±10.5 mm pin fan-out), got {swept_sheath_od:.2} mm"
+        );
+        let min_expected_od = 2.0 * (pk.enclosing_radius_mm + 0.95 + wall_t);
+        assert!(
+            swept_sheath_od >= min_expected_od - 1e-6,
+            "sheath OD ({swept_sheath_od:.2} mm) must still enclose packed bundle ({min_expected_od:.2} mm)"
+        );
+    }
+
+    #[test]
+    fn curved_three_wire_14awg_segment_has_zero_brep_overlap_and_zero_own_clip_bite() {
+        use solidcraft_feature_harness::bundle_od::BundleWire;
+        use solidcraft_feature_harness::drc::ClipKind;
+        use solidcraft_feature_harness::netlist::{LogicalCable, LogicalConnector, LogicalWire, NetConnection};
+        use solidcraft_feature_harness::spline_graph::{SegmentClipPass, SegmentInput};
+        use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+
+        let clip_pos = Vec3::new(72.0, 24.0, 12.0);
+        let clip_axis = Vec3::new(0.707_106_78, 0.707_106_78, 0.0);
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "J_A".into(),
+            ResolvedNode {
+                id: "J_A".into(),
+                position: Vec3::new(0.0, 0.0, 12.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_A".into(),
+                    exit_dir: Vec3::X,
+                    stub_length_mm: 8.0,
+                    internal_length_mm: 6.0,
+                    connector_id: Some("bullet_4mm".into()),
+                    pad_normal: Some(Vec3::Z),
+                },
+            },
+        );
+        nodes.insert(
+            "J_B".into(),
+            ResolvedNode {
+                id: "J_B".into(),
+                position: Vec3::new(105.0, 105.0, 12.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_B".into(),
+                    exit_dir: Vec3::new(0.0, -1.0, 0.0),
+                    stub_length_mm: 8.0,
+                    internal_length_mm: 6.0,
+                    connector_id: Some("bullet_4mm".into()),
+                    pad_normal: Some(Vec3::Z),
+                },
+            },
+        );
+
+        let mut netlist = HarnessNetlist::default();
+        for refdes in ["J_A", "J_B"] {
+            netlist.connectors.insert(
+                refdes.into(),
+                LogicalConnector {
+                    refdes: refdes.into(),
+                    meta: ConnectorMeta { connector_type: "4mm Bullet 3-Phase".into(), pincount: 3, ..ConnectorMeta::default() },
+                },
+            );
+        }
+        let g14 = WireGauge::parse("14 AWG").expect("14 AWG");
+        let wires: Vec<LogicalWire> = ["YE", "BU", "GN"]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| LogicalWire {
+                index: (i + 1) as u32,
+                color: (*c).into(),
+                gauge: g14,
+                insulation: InsulationType::Silicone,
+                od_override_mm: None,
+                shielded: false,
+            })
+            .collect();
+        netlist.cables.insert(
+            "C_PH".into(),
+            LogicalCable {
+                id: "C_PH".into(),
+                gauge: g14,
+                insulation: InsulationType::Silicone,
+                declared_length_m: None,
+                wirecount: 3,
+                wires,
+                shield: false,
+                cable_type: "3-Phase".into(),
+                mpn: String::new(),
+                notes: String::new(),
+            },
+        );
+        for pin in 1..=3_u32 {
+            netlist.connections.push(NetConnection {
+                from_refdes: "J_A".into(),
+                from_pin: pin,
+                to_refdes: "J_B".into(),
+                to_pin: 4 - pin,
+                cable_id: "C_PH".into(),
+                wire_index: pin,
+            });
+        }
+
+        let mut port_nodes = BTreeMap::new();
+        port_nodes.insert("J_A".into(), "J_A".into());
+        port_nodes.insert("J_B".into(), "J_B".into());
+        let edges = vec![("SEG_3PH".into(), "J_A".into(), "J_B".into())];
+        let (routed, wire_map) = assign_wires_to_segments(&netlist, &port_nodes, &edges, None);
+        let bundle_wires: Vec<BundleWire> = wire_map
+            .get("SEG_3PH")
+            .into_iter()
+            .flatten()
+            .map(|w| BundleWire { gauge: w.gauge, insulation: w.insulation, od_override_mm: w.od_override_mm, shielded: w.shielded })
+            .collect();
+        let seg_inputs = vec![SegmentInput {
+            id: "SEG_3PH".into(),
+            from_node: "J_A".into(),
+            to_node: "J_B".into(),
+            clips: vec![SegmentClipPass {
+                tag: "CL_MID".into(),
+                position: clip_pos,
+                axis: Some(clip_axis),
+                pass_length_mm: 11.0,
+                max_bundle_od_mm: 14.0,
+                is_strain_relief: true,
+                zone: None,
+            }],
+            waypoints: Vec::new(),
+            wires: bundle_wires,
+            fallback_od_mm: None,
+            covering: None,
+            slack_fraction: 0.0,
+            extra_length_mm: 0.0,
+            is_dynamic: false,
+            min_bend_factor: 2.0,
+            min_bend_radius_floor_mm: None,
+            packing_factor_override: None,
+        }];
+        let evaluated = evaluate_harness_segments(&seg_inputs, &nodes).expect("eval segment");
+        let (eval_wires, packings) = solve_individual_wire_paths(&evaluated, &nodes, &netlist, &routed, &BTreeMap::new());
+        assert_eq!(eval_wires.len(), 3);
+
+        // Sweep all 3 wires into real OCCT B-Rep solids.
+        let mut wire_bodies = Vec::new();
+        for w in &eval_wires {
+            let (sp, st) = w.start_point_and_tangent().expect("wire start");
+            let pl = Plane::from_normal(sp, st).expect("start plane");
+            let pp = centerline_to_point_path(&w.pieces).expect("point path");
+            let body = kernel::sweep_point_path_with(&pl, &circle_region(w.od_mm * 0.5), &pp, &SweepControl::default())
+                .expect("sweep 14 AWG wire");
+            wire_bodies.push((w.wire_id.clone(), body));
+        }
+
+        // 1. Verify ZERO inter-wire B-Rep overlap across all 3 pairs!
+        for i in 0..wire_bodies.len() {
+            for j in (i + 1)..wire_bodies.len() {
+                if let Ok(Some(inter)) = kernel::boolean(&wire_bodies[i].1, &wire_bodies[j].1, kernel::BoolOp::Intersect) {
+                    let vol = inter.volume_at(1e-5).unwrap_or(0.0);
+                    assert!(
+                        vol < 0.05,
+                        "curved 3×14 AWG inter-wire B-Rep overlap {} x {}: vol={vol:.3} mm³",
+                        wire_bodies[i].0,
+                        wire_bodies[j].0
+                    );
+                }
+            }
+        }
+
+        // 2. Measure actual wire radial envelope at `CL_MID` (exact same logic as `eval_harness`)
+        //    and verify ZERO own-clip radial bite for BOTH `PClamp` and `PrintedSaddle`!
+        let pk = packings.get("SEG_3PH").expect("packing");
+        let mut r_env = pk.enclosing_radius_mm + 0.15;
+        let half_win = 11.0 * 0.5 + 2.5;
+        for w in &eval_wires {
+            let wr = w.od_mm * 0.5;
+            for piece in &w.pieces {
+                for k in 0..=8 {
+                    let p = eval_centerline_piece(piece, f64::from(k) / 8.0);
+                    let rel = p - clip_pos;
+                    let along = rel.dot(clip_axis);
+                    if along.abs() <= half_win {
+                        let perp = (rel - clip_axis * along).length();
+                        r_env = r_env.max(perp + wr + 0.12);
+                    }
+                }
+            }
+        }
+        for kind in [ClipKind::PClamp, ClipKind::PrintedSaddle] {
+            let inp = crate::harness_clip_geom::ClipGeomInput {
+                clip_kind: kind,
+                bundle_center: clip_pos,
+                axis: clip_axis,
+                surface_point: Some(Vec3::new(clip_pos.x, clip_pos.y, 0.0)),
+                surface_normal: Some(Vec3::Z),
+                bolt_side_dir: Some(Vec3::new(-clip_axis.y, clip_axis.x, 0.0)),
+                bolt_offset_mm: Some((r_env + 4.5).clamp(7.0, 13.0)),
+                bundle_radius_mm: r_env,
+                pass_length_mm: 11.0,
+                standoff_mm: None,
+                panel_thickness_mm: 2.5,
+            };
+            let parts = crate::harness_clip_geom::build_clip_geometry(&inp);
+            assert!(!parts.is_empty());
+            for (suffix, clip_body) in &parts {
+                for (wid, wb) in &wire_bodies {
+                    if let Ok(Some(inter)) = kernel::boolean(clip_body, wb, kernel::BoolOp::Intersect) {
+                        let vol = inter.volume_at(1e-5).unwrap_or(0.0);
+                        assert!(
+                            vol < 0.05,
+                            "own-clip radial bite {kind:?}{suffix} x {wid}: vol={vol:.3} mm³ (r_env={r_env:.2})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

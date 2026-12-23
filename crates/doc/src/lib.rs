@@ -62,6 +62,7 @@ pub mod gpu_plan;
 pub mod gusset;
 pub mod hardware_catalog;
 pub mod harness;
+mod harness_clip_geom;
 mod history_names;
 pub mod hole_reference;
 pub mod ids;

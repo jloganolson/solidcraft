@@ -2,15 +2,31 @@
   "benchmark": "HarnessBench-25",
   "version": "1.0.0",
   "target": "reference",
-  "cli": "/home/logan-olson/.local/bin/solidcraft-cli",
+  "cli": "/home/logan-olson/thirdparty/solidcraft/target/release/solidcraft-cli",
   "summary": {
     "passed": 25,
     "total": 25,
     "pass_rate_pct": 100.0,
     "total_drc_violations": 0,
-    "mean_length_efficiency": 1.0,
-    "mean_latency_s": 4.054,
-    "wall_time_s": 21.443,
+    "total_all_pairs_brep_collisions": 0,
+    "total_restraints": 107,
+    "total_bolted_p_clamps": 36,
+    "clip_kind_totals": {
+      "p_clamp": 36,
+      "printed_saddle": 0,
+      "fir_tree": 66,
+      "zip_tie_bridge": 0,
+      "grommet": 5
+    },
+    "total_restraint_advisories": 0,
+    "total_restraint_misclassifications": 0,
+    "total_port_strain_advisories": 7,
+    "total_vibration_sag_advisories": 3,
+    "max_bump_sag_3g_mm": 11.254,
+    "min_natural_freq_hz": 9.17,
+    "mean_length_efficiency": 0.9987,
+    "mean_latency_s": 22.64,
+    "wall_time_s": 138.852,
     "by_tier": {
       "1": {
         "tier_name": "Atomic Fundamentals",
@@ -77,7 +93,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -85,6 +105,23 @@
         "routed_wires": 4,
         "port_count": 2,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 2,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 1.02,
+        "min_natural_freq_hz": 30.45,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 1,
         "mounting_holes": 2,
         "total_wire_length_mm": 928.51,
@@ -99,7 +136,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.618
+      "eval_latency_s": 19.956
     },
     {
       "id": "02_min_bend_radius",
@@ -128,7 +165,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -136,6 +177,23 @@
         "routed_wires": 2,
         "port_count": 2,
         "clip_count": 3,
+        "total_restraints": 3,
+        "bolted_p_clamps": 3,
+        "clip_kind_breakdown": {
+          "p_clamp": 3,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.085,
+        "min_natural_freq_hz": 105.49,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 1,
         "mounting_holes": 3,
         "total_wire_length_mm": 510.79,
@@ -150,7 +208,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.035
+      "eval_latency_s": 19.847
     },
     {
       "id": "03_connector_fanout",
@@ -179,7 +237,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -187,6 +249,23 @@
         "routed_wires": 6,
         "port_count": 4,
         "clip_count": 5,
+        "total_restraints": 5,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 5,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.751,
+        "min_natural_freq_hz": 35.48,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 4,
         "mounting_holes": 5,
         "total_wire_length_mm": 1452.07,
@@ -201,7 +280,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.845
+      "eval_latency_s": 21.965
     },
     {
       "id": "04_twisted_diff_pair",
@@ -230,7 +309,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -238,6 +321,23 @@
         "routed_wires": 5,
         "port_count": 4,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 4,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.447,
+        "min_natural_freq_hz": 45.97,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 2,
         "mounting_holes": 4,
         "total_wire_length_mm": 970.0,
@@ -252,7 +352,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 1.987
+      "eval_latency_s": 2.208
     },
     {
       "id": "05_keepout_zone_routing",
@@ -281,7 +381,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -289,6 +393,23 @@
         "routed_wires": 4,
         "port_count": 4,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 4,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.832,
+        "min_natural_freq_hz": 33.71,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 2,
         "mounting_holes": 4,
         "total_wire_length_mm": 1015.67,
@@ -303,7 +424,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.961
+      "eval_latency_s": 34.871
     },
     {
       "id": "06_ring_lug_orientation",
@@ -332,7 +453,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -340,6 +465,23 @@
         "routed_wires": 4,
         "port_count": 5,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 5,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.464,
+        "min_natural_freq_hz": 45.13,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 7,
         "mounting_holes": 2,
         "total_wire_length_mm": 737.05,
@@ -354,7 +496,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 1.952
+      "eval_latency_s": 1.403
     },
     {
       "id": "07_bulkhead_grommet_pass",
@@ -383,7 +525,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -391,6 +537,23 @@
         "routed_wires": 4,
         "port_count": 2,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 1,
+          "zip_tie_bridge": 0,
+          "grommet": 1
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.959,
+        "min_natural_freq_hz": 31.41,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 1,
         "mounting_holes": 2,
         "total_wire_length_mm": 816.0,
@@ -399,13 +562,13 @@
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 6.93,
         "total_harness_mass_g": 9.74,
-        "nailboard_bytes": 671342,
+        "nailboard_bytes": 666103,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 1.824
+      "eval_latency_s": 1.292
     },
     {
       "id": "08_flush_pclamp_rules",
@@ -434,7 +597,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -442,6 +609,23 @@
         "routed_wires": 2,
         "port_count": 2,
         "clip_count": 3,
+        "total_restraints": 3,
+        "bolted_p_clamps": 3,
+        "clip_kind_breakdown": {
+          "p_clamp": 3,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.307,
+        "min_natural_freq_hz": 55.54,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 1,
         "mounting_holes": 3,
         "total_wire_length_mm": 760.0,
@@ -456,7 +640,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 1.413
+      "eval_latency_s": 1.352
     },
     {
       "id": "09_power_signal_emi",
@@ -485,7 +669,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -493,6 +681,23 @@
         "routed_wires": 4,
         "port_count": 4,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 2,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 2.095,
+        "min_natural_freq_hz": 21.25,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 2,
         "mounting_holes": 4,
         "total_wire_length_mm": 800.0,
@@ -500,14 +705,14 @@
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 22.52,
-        "total_harness_mass_g": 31.92,
-        "nailboard_bytes": 798759,
+        "total_harness_mass_g": 35.27,
+        "nailboard_bytes": 794862,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 2.009
+      "eval_latency_s": 2.172
     },
     {
       "id": "10_terminal_plating_parity",
@@ -536,7 +741,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -544,6 +753,23 @@
         "routed_wires": 12,
         "port_count": 8,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 2,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.141,
+        "min_natural_freq_hz": 81.95,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 4,
         "mounting_holes": 4,
         "total_wire_length_mm": 1236.0,
@@ -551,14 +777,14 @@
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 23.09,
-        "total_harness_mass_g": 33.19,
-        "nailboard_bytes": 1154027,
+        "total_harness_mass_g": 36.15,
+        "nailboard_bytes": 1149884,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 2.222
+      "eval_latency_s": 2.769
     },
     {
       "id": "11_manhattan_cabinet_raceway",
@@ -587,7 +813,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -595,6 +825,23 @@
         "routed_wires": 8,
         "port_count": 7,
         "clip_count": 7,
+        "total_restraints": 7,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 7,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 1.11,
+        "min_natural_freq_hz": 29.19,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 10,
         "mounting_holes": 7,
         "total_wire_length_mm": 2155.64,
@@ -602,14 +849,14 @@
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 20.43,
-        "total_harness_mass_g": 35.55,
-        "nailboard_bytes": 1156992,
-        "nailboard_collisions_resolved": 3,
+        "total_harness_mass_g": 33.98,
+        "nailboard_bytes": 1152827,
+        "nailboard_collisions_resolved": 4,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 8.076
+      "eval_latency_s": 41.569
     },
     {
       "id": "12_tight_battery_controller_bay",
@@ -638,7 +885,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -646,6 +897,23 @@
         "routed_wires": 7,
         "port_count": 8,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 2,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.097,
+        "min_natural_freq_hz": 98.97,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 6,
         "mounting_holes": 4,
         "total_wire_length_mm": 941.78,
@@ -660,7 +928,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 4.955
+      "eval_latency_s": 32.073
     },
     {
       "id": "13_mixed_pcb_breakout",
@@ -689,7 +957,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -697,6 +969,23 @@
         "routed_wires": 12,
         "port_count": 9,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 1,
+        "clip_kind_breakdown": {
+          "p_clamp": 1,
+          "printed_saddle": 0,
+          "fir_tree": 3,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.535,
+        "min_natural_freq_hz": 42.05,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 9,
         "mounting_holes": 4,
         "total_wire_length_mm": 1420.3,
@@ -704,14 +993,14 @@
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 19.63,
-        "total_harness_mass_g": 31.63,
-        "nailboard_bytes": 1248739,
+        "total_harness_mass_g": 30.59,
+        "nailboard_bytes": 1254806,
         "nailboard_collisions_resolved": 1,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 5.941
+      "eval_latency_s": 31.222
     },
     {
       "id": "14_inline_fuse_service_slack",
@@ -740,7 +1029,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -748,21 +1041,38 @@
         "routed_wires": 5,
         "port_count": 6,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.357,
+        "min_natural_freq_hz": 51.48,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 5,
         "mounting_holes": 2,
-        "total_wire_length_mm": 838.66,
-        "length_efficiency_vs_ref": 1.0,
+        "total_wire_length_mm": 839.95,
+        "length_efficiency_vs_ref": 0.9985,
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 21.62,
         "total_harness_mass_g": 33.43,
-        "nailboard_bytes": 919549,
+        "nailboard_bytes": 919125,
         "nailboard_collisions_resolved": 2,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 4.507
+      "eval_latency_s": 48.431
     },
     {
       "id": "15_mixed_cots_and_loom",
@@ -791,7 +1101,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -799,6 +1113,23 @@
         "routed_wires": 8,
         "port_count": 6,
         "clip_count": 6,
+        "total_restraints": 6,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 4,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.301,
+        "min_natural_freq_hz": 56.02,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 3,
         "mounting_holes": 6,
         "total_wire_length_mm": 1296.0,
@@ -813,7 +1144,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 2.477
+      "eval_latency_s": 3.364
     },
     {
       "id": "16_hinged_panel_z_knee",
@@ -842,7 +1173,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 4,
@@ -850,21 +1185,38 @@
         "routed_wires": 4,
         "port_count": 2,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 3.406,
+        "min_natural_freq_hz": 16.66,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 3,
         "mounting_holes": 2,
-        "total_wire_length_mm": 839.33,
-        "length_efficiency_vs_ref": 1.0,
+        "total_wire_length_mm": 835.65,
+        "length_efficiency_vs_ref": 1.0044,
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
-        "total_copper_mass_g": 2.86,
-        "total_harness_mass_g": 5.37,
-        "nailboard_bytes": 718037,
+        "total_copper_mass_g": 2.8,
+        "total_harness_mass_g": 5.27,
+        "nailboard_bytes": 716643,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
-        "dynamic_max_delta_l_pct": 0.0
+        "dynamic_max_delta_l_pct": 0.149
       },
-      "eval_latency_s": 7.353
+      "eval_latency_s": 10.005
     },
     {
       "id": "17_sliding_service_loop",
@@ -893,7 +1245,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 5,
@@ -901,21 +1257,38 @@
         "routed_wires": 4,
         "port_count": 2,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.039,
+        "min_natural_freq_hz": 155.95,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 3,
         "mounting_holes": 2,
-        "total_wire_length_mm": 609.41,
-        "length_efficiency_vs_ref": 1.0,
+        "total_wire_length_mm": 614.44,
+        "length_efficiency_vs_ref": 0.9918,
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
-        "total_copper_mass_g": 2.57,
-        "total_harness_mass_g": 5.57,
-        "nailboard_bytes": 723605,
+        "total_copper_mass_g": 2.63,
+        "total_harness_mass_g": 5.71,
+        "nailboard_bytes": 724863,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 5.821
+      "eval_latency_s": 36.718
     },
     {
       "id": "18_rotary_joint_passthrough",
@@ -944,7 +1317,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 6,
@@ -952,6 +1329,23 @@
         "routed_wires": 4,
         "port_count": 2,
         "clip_count": 2,
+        "total_restraints": 2,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 1.172,
+        "min_natural_freq_hz": 28.4,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 3,
         "mounting_holes": 2,
         "total_wire_length_mm": 620.74,
@@ -966,7 +1360,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 6.972
+      "eval_latency_s": 8.736
     },
     {
       "id": "19_dense_multiclamp_corridor",
@@ -995,7 +1389,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1003,6 +1401,23 @@
         "routed_wires": 8,
         "port_count": 8,
         "clip_count": 6,
+        "total_restraints": 6,
+        "bolted_p_clamps": 3,
+        "clip_kind_breakdown": {
+          "p_clamp": 3,
+          "printed_saddle": 0,
+          "fir_tree": 3,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 2.297,
+        "min_natural_freq_hz": 20.29,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 10,
         "mounting_holes": 6,
         "total_wire_length_mm": 2269.03,
@@ -1017,7 +1432,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.186
+      "eval_latency_s": 3.494
     },
     {
       "id": "20_multiplane_step_emi_barrier",
@@ -1046,7 +1461,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1054,21 +1473,38 @@
         "routed_wires": 6,
         "port_count": 6,
         "clip_count": 6,
+        "total_restraints": 6,
+        "bolted_p_clamps": 1,
+        "clip_kind_breakdown": {
+          "p_clamp": 1,
+          "printed_saddle": 0,
+          "fir_tree": 3,
+          "zip_tie_bridge": 0,
+          "grommet": 2
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.523,
+        "min_natural_freq_hz": 42.51,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 3,
         "mounting_holes": 6,
-        "total_wire_length_mm": 964.89,
-        "length_efficiency_vs_ref": 1.0,
+        "total_wire_length_mm": 990.32,
+        "length_efficiency_vs_ref": 0.9743,
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
-        "total_copper_mass_g": 14.43,
-        "total_harness_mass_g": 27.64,
-        "nailboard_bytes": 925234,
+        "total_copper_mass_g": 14.54,
+        "total_harness_mass_g": 27.98,
+        "nailboard_bytes": 924952,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.207
+      "eval_latency_s": 23.958
     },
     {
       "id": "21_adversarial_repair",
@@ -1097,7 +1533,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1105,21 +1545,38 @@
         "routed_wires": 10,
         "port_count": 10,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 2,
+        "clip_kind_breakdown": {
+          "p_clamp": 2,
+          "printed_saddle": 0,
+          "fir_tree": 2,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 1,
+        "vibration_sag_advisories_count": 1,
+        "max_bump_sag_3g_mm": 11.254,
+        "min_natural_freq_hz": 9.17,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 5,
         "mounting_holes": 4,
-        "total_wire_length_mm": 1366.16,
-        "length_efficiency_vs_ref": 1.0,
+        "total_wire_length_mm": 1366.91,
+        "length_efficiency_vs_ref": 0.9995,
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 19.48,
         "total_harness_mass_g": 32.39,
-        "nailboard_bytes": 1159334,
+        "nailboard_bytes": 1154322,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 3.529
+      "eval_latency_s": 58.758
     },
     {
       "id": "22_rover_power_control_12cable",
@@ -1148,7 +1605,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1156,21 +1617,38 @@
         "routed_wires": 24,
         "port_count": 27,
         "clip_count": 11,
+        "total_restraints": 11,
+        "bolted_p_clamps": 4,
+        "clip_kind_breakdown": {
+          "p_clamp": 4,
+          "printed_saddle": 0,
+          "fir_tree": 7,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 1,
+        "vibration_sag_advisories_count": 2,
+        "max_bump_sag_3g_mm": 6.033,
+        "min_natural_freq_hz": 12.52,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 18,
         "mounting_holes": 11,
-        "total_wire_length_mm": 3340.54,
-        "length_efficiency_vs_ref": 1.0,
-        "min_bend_factor": 3.0,
+        "total_wire_length_mm": 3345.31,
+        "length_efficiency_vs_ref": 0.9986,
+        "min_bend_factor": 2.5,
         "clip_economy_vs_ref": 1.0,
-        "total_copper_mass_g": 61.73,
-        "total_harness_mass_g": 96.87,
-        "nailboard_bytes": 2424019,
+        "total_copper_mass_g": 61.92,
+        "total_harness_mass_g": 94.95,
+        "nailboard_bytes": 2405439,
         "nailboard_collisions_resolved": 3,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 9.519
+      "eval_latency_s": 92.413
     },
     {
       "id": "23_avionics_gimbal_bay_15cable",
@@ -1199,7 +1677,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1207,21 +1689,38 @@
         "routed_wires": 32,
         "port_count": 30,
         "clip_count": 9,
+        "total_restraints": 9,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 9,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 4.044,
+        "min_natural_freq_hz": 15.29,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 15,
         "mounting_holes": 9,
         "total_wire_length_mm": 2843.65,
         "length_efficiency_vs_ref": 1.0,
-        "min_bend_factor": 3.0,
+        "min_bend_factor": 2.5,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 25.93,
-        "total_harness_mass_g": 42.49,
-        "nailboard_bytes": 2717806,
+        "total_harness_mass_g": 42.94,
+        "nailboard_bytes": 2696730,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 5.96
+      "eval_latency_s": 44.755
     },
     {
       "id": "24_wireviz_roundtrip",
@@ -1250,7 +1749,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1258,6 +1761,23 @@
         "routed_wires": 10,
         "port_count": 6,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 0,
+        "clip_kind_breakdown": {
+          "p_clamp": 0,
+          "printed_saddle": 0,
+          "fir_tree": 4,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.907,
+        "min_natural_freq_hz": 32.29,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 3,
         "mounting_holes": 4,
         "total_wire_length_mm": 1236.0,
@@ -1266,13 +1786,13 @@
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 7.0,
         "total_harness_mass_g": 14.22,
-        "nailboard_bytes": 964474,
+        "nailboard_bytes": 954850,
         "nailboard_collisions_resolved": 0,
         "build_guide_bytes": 0,
         "wireviz_synced": true,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 1.44
+      "eval_latency_s": 2.972
     },
     {
       "id": "25_end_to_end_mfg_package",
@@ -1301,7 +1821,11 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
       "drc_total_violations": 0,
       "poses_checked": 1,
@@ -1309,21 +1833,38 @@
         "routed_wires": 14,
         "port_count": 12,
         "clip_count": 5,
+        "total_restraints": 5,
+        "bolted_p_clamps": 1,
+        "clip_kind_breakdown": {
+          "p_clamp": 1,
+          "printed_saddle": 0,
+          "fir_tree": 2,
+          "zip_tie_bridge": 0,
+          "grommet": 2
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 0,
+        "vibration_sag_advisories_count": 0,
+        "max_bump_sag_3g_mm": 0.312,
+        "min_natural_freq_hz": 55.09,
+        "all_pairs_brep_collisions": 0,
+        "brep_collision_counts": {},
         "segment_count": 6,
         "mounting_holes": 5,
-        "total_wire_length_mm": 976.14,
-        "length_efficiency_vs_ref": 1.0,
+        "total_wire_length_mm": 975.97,
+        "length_efficiency_vs_ref": 1.0002,
         "min_bend_factor": 4.0,
         "clip_economy_vs_ref": 1.0,
         "total_copper_mass_g": 16.81,
-        "total_harness_mass_g": 26.84,
-        "nailboard_bytes": 1385413,
+        "total_harness_mass_g": 27.34,
+        "nailboard_bytes": 1377034,
         "nailboard_collisions_resolved": 0,
-        "build_guide_bytes": 40006,
+        "build_guide_bytes": 40685,
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 2.535
+      "eval_latency_s": 19.696
     }
   ]
 }

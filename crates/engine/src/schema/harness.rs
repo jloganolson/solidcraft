@@ -215,6 +215,12 @@ pub struct HarnessClipCreateParams {
     /// Optional zone label.
     #[serde(default)]
     pub zone: Option<String>,
+    /// Physical restraint hardware kind (`"p_clamp"` default | `"printed_saddle"` | `"fir_tree"` | `"zip_tie_bridge"` | `"grommet"`).
+    #[serde(default)]
+    pub clip_kind: Option<String>,
+    /// Optional explicit standoff height from mounting surface to clamp ear / base in mm.
+    #[serde(default)]
+    pub standoff_mm: Option<f64>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -247,6 +253,12 @@ pub struct HarnessClipEditParams {
     pub is_strain_relief: Option<bool>,
     #[serde(default)]
     pub zone: Option<String>,
+    /// Physical restraint hardware kind (`"p_clamp"` | `"printed_saddle"` | `"fir_tree"` | `"zip_tie_bridge"` | `"grommet"`).
+    #[serde(default)]
+    pub clip_kind: Option<String>,
+    /// Optional explicit standoff height from mounting surface to clamp ear / base in mm.
+    #[serde(default)]
+    pub standoff_mm: Option<f64>,
 }
 
 /// Parameters for `harness.clip.delete`.
@@ -269,6 +281,9 @@ pub struct HarnessClipResult {
     pub world_axis: Option<[f64; 3]>,
     pub max_bundle_od_mm: f64,
     pub is_strain_relief: bool,
+    pub clip_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standoff_mm: Option<f64>,
 }
 
 /// Parameters for `harness.route.create`.
@@ -472,18 +487,23 @@ pub struct HarnessClipsSuggestParams {
     /// Cluster nearby parallel candidate clamps on the same structural body within this distance (mm, default `28.0`) into one shared multi-wire clamp (`0.0` disables).
     #[serde(default)]
     pub merge_within_mm: Option<f64>,
+    /// Optional body names known to be 3D-printed plastic (suggests `printed_saddle` instead of bolted `p_clamp`; bodies starting with `P1S_` or containing `printed`/`comb` are also auto-detected).
+    #[serde(default)]
+    pub printed_bodies: Option<Vec<String>>,
     /// When true, create the suggested `HarnessClip` features and attach them to their segments automatically (default `false`).
     #[serde(default)]
     pub apply: Option<bool>,
 }
 
-/// One suggested structural P-clamp station returned by `harness.clips.suggest`.
+/// One suggested structural wire-restraint station returned by `harness.clips.suggest`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SuggestedClipStation {
     pub tag: String,
     pub segment_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_segments: Vec<String>,
+    pub clip_kind: String,
+    pub hole_diameter_mm: f64,
     pub reason: String,
     pub frame_body: String,
     pub clip_xyz_mm: [f64; 3],
@@ -727,6 +747,21 @@ pub struct HarnessCheckParams {
     /// Minimum center-to-center spacing between adjacent P-clamps on the same structural surface in mm (default `26.0`).
     #[serde(default)]
     pub min_clip_spacing_mm: Option<f64>,
+    /// Check inter-segment hairpin / back-fold turns (`> 104.5°`, `t_in · t_out < -0.25`) at shared junctions (default `true`).
+    #[serde(default)]
+    pub check_hairpin_junctions: Option<bool>,
+    /// Check breakout springback retention (`> 75°` P0 / `60°–75°` advisory) and port pull-out strain (default `true`).
+    #[serde(default)]
+    pub check_breakout_retention: Option<bool>,
+    /// Check Euler-Bernoulli `3 G` bump-shock deflection and natural frequency on static spans (default `true`).
+    #[serde(default)]
+    pub check_vibration_physics: Option<bool>,
+    /// Check swept `:sheath_*` outer radius against `effective_covered_radius_mm * 1.45 + 1.5 mm` (default `true`).
+    #[serde(default)]
+    pub check_sheath_inflation: Option<bool>,
+    /// Check bare individual wire-to-wire physical overlaps and shared-port / pin-swap crossovers (default `true`).
+    #[serde(default)]
+    pub check_wire_overlaps: Option<bool>,
 }
 
 /// Result of `harness.check`.
@@ -741,6 +776,8 @@ pub struct HarnessCheckResult {
     pub mate_violations: Vec<Value>,
     pub over_stretch_violations: Vec<Value>,
     pub clearance_hits: Vec<Value>,
+    pub all_pairs_brep_collisions: usize,
+    pub brep_collision_counts: std::collections::BTreeMap<String, usize>,
     pub port_exit_violations: Vec<Value>,
     pub unsupported_span_violations: Vec<Value>,
     pub clip_anchor_violations: Vec<Value>,
@@ -751,7 +788,18 @@ pub struct HarnessCheckResult {
     pub completeness_violations: Vec<Value>,
     pub wire_crossing_violations: Vec<Value>,
     pub clip_crowding_violations: Vec<Value>,
+    pub hairpin_junction_violations: Vec<Value>,
+    pub unrestrained_breakout_violations: Vec<Value>,
+    pub sheath_inflation_violations: Vec<Value>,
+    pub wire_overlap_violations: Vec<Value>,
+    pub port_strain_advisories: Vec<Value>,
+    pub vibration_sag_advisories: Vec<Value>,
+    pub max_bump_sag_3g_mm: f64,
+    pub min_natural_freq_hz: Option<f64>,
     pub mounting_holes: Vec<Value>,
+    pub bolted_p_clamps: usize,
+    pub clip_kind_counts: std::collections::BTreeMap<String, usize>,
+    pub restraint_advisories: Vec<Value>,
 }
 
 /// Parameters for `harness.bom`.

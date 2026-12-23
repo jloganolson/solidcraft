@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 pub use solidcraft_feature_harness::bundle_od::{CoveringKind, CoveringSpec};
+pub use solidcraft_feature_harness::drc::ClipKind;
 pub use solidcraft_feature_harness::netlist::{
     ConnectorMate, ConnectorMeta, ContactPlating, HarnessMetadata, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection,
     RoutedWire,
@@ -166,6 +167,12 @@ pub struct HarnessClipSpec {
     /// Optional routing zone label (e.g. `"Z_KNEE_FOLD_DYNAMIC"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
+    /// Physical restraint hardware category (defaults to `PClamp` for backwards compatibility).
+    #[serde(default)]
+    pub clip_kind: ClipKind,
+    /// Optional explicit standoff height from mounting surface to clamp ear / base (mm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standoff_mm: Option<f64>,
 }
 
 impl Walk for HarnessClipSpec {
@@ -627,6 +634,16 @@ pub struct EvaluatedHarnessClip {
     pub zone: Option<String>,
     /// Optional owning body name.
     pub owner_body: Option<String>,
+    /// Physical restraint hardware category.
+    pub clip_kind: ClipKind,
+    /// Evaluated normal offset from anchor surface to bundle centerline (mm).
+    pub normal_offset_mm: f64,
+    /// Optional explicit standoff height from mounting surface to clamp ear / base (mm).
+    pub standoff_mm: Option<f64>,
+    /// Optional resolved anchor face outward unit normal in world frame.
+    pub world_surface_normal: Option<Vec3>,
+    /// Optional resolved anchor face contact point in world frame (mm).
+    pub world_surface_point: Option<Vec3>,
 }
 
 /// Evaluated 3D harness route stored on [`crate::ModelState`].

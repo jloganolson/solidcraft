@@ -40,8 +40,8 @@ REPO_ROOT = BENCH_DIR.parent.parent
 CASES_DIR = BENCH_DIR / "cases"
 SMOKE_INDICES = {1, 6, 11, 16, 21}
 
-# All 17 array-typed DRC violation buckets emitted by `harness.check` (covering all 18 engine checks;
-# check #18 `standoff_too_small` is emitted inside `clip_anchor_violations`).
+# All 21 array-typed DRC violation buckets emitted by `harness.check` (covering all 24 engine checks;
+# `standoff_too_small`, `clip_footprint_overhang`, and `clip_axis_tilted` are emitted inside `clip_anchor_violations`).
 DRC_VIOLATION_KEYS = [
     "bend_violations",
     "clearance_hits",
@@ -60,7 +60,43 @@ DRC_VIOLATION_KEYS = [
     "dynamic_strain_violations",
     "over_stretch_violations",
     "wire_crossing_violations",
+    "hairpin_junction_violations",
+    "unrestrained_breakout_violations",
+    "sheath_inflation_violations",
+    "wire_overlap_violations",
 ]
+
+CLIP_KINDS = (
+    "p_clamp",
+    "printed_saddle",
+    "fir_tree",
+    "zip_tie_bridge",
+    "grommet",
+)
+
+
+def normalize_clip_kind(raw: Any) -> str:
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in CLIP_KINDS:
+            return val
+    return "p_clamp"
+
+
+def detect_restraint_misclassifications(clips_detail: list[dict[str, Any]]) -> list[str]:
+    """Flag explicit grommets or 3D-printed wall restraints misclassified as bolted M4 P-clamps."""
+    issues: list[str] = []
+    for c in clips_detail:
+        kind = normalize_clip_kind(c.get("clip_kind"))
+        tag = str(c.get("tag") or "")
+        body = str(c.get("body") or "")
+        if kind == "p_clamp":
+            if "grom" in tag.lower():
+                issues.append(f"grommet_classified_as_p_clamp:{tag}")
+            body_l = body.lower()
+            if body_l.startswith("p1s_") or "printed" in body_l or "3dp" in body_l:
+                issues.append(f"printed_wall_classified_as_p_clamp:{tag}@{body}")
+    return issues
 
 
 def resolve_cli(cli_arg: str | None) -> str:
@@ -135,6 +171,9 @@ def inspect_sc_metadata(sc_path: Path) -> dict[str, Any]:
         "route_count": 0,
         "port_count": 0,
         "clip_count": 0,
+        "bolted_p_clamps": 0,
+        "clip_kind_counts": {k: 0 for k in CLIP_KINDS},
+        "clips_detail": [],
         "segment_count": 0,
         "twisted_segment_count": 0,
         "dynamic_segment_count": 0,
@@ -142,10 +181,13 @@ def inspect_sc_metadata(sc_path: Path) -> dict[str, Any]:
         "route_names": [],
     }
     try:
-        with zipfile.ZipFile(sc_path, "r") as zf:
-            if "document.json" not in zf.namelist():
-                return meta
-            doc = json.loads(zf.read("document.json"))
+        if zipfile.is_zipfile(sc_path):
+            with zipfile.ZipFile(sc_path, "r") as zf:
+                if "document.json" not in zf.namelist():
+                    return meta
+                doc = json.loads(zf.read("document.json"))
+        else:
+            doc = json.loads(sc_path.read_text(encoding="utf-8"))
     except Exception:
         return meta
 
@@ -163,6 +205,20 @@ def inspect_sc_metadata(sc_path: Path) -> dict[str, Any]:
             meta["port_count"] += 1
         elif ftype == "harness_clip" or (isinstance(kind, dict) and "HarnessClip" in kind):
             meta["clip_count"] += 1
+            cspec = feat.get("spec") if ftype == "harness_clip" else kind["HarnessClip"].get("spec", {})
+            cspec = cspec or {}
+            ck = normalize_clip_kind(cspec.get("clip_kind"))
+            meta["clip_kind_counts"][ck] += 1
+            if ck == "p_clamp":
+                meta["bolted_p_clamps"] += 1
+            meta["clips_detail"].append(
+                {
+                    "tag": cspec.get("tag") or feat.get("name") or "",
+                    "body": cspec.get("body") or "",
+                    "clip_kind": ck,
+                    "is_strain_relief": bool(cspec.get("is_strain_relief", False)),
+                }
+            )
         elif ftype == "harness_route" or (isinstance(kind, dict) and "HarnessRoute" in kind):
             meta["route_count"] += 1
             spec = feat.get("spec") if ftype == "harness_route" else kind["HarnessRoute"].get("spec", {})
@@ -369,7 +425,19 @@ def evaluate_case(case_dir: Path, target: str, cli_path: str) -> dict[str, Any]:
         result["drc_total_violations"] = total_v
         result["poses_checked"] = int(chk.get("poses_checked", 1))
 
-        if not chk.get("ok", False) and total_v == 0:
+        raw_all_pairs = chk.get("all_pairs_brep_collisions")
+        all_pairs_brep = (
+            int(raw_all_pairs)
+            if raw_all_pairs is not None
+            else int(drc_counts.get("clearance_hits", 0))
+        )
+        brep_collision_counts = chk.get("brep_collision_counts")
+        if not isinstance(brep_collision_counts, dict):
+            brep_collision_counts = {}
+        if all_pairs_brep > 0 and drc_counts.get("clearance_hits", 0) == 0:
+            result["p0_failures"].append(f"all_pairs_brep_collisions:{all_pairs_brep}")
+
+        if not chk.get("ok", False) and total_v == 0 and all_pairs_brep == 0:
             result["p0_failures"].append("drc_ok_false")
 
         # Spec-enforced structural & netlist P0 checks
@@ -472,10 +540,46 @@ def evaluate_case(case_dir: Path, target: str, cli_path: str) -> dict[str, Any]:
         )
         min_bf = min(sc_meta["min_bend_factors"]) if sc_meta["min_bend_factors"] else 4.0
 
+        # Restraint taxonomy metrics (100% backwards-compatible with older CLI versions)
+        raw_chk_counts = chk.get("clip_kind_counts")
+        if isinstance(raw_chk_counts, dict):
+            clip_kind_breakdown = {k: int(raw_chk_counts.get(k, 0)) for k in CLIP_KINDS}
+        else:
+            clip_kind_breakdown = dict(sc_meta["clip_kind_counts"])
+        if chk.get("bolted_p_clamps") is not None:
+            bolted_p_clamps = int(chk["bolted_p_clamps"])
+        else:
+            bolted_p_clamps = clip_kind_breakdown["p_clamp"]
+        restraint_advisories = chk.get("restraint_advisories")
+        if not isinstance(restraint_advisories, list):
+            restraint_advisories = []
+        port_strain_advisories = chk.get("port_strain_advisories")
+        if not isinstance(port_strain_advisories, list):
+            port_strain_advisories = []
+        vibration_sag_advisories = chk.get("vibration_sag_advisories")
+        if not isinstance(vibration_sag_advisories, list):
+            vibration_sag_advisories = []
+        raw_sag = chk.get("max_bump_sag_3g_mm")
+        max_bump_sag_3g_mm = round(float(raw_sag), 3) if raw_sag is not None else None
+        raw_fn = chk.get("min_natural_freq_hz")
+        min_natural_freq_hz = round(float(raw_fn), 2) if raw_fn is not None else None
+        restraint_misclassifications = detect_restraint_misclassifications(sc_meta["clips_detail"])
+
         result["metrics"] = {
             "routed_wires": len(wires),
             "port_count": sc_meta["port_count"],
             "clip_count": sc_meta["clip_count"],
+            "total_restraints": sc_meta["clip_count"],
+            "bolted_p_clamps": bolted_p_clamps,
+            "clip_kind_breakdown": clip_kind_breakdown,
+            "restraint_advisories_count": len(restraint_advisories),
+            "restraint_misclassifications": restraint_misclassifications,
+            "port_strain_advisories_count": len(port_strain_advisories),
+            "vibration_sag_advisories_count": len(vibration_sag_advisories),
+            "max_bump_sag_3g_mm": max_bump_sag_3g_mm,
+            "min_natural_freq_hz": min_natural_freq_hz,
+            "all_pairs_brep_collisions": all_pairs_brep,
+            "brep_collision_counts": brep_collision_counts,
             "segment_count": sc_meta["segment_count"],
             "mounting_holes": len(chk.get("mounting_holes", [])),
             "total_wire_length_mm": round(total_wire_len, 2),
@@ -497,11 +601,14 @@ def evaluate_case(case_dir: Path, target: str, cli_path: str) -> dict[str, Any]:
 
 def render_markdown(report: dict[str, Any]) -> str:
     s = report["summary"]
+    ck = s.get("clip_kind_totals") or {}
+    ck_str = ", ".join(f"{k}={ck.get(k, 0)}" for k in CLIP_KINDS)
     lines = [
         f"# HarnessBench-25 Evaluation Report (`target={report['target']}`)",
         "",
         f"- **Pass Rate:** `{s['passed']}/{s['total']}` ({s['pass_rate_pct']:.1f}%)",
-        f"- **Total P0 DRC Violations:** `{s['total_drc_violations']}`",
+        f"- **Total P0 DRC Violations:** `{s['total_drc_violations']}` (All-Pairs B-Rep Collisions: `{s.get('total_all_pairs_brep_collisions', 0)}`)",
+        f"- **Restraints:** `{s.get('total_restraints', 0)}` total — `{s.get('total_bolted_p_clamps', 0)}` bolted P-clamps (`{ck_str}`), `{s.get('total_restraint_misclassifications', 0)}` misclassifications",
         f"- **Mean Length Efficiency vs. Ref:** `{s['mean_length_efficiency']:.3f}`",
         f"- **Mean Solve/Eval Latency:** `{s['mean_latency_s']:.2f} s` (wall `{s['wall_time_s']:.2f} s`)",
         "",
@@ -520,21 +627,28 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             "## Case-by-Case Results",
             "",
-            "| # | Case ID | Tier | Status | Wires | Clips | Length (mm) | Len Eff | Poses | DRC Viol | Latency (s) | Notes |",
-            "|---:|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            "| # | Case ID | Tier | Status | Wires | Restraints | P-Clamps | Length (mm) | Len Eff | Poses | DRC Viol | Latency (s) | Notes |",
+            "|---:|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
     for r in report["cases"]:
         m = r.get("metrics", {})
         status = "PASS" if r["passed"] else "FAIL"
-        notes = "; ".join(r["p0_failures"][:2]) if r["p0_failures"] else (
-            f"ΔL={m['dynamic_max_delta_l_pct']:.2f}%"
-            if m.get("dynamic_max_delta_l_pct") is not None
-            else "0 P0"
-        )
+        misclass = m.get("restraint_misclassifications") or []
+        if r["p0_failures"]:
+            notes = "; ".join(r["p0_failures"][:2])
+        else:
+            parts: list[str] = []
+            if m.get("dynamic_max_delta_l_pct") is not None:
+                parts.append(f"ΔL={m['dynamic_max_delta_l_pct']:.2f}%")
+            else:
+                parts.append("0 P0")
+            if misclass:
+                parts.append(f"warn:{len(misclass)} misclassified")
+            notes = "; ".join(parts)
         lines.append(
             f"| {r['index']:02d} | `{r['id']}` | T{r['tier']} | **{status}** | "
-            f"{m.get('routed_wires', 0)} | {m.get('clip_count', 0)} | "
+            f"{m.get('routed_wires', 0)} | {m.get('clip_count', 0)} | {m.get('bolted_p_clamps', 0)} | "
             f"{m.get('total_wire_length_mm', 0.0):.1f} | {m.get('length_efficiency_vs_ref', 0.0):.3f} | "
             f"{r.get('poses_checked', 0)} | {r.get('drc_total_violations', 0)} | "
             f"{r.get('eval_latency_s', 0.0):.2f} | {notes} |"
@@ -597,6 +711,40 @@ def main() -> int:
     mean_eff = round(sum(effs) / len(effs), 4) if effs else 0.0
     mean_lat = round(sum(r["eval_latency_s"] for r in results) / total, 3) if total else 0.0
 
+    total_restraints = sum(int(r.get("metrics", {}).get("clip_count", 0)) for r in results)
+    total_bolted_p_clamps = sum(int(r.get("metrics", {}).get("bolted_p_clamps", 0)) for r in results)
+    clip_kind_totals = {
+        k: sum(int((r.get("metrics", {}).get("clip_kind_breakdown") or {}).get(k, 0)) for r in results)
+        for k in CLIP_KINDS
+    }
+    total_restraint_advisories = sum(
+        int(r.get("metrics", {}).get("restraint_advisories_count", 0)) for r in results
+    )
+    total_restraint_misclassifications = sum(
+        len(r.get("metrics", {}).get("restraint_misclassifications") or []) for r in results
+    )
+    total_port_strain_advisories = sum(
+        int(r.get("metrics", {}).get("port_strain_advisories_count", 0)) for r in results
+    )
+    total_vibration_sag_advisories = sum(
+        int(r.get("metrics", {}).get("vibration_sag_advisories_count", 0)) for r in results
+    )
+    total_all_pairs_brep_collisions = sum(
+        int(r.get("metrics", {}).get("all_pairs_brep_collisions", 0)) for r in results
+    )
+    sags = [
+        float(r["metrics"]["max_bump_sag_3g_mm"])
+        for r in results
+        if r.get("metrics", {}).get("max_bump_sag_3g_mm") is not None
+    ]
+    freqs = [
+        float(r["metrics"]["min_natural_freq_hz"])
+        for r in results
+        if r.get("metrics", {}).get("min_natural_freq_hz") is not None
+    ]
+    worst_sag_3g = round(max(sags), 3) if sags else None
+    lowest_fn_hz = round(min(freqs), 2) if freqs else None
+
     by_tier: dict[int, dict[str, Any]] = {}
     for r in results:
         t = r["tier"]
@@ -620,6 +768,16 @@ def main() -> int:
             "total": total,
             "pass_rate_pct": round(100.0 * passed / total, 1) if total else 0.0,
             "total_drc_violations": total_drc,
+            "total_all_pairs_brep_collisions": total_all_pairs_brep_collisions,
+            "total_restraints": total_restraints,
+            "total_bolted_p_clamps": total_bolted_p_clamps,
+            "clip_kind_totals": clip_kind_totals,
+            "total_restraint_advisories": total_restraint_advisories,
+            "total_restraint_misclassifications": total_restraint_misclassifications,
+            "total_port_strain_advisories": total_port_strain_advisories,
+            "total_vibration_sag_advisories": total_vibration_sag_advisories,
+            "max_bump_sag_3g_mm": worst_sag_3g,
+            "min_natural_freq_hz": lowest_fn_hz,
             "mean_length_efficiency": mean_eff,
             "mean_latency_s": mean_lat,
             "wall_time_s": wall_s,

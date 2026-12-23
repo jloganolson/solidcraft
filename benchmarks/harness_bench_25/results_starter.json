@@ -2,15 +2,31 @@
   "benchmark": "HarnessBench-25",
   "version": "1.0.0",
   "target": "starter",
-  "cli": "/home/logan-olson/.local/bin/solidcraft-cli",
+  "cli": "/home/logan-olson/thirdparty/solidcraft/target/release/solidcraft-cli",
   "summary": {
     "passed": 0,
     "total": 25,
     "pass_rate_pct": 0.0,
-    "total_drc_violations": 19,
+    "total_drc_violations": 28,
+    "total_all_pairs_brep_collisions": 13,
+    "total_restraints": 4,
+    "total_bolted_p_clamps": 4,
+    "clip_kind_totals": {
+      "p_clamp": 4,
+      "printed_saddle": 0,
+      "fir_tree": 0,
+      "zip_tie_bridge": 0,
+      "grommet": 0
+    },
+    "total_restraint_advisories": 0,
+    "total_restraint_misclassifications": 0,
+    "total_port_strain_advisories": 2,
+    "total_vibration_sag_advisories": 2,
+    "max_bump_sag_3g_mm": 11.707,
+    "min_natural_freq_hz": 8.99,
     "mean_length_efficiency": 0.0,
-    "mean_latency_s": 0.211,
-    "wall_time_s": 3.198,
+    "mean_latency_s": 0.764,
+    "wall_time_s": 18.34,
     "by_tier": {
       "1": {
         "tier_name": "Atomic Fundamentals",
@@ -44,7 +60,7 @@
         "tier_name": "Adversarial Repair & Full-System Synthesis",
         "passed": 0,
         "total": 5,
-        "drc_violations": 19,
+        "drc_violations": 28,
         "pass_rate_pct": 0.0
       }
     }
@@ -66,7 +82,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.207
+      "eval_latency_s": 0.071
     },
     {
       "id": "02_min_bend_radius",
@@ -84,7 +100,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.108
+      "eval_latency_s": 0.042
     },
     {
       "id": "03_connector_fanout",
@@ -102,7 +118,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.106
+      "eval_latency_s": 0.029
     },
     {
       "id": "04_twisted_diff_pair",
@@ -120,7 +136,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.105
+      "eval_latency_s": 0.027
     },
     {
       "id": "05_keepout_zone_routing",
@@ -138,7 +154,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.224
+      "eval_latency_s": 0.057
     },
     {
       "id": "06_ring_lug_orientation",
@@ -156,7 +172,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.057
+      "eval_latency_s": 0.023
     },
     {
       "id": "07_bulkhead_grommet_pass",
@@ -174,7 +190,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.101
+      "eval_latency_s": 0.022
     },
     {
       "id": "08_flush_pclamp_rules",
@@ -192,7 +208,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.06
+      "eval_latency_s": 0.012
     },
     {
       "id": "09_power_signal_emi",
@@ -210,7 +226,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.076
+      "eval_latency_s": 0.016
     },
     {
       "id": "10_terminal_plating_parity",
@@ -228,7 +244,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.048
+      "eval_latency_s": 0.013
     },
     {
       "id": "11_manhattan_cabinet_raceway",
@@ -246,7 +262,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.129
+      "eval_latency_s": 0.032
     },
     {
       "id": "12_tight_battery_controller_bay",
@@ -264,7 +280,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.187
+      "eval_latency_s": 0.059
     },
     {
       "id": "13_mixed_pcb_breakout",
@@ -282,7 +298,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.168
+      "eval_latency_s": 0.05
     },
     {
       "id": "14_inline_fuse_service_slack",
@@ -300,7 +316,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.133
+      "eval_latency_s": 0.048
     },
     {
       "id": "15_mixed_cots_and_loom",
@@ -318,7 +334,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.127
+      "eval_latency_s": 0.041
     },
     {
       "id": "16_hinged_panel_z_knee",
@@ -336,7 +352,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.119
+      "eval_latency_s": 0.034
     },
     {
       "id": "17_sliding_service_loop",
@@ -354,7 +370,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.066
+      "eval_latency_s": 0.026
     },
     {
       "id": "18_rotary_joint_passthrough",
@@ -372,7 +388,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.118
+      "eval_latency_s": 0.06
     },
     {
       "id": "19_dense_multiclamp_corridor",
@@ -390,7 +406,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.041
+      "eval_latency_s": 0.022
     },
     {
       "id": "20_multiplane_step_emi_barrier",
@@ -408,7 +424,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.035
+      "eval_latency_s": 0.027
     },
     {
       "id": "21_adversarial_repair",
@@ -421,7 +437,7 @@
       "passed": false,
       "p0_failures": [
         "bend_violations:2 (segment `seg_pwr_neg` self-intersects: certified R_min=1.47 mm <= bundle radius 3.20 mm (r)",
-        "clearance_hits:4",
+        "clearance_hits:13",
         "port_exit_violations:3 (fixed-axial port `J_DRV_SIG` exit_dir diverges 39.7\u00b0 from pad_normal (dot=0.769 < 0.966) \u2014)",
         "clip_anchor_violations:2 (clip `CL_FLOAT` is floating 25.5 mm from nearest frame solid `AuxIoBlock` (max mounting re)",
         "clip_crowding_violations:1 (P-clamps `CL_CROWD_A` and `CL_CROWD_B` are crowded (12.0 mm center-to-center < 26 mm tool/)",
@@ -433,7 +449,7 @@
       ],
       "drc_counts": {
         "bend_violations": 2,
-        "clearance_hits": 4,
+        "clearance_hits": 13,
         "port_exit_violations": 3,
         "clip_anchor_violations": 2,
         "clip_fill_violations": 0,
@@ -448,14 +464,41 @@
         "mate_violations": 0,
         "dynamic_strain_violations": 0,
         "over_stretch_violations": 0,
-        "wire_crossing_violations": 0
+        "wire_crossing_violations": 0,
+        "hairpin_junction_violations": 0,
+        "unrestrained_breakout_violations": 0,
+        "sheath_inflation_violations": 0,
+        "wire_overlap_violations": 0
       },
-      "drc_total_violations": 19,
+      "drc_total_violations": 28,
       "poses_checked": 1,
       "metrics": {
         "routed_wires": 8,
         "port_count": 10,
         "clip_count": 4,
+        "total_restraints": 4,
+        "bolted_p_clamps": 4,
+        "clip_kind_breakdown": {
+          "p_clamp": 4,
+          "printed_saddle": 0,
+          "fir_tree": 0,
+          "zip_tie_bridge": 0,
+          "grommet": 0
+        },
+        "restraint_advisories_count": 0,
+        "restraint_misclassifications": [],
+        "port_strain_advisories_count": 2,
+        "vibration_sag_advisories_count": 2,
+        "max_bump_sag_3g_mm": 11.707,
+        "min_natural_freq_hz": 8.99,
+        "all_pairs_brep_collisions": 13,
+        "brep_collision_counts": {
+          "chassis_x_clip_body": 2,
+          "chassis_x_sheath": 2,
+          "chassis_x_wire": 2,
+          "clip_x_clip": 3,
+          "own_clip_bite": 4
+        },
         "segment_count": 4,
         "mounting_holes": 3,
         "total_wire_length_mm": 1358.91,
@@ -470,7 +513,7 @@
         "wireviz_synced": false,
         "dynamic_max_delta_l_pct": null
       },
-      "eval_latency_s": 2.847
+      "eval_latency_s": 18.238
     },
     {
       "id": "22_rover_power_control_12cable",
@@ -488,7 +531,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.067
+      "eval_latency_s": 0.053
     },
     {
       "id": "23_avionics_gimbal_bay_15cable",
@@ -506,7 +549,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.061
+      "eval_latency_s": 0.042
     },
     {
       "id": "24_wireviz_roundtrip",
@@ -524,7 +567,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.027
+      "eval_latency_s": 0.019
     },
     {
       "id": "25_end_to_end_mfg_package",
@@ -542,7 +585,7 @@
       "drc_total_violations": 0,
       "poses_checked": 0,
       "metrics": {},
-      "eval_latency_s": 0.062
+      "eval_latency_s": 0.039
     }
   ]
 }

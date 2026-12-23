@@ -134,6 +134,7 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
         json!({
             "refdes": "J_BAY_BMI_BASE",
             "anchor": {"point": [120.0, 40.0, 125.0]},
+            "body": "BayBmiMount",
             "exit_dir": [-1, 0, 0],
             "stub_length": "12 mm",
             "internal_length": "10 mm"
@@ -155,7 +156,7 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
         "harness.clip.create",
         json!({
             "tag": "CLIP_LOW",
-            "anchor": {"point": [40.0, 40.0, 110.0]},
+            "anchor": {"point": [40.0, 40.0, 125.0]},
             "axis": [0, 0, 1],
             "max_bundle_od": "20 mm",
             "is_strain_relief": true
@@ -187,7 +188,7 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
             ],
             "segments": [
                 {"id": "seg_base", "from": "n_base", "to": "n_split", "covering": {"kind": "pet_braid", "wall_mm": 0.6}},
-                {"id": "seg_bay", "from": "n_split", "to": "n_bmi", "covering": {"kind": "pet_braid", "wall_mm": 0.5}},
+                {"id": "seg_bay", "from": "n_split", "to": "n_bmi", "waypoints": [[75.0, 40.0, 110.0]], "min_bend_factor": 4.0},
                 {
                     "id": "seg_trunk",
                     "from": "n_split",
@@ -195,8 +196,7 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
                     "clips": ["CLIP_LOW", "CLIP_HIGH"],
                     "is_dynamic": true,
                     "min_bend_factor": 6,
-                    "slack_percent": 8,
-                    "covering": {"kind": "pet_braid", "wall_mm": 0.8}
+                    "slack_percent": 8
                 }
             ]
         }),
@@ -414,6 +414,7 @@ fn harness_kinematic_joint_sweep_drc() {
         json!({
             "harness": "H_LIFT",
             "check_clearance": false,
+            "check_clip_anchoring": false,
             "check_mates": false,
             "sweep_joints": [{"joint": "LiftJoint", "from": 120, "to": 200, "step": 40}]
         }),
@@ -429,6 +430,7 @@ fn harness_kinematic_joint_sweep_drc() {
         json!({
             "harness": "H_LIFT",
             "check_clearance": false,
+            "check_clip_anchoring": false,
             "check_mates": false,
             "sweep_joints": [{"joint": "LiftJoint", "from": 120, "to": 122, "step": 1}]
         }),
@@ -732,13 +734,13 @@ fn harness_drc_catches_floating_overhanging_clips_molex_hard_turn_and_unplug_blo
         "must catch edge-overhanging clip CL_OVERHANG: {bad_chk}"
     );
 
-    // 2. Now fix EVERY issue: vertical top-entry Molex exit (28 mm straight up), flip J_FAR_END away from wall,
+    // 2. Now fix EVERY issue: straight +X Molex exit from HeaderA's +X face (24 mm straight run), flip J_FAR_END away from wall,
     //    and bolt BOTH clips flush onto BellyFloor (Z=12, Y=70 — plenty of edge margin)!
-    run(&mut s, "harness.port.edit", json!({"refdes": "J_MOLEX_12P", "anchor": [40.0, 70.0, 14.0], "exit_dir": [0, 0, 1], "stub_length": "14 mm"}));
-    run(&mut s, "harness.port.edit", json!({"refdes": "J_FAR_END", "anchor": [190.0, 70.0, 14.0], "exit_dir": [-1, 0, 0], "stub_length": "10 mm", "mating_clearance": "25 mm"}));
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_MOLEX_12P", "anchor": [48.0, 70.0, 12.0], "body": "HeaderA", "exit_dir": [1, 0, 0], "stub_length": "14 mm"}));
+    run(&mut s, "harness.port.edit", json!({"refdes": "J_FAR_END", "anchor": [190.0, 70.0, 14.0], "body": "HeaderB", "exit_dir": [-1, 0, 0], "stub_length": "10 mm", "mating_clearance": "25 mm"}));
     run(&mut s, "harness.clip.edit", json!({"tag": "CL_FLOAT", "anchor": [95.0, 70.0, 12.0], "axis": [1, 0, 0]}));
     run(&mut s, "harness.clip.edit", json!({"tag": "CL_OVERHANG", "anchor": [145.0, 70.0, 12.0], "axis": [1, 0, 0]}));
-    run(&mut s, "harness.route.edit", json!({"harness": "H_FAULTY", "move_node": {"id": "B_CRAMPED", "position": [40.0, 70.0, 42.0]}}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_FAULTY", "move_node": {"id": "B_CRAMPED", "position": [72.0, 70.0, 12.0]}}));
 
     let good_chk = run(&mut s, "harness.check", json!({"harness": "H_FAULTY", "check_clearance": true, "clearance_mm": 1.5}));
     assert_eq!(good_chk["ok"], true, "fixed flush-bolted harness must pass 100% cleanly: {good_chk}");
@@ -880,7 +882,7 @@ fn harness_breakout_collars_ring_lug_hardware_library_and_floating_breakout_drc(
     run(&mut s, "harness.port.edit", json!({"refdes": "LUG_A", "exit_dir": [1, 0, 0]}));
     run(&mut s, "harness.port.edit", json!({"refdes": "J_MF_BAD", "anchor": [120.0, 120.0, 20.0], "exit_dir": [0, 0, 1]}));
     run(&mut s, "harness.netlist.set", json!({"cables": {"W_BAD_MF": {"gauge": "22 AWG", "colors": ["BK"]}}}));
-    run(&mut s, "harness.route.edit", json!({"harness": "H_VERIFY", "move_node": {"id": "br_float", "position": [115.0, 40.0, 18.0]}}));
+    run(&mut s, "harness.route.edit", json!({"harness": "H_VERIFY", "move_node": {"id": "br_float", "position": [125.0, 40.0, 18.0]}}));
 
     let clean = run(&mut s, "harness.check", json!({"harness": "H_VERIFY", "check_clearance": false}));
     assert_eq!(clean["ok"], true, "fixed harness must pass all Layer 1 + Layer 2a checks cleanly: {clean}");
@@ -1460,6 +1462,7 @@ fn harness_multi_wire_ring_lug_builds_stacked_lug_and_passes_drc() {
     assert!(bodies.iter().any(|b| b == "H_STACK:port_STUD_MAIN_sleeve"), "expected stacked lug heat-shrink sleeve: {route}");
     let chk = run(&mut s, "harness.check", json!({"harness": "H_STACK", "check_clearance": false}));
     assert_eq!(chk["ok"], true, "multi-wire stacked RingLug must pass ALL DRC checks: {chk}");
+    assert!(chk["port_exit_violations"].as_array().unwrap().is_empty(), "stacked RingLug must not self-block wrench access: {chk}");
 }
 
 #[test]
@@ -1532,4 +1535,210 @@ fn drc_catches_foreign_sheath_clip_and_undersized_clip_standoff() {
         cav.iter().any(|v| v["clip_tag"] == "CL_LOW" && v["kind"] == "standoff_too_small"),
         "expected standoff_too_small clip anchor violation: {chk}"
     );
+}
+
+#[test]
+fn wire_pierces_own_sheath_fails_p0_on_wall_pierce() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 180, "width": 60, "height": 4, "operation": "new", "body_name": "Deck"}));
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "J1": {"type": "Generic 2P", "pincount": 2, "plating": "tin"},
+                "J2": {"type": "Generic 2P", "pincount": 2, "plating": "tin"}
+            },
+            "cables": {
+                "W_P": {"gauge": "16 AWG", "colors": ["RD", "BK"], "insulation": "ptfe"}
+            },
+            "connections": [
+                {"from": "J1:1", "cable": "W_P:1", "to": "J2:1"},
+                {"from": "J1:2", "cable": "W_P:2", "to": "J2:2"}
+            ]
+        }),
+    );
+    run(&mut s, "harness.port.create", json!({"refdes": "J1", "anchor": [15, 0, 16], "exit_dir": [1, 0, 0], "stub_length": "8 mm"}));
+    run(&mut s, "harness.port.create", json!({"refdes": "J2", "anchor": [165, 0, 16], "exit_dir": [-1, 0, 0], "stub_length": "8 mm"}));
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_PIERCE",
+            "wire_mode": "individual",
+            "sheath_mode": "solid",
+            "nodes": [
+                {"id": "J1", "kind": "port", "refdes": "J1"},
+                {"id": "J2", "kind": "port", "refdes": "J2"}
+            ],
+            "segments": [
+                {"id": "s1", "from": "J1", "to": "J2", "covering": {"kind": "pet_braid", "wall_mm": 0.8}, "min_bend_factor": 2.0}
+            ]
+        }),
+    );
+    // Clean baseline: owned wires stay strictly inside the hollow bore (`0` own-sheath pierces).
+    let clean = run(
+        &mut s,
+        "harness.check",
+        json!({"harness": "H_PIERCE", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}),
+    );
+    assert_eq!(clean["all_pairs_brep_collisions"], 0, "baseline covered bundle must have 0 B-Rep hits: {clean}");
+
+    // Displace owned wire `W_P:1` laterally by +3.0 mm so it physically slices through `:sheath_s1`'s hollow wall!
+    run(&mut s, "solid.move", json!({"bodies": ["H_PIERCE:wire_W_P_1"], "translate": [0, 3.0, 0]}));
+    let pierced = run(
+        &mut s,
+        "harness.check",
+        json!({"harness": "H_PIERCE", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}),
+    );
+    assert_eq!(pierced["ok"], false, "wire piercing its own hollow sheath must FAIL P0: {pierced}");
+    assert!(
+        pierced["brep_collision_counts"]["wire_pierces_own_sheath"].as_u64().unwrap_or(0) >= 1,
+        "expected wire_pierces_own_sheath P0 hit: {pierced}"
+    );
+}
+
+#[test]
+fn curved_covered_bmi_12p_passes_zero_own_sheath_pierce_and_zero_inflation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -60, 0], "length": 240, "width": 160, "height": 4, "operation": "new", "body_name": "Deck"}));
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "BMI_12P": {"type": "Molex Mini-Fit BMI 12P Receptacle", "pincount": 12, "plating": "tin"},
+                "J_DEST": {"type": "Molex Mini-Fit BMI 12P Receptacle", "pincount": 12, "plating": "tin"}
+            },
+            "cables": {
+                "W_BMI": {"gauge": "20 AWG", "colors": ["RD","BK","OG","YE","GN","BU","VT","GY","WH","BN","PK","YE"], "insulation": "ptfe"}
+            },
+            "connections": (1..=12).map(|i| json!({"from": format!("BMI_12P:{i}"), "cable": format!("W_BMI:{i}"), "to": format!("J_DEST:{i}")})).collect::<Vec<_>>()
+        }),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "BMI_12P", "connector_id": "molex_minifit_bmi_rcpt", "anchor": [10, 0, 26], "exit_dir": [0, 1, 0], "stub_length": "3 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "J_DEST", "connector_id": "molex_minifit_bmi_rcpt", "anchor": [140, 60, 26], "exit_dir": [-1, 0, 0], "stub_length": "3 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_BMI",
+            "wire_mode": "individual",
+            "sheath_mode": "solid",
+            "nodes": [
+                {"id": "BMI_12P", "kind": "port", "refdes": "BMI_12P"},
+                {"id": "J_DEST", "kind": "port", "refdes": "J_DEST"}
+            ],
+            "segments": [
+                {
+                    "id": "SEG_BMI_CURVE",
+                    "from": "BMI_12P",
+                    "to": "J_DEST",
+                    "waypoints": [[25, 55, 26], [85, 62, 26]],
+                    "covering": {"kind": "pet_braid", "wall_mm": 0.6},
+                    "min_bend_factor": 2.0
+                }
+            ]
+        }),
+    );
+    let chk = run(
+        &mut s,
+        "harness.check",
+        json!({"harness": "H_BMI", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}),
+    );
+    assert!(
+        chk["sheath_inflation_violations"].as_array().unwrap().is_empty(),
+        "wide 2x6 BMI_12P curved sleeve must have 0 sheath_inflation_violations: {chk}"
+    );
+    assert_eq!(
+        chk["brep_collision_counts"]["wire_pierces_own_sheath"].as_u64().unwrap_or(0),
+        0,
+        "wide 2x6 BMI_12P curved sleeve must have 0 wire_pierces_own_sheath hits: {chk}"
+    );
+    assert_eq!(chk["all_pairs_brep_collisions"], 0, "curved BMI_12P sleeve must have 0 all-pairs B-Rep hits: {chk}");
+}
+
+#[test]
+fn bullet_4mm_phase_bank_renders_three_coaxial_barrels_never_jst_ph() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 180, "width": 60, "height": 4, "operation": "new", "body_name": "Deck"}));
+    run(
+        &mut s,
+        "harness.netlist.set",
+        json!({
+            "connectors": {
+                "DV6_PHASE": {"type": "4mm Bullet Phase Bank (Motor B / Right)", "mpn": "DV6S-BULLET4-B", "pincount": 3, "plating": "gold"},
+                "M365_END": {"type": "4mm Bullet Phase Bank (Hub)", "pincount": 3, "plating": "gold"}
+            },
+            "cables": {
+                "W_PHASE": {"gauge": "14 AWG", "colors": ["YE", "BU", "GN"], "insulation": "silicone"}
+            },
+            "connections": [
+                {"from": "DV6_PHASE:1", "cable": "W_PHASE:1", "to": "M365_END:3"},
+                {"from": "DV6_PHASE:2", "cable": "W_PHASE:2", "to": "M365_END:2"},
+                {"from": "DV6_PHASE:3", "cable": "W_PHASE:3", "to": "M365_END:1"}
+            ]
+        }),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "DV6_PHASE", "connector_id": "bullet_4mm", "anchor": [20, 0, 18], "exit_dir": [1, 0, 0], "stub_length": "6 mm"}),
+    );
+    run(
+        &mut s,
+        "harness.port.create",
+        json!({"refdes": "M365_END", "connector_id": "bullet_4mm", "anchor": [160, 0, 18], "exit_dir": [-1, 0, 0], "stub_length": "6 mm"}),
+    );
+    let route = run(
+        &mut s,
+        "harness.route.create",
+        json!({
+            "name": "H_BULLET",
+            "wire_mode": "individual",
+            "nodes": [
+                {"id": "DV6_PHASE", "kind": "port", "refdes": "DV6_PHASE"},
+                {"id": "M365_END", "kind": "port", "refdes": "M365_END"}
+            ],
+            "segments": [{"id": "s_ph", "from": "DV6_PHASE", "to": "M365_END", "min_bend_factor": 2.0}]
+        }),
+    );
+    let bodies: Vec<&str> = route["bodies"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    for expected in [
+        "H_BULLET:port_DV6_PHASE",
+        "H_BULLET:port_DV6_PHASE_p2",
+        "H_BULLET:port_DV6_PHASE_p3",
+        "H_BULLET:port_DV6_PHASE_boot1",
+        "H_BULLET:port_DV6_PHASE_boot2",
+        "H_BULLET:port_DV6_PHASE_boot3",
+    ] {
+        assert!(bodies.contains(&expected), "expected real 4mm bullet body `{expected}` in {bodies:?}");
+    }
+    // Verify combined Y-span across all 3 barrels strictly encloses all 3 14 AWG pins (>= 16.5 mm; never 9.2 mm JST-PH!).
+    let ws = s.world_state().unwrap();
+    let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for b in &ws.bodies {
+        if b.name.starts_with("H_BULLET:port_DV6_PHASE") {
+            let bb = b.body.exact_bounds().unwrap();
+            y_min = y_min.min(bb.min.y);
+            y_max = y_max.max(bb.max.y);
+        }
+    }
+    let span_y = y_max - y_min;
+    assert!(span_y >= 16.5, "4mm bullet 3-phase bank Y-span must be >= 16.5 mm (never 9.2 mm JST-PH!), got {span_y:.2} mm");
+
+    let chk = run(
+        &mut s,
+        "harness.check",
+        json!({"harness": "H_BULLET", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}),
+    );
+    assert_eq!(chk["all_pairs_brep_collisions"], 0, "4mm bullet 3-phase bank must have 0 B-Rep collisions: {chk}");
 }
