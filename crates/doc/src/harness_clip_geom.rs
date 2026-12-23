@@ -42,8 +42,11 @@ pub(crate) struct ClipGeomInput {
 }
 
 /// Resolved chassis mounting context probed from non-harness frame bodies.
-#[derive(Clone, Debug)]
-pub(crate) struct ClipMountContext {
+/// Exact mounting choice shared by the modeled restraint and its drill report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipMountContext {
+    /// None for a display-only fallback without a resolved solid.
+    pub frame_body: Option<String>,
     pub surface_point: Vec3,
     pub surface_normal: Vec3,
     pub bolt_side_dir: Option<Vec3>,
@@ -119,6 +122,10 @@ pub(crate) fn resolve_clip_mount_context(
     let mut candidates: Vec<(usize, f64, Vec3, Vec3)> = Vec::new();
     for (idx, (name, fb)) in frame_refs.iter().enumerate() {
         let is_owner = owner_body.is_some_and(|ob| ob == name);
+        // An explicitly mounted clip may never migrate to an adjacent component.
+        if owner_body.is_some() && !is_owner {
+            continue;
+        }
         if is_owner
             && let (Some(sp_raw), Some(sn)) = (anchor_surface_point, anchor_surface_normal)
             && let Some(mut n) = unit_dir(sn)
@@ -181,6 +188,7 @@ pub(crate) fn resolve_clip_mount_context(
             let n_panel = if in_pos && !in_neg { n * -1.0 } else { n };
             let thick = probe_panel_thickness(fb, sp, n_panel, 2.5);
             return Some(ClipMountContext {
+                frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                 surface_point: sp,
                 surface_normal: n_panel,
                 bolt_side_dir: None,
@@ -227,6 +235,7 @@ pub(crate) fn resolve_clip_mount_context(
             }
             if let Some((side, off)) = chosen_ok {
                 return Some(ClipMountContext {
+                    frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                     surface_point: sp,
                     surface_normal: n,
                     bolt_side_dir: Some(side),
@@ -237,6 +246,7 @@ pub(crate) fn resolve_clip_mount_context(
             if best_fallback.is_none() {
                 let (side, off) = chosen_any.unwrap_or((u, primary_offset));
                 best_fallback = Some(ClipMountContext {
+                    frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                     surface_point: sp,
                     surface_normal: n,
                     bolt_side_dir: Some(side),
@@ -246,6 +256,7 @@ pub(crate) fn resolve_clip_mount_context(
             }
         } else {
             return Some(ClipMountContext {
+                frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                 surface_point: sp,
                 surface_normal: n,
                 bolt_side_dir: Some(u),
@@ -269,6 +280,7 @@ pub(crate) fn resolve_clip_mount_context(
         let lateral_hint = n.cross(axis_u).normalized();
         let (u, _) = plane_basis(n, lateral_hint);
         return Some(ClipMountContext {
+            frame_body: None,
             surface_point: sp,
             surface_normal: n,
             bolt_side_dir: Some(u),

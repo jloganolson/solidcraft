@@ -764,6 +764,35 @@ pub struct HarnessCheckParams {
     pub check_wire_overlaps: Option<bool>,
 }
 
+/// Coverage of one collision or distance query in one pose.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessClearancePass {
+    pub route: String,
+    pub pose: Option<String>,
+    pub pass: String,
+    pub complete: bool,
+    pub truncated: bool,
+    pub skipped_pairs: usize,
+    pub budget_exceeded: bool,
+    pub pairs_not_checked: usize,
+    pub pairs_candidate: Option<usize>,
+    pub pairs_excluded: Option<usize>,
+    pub pairs_cleared: Option<usize>,
+    pub pairs_intersected: Option<usize>,
+    pub pairs_checked: Option<usize>,
+    pub unchecked: Vec<Value>,
+    pub ms: Option<f64>,
+}
+
+/// A disabled check has no coverage. Incomplete requested checks also fail DRC.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HarnessClearanceCoverage {
+    pub enabled: bool,
+    pub complete: bool,
+    pub omitted_bodies: Vec<String>,
+    pub passes: Vec<HarnessClearancePass>,
+}
+
 /// Result of `harness.check`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HarnessCheckResult {
@@ -776,6 +805,7 @@ pub struct HarnessCheckResult {
     pub mate_violations: Vec<Value>,
     pub over_stretch_violations: Vec<Value>,
     pub clearance_hits: Vec<Value>,
+    pub clearance_coverage: HarnessClearanceCoverage,
     pub all_pairs_brep_collisions: usize,
     pub brep_collision_counts: std::collections::BTreeMap<String, usize>,
     pub port_exit_violations: Vec<Value>,

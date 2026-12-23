@@ -20,6 +20,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use crate::construct::GeoRef;
 use crate::expr::Kind;
+pub use crate::harness_clip_geom::ClipMountContext;
 use crate::params::ExprRole;
 use crate::points::Dir;
 use crate::walk::{ExprItem, ExprItemMut, GeoItem, GeoItemMut, RefItem, RefItemMut, Walk};
@@ -673,6 +674,8 @@ pub struct EvaluatedHarnessRoute {
     pub sheath_bodies: Vec<String>,
     /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
     pub hardware_bodies: Vec<String>,
+    /// Per-route mounting decisions, rebuilt with clip bodies and never persisted as design input.
+    pub clip_mounts: BTreeMap<String, ClipMountContext>,
     /// Localized termination/pass-through contact zones `(world_center, radius_mm)` where shallow
     /// face seating against an owning PCB/bulkhead is expected (never exempts solid overlaps).
     pub contact_zones: Vec<(Vec3, f64)>,

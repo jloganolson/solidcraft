@@ -1732,6 +1732,7 @@ pub(crate) fn eval_harness_route(
     }
 
     // Emit parametric procedural OCCT B-Rep restraint hardware for all 5 `ClipKind`s at every Clip station.
+    let mut clip_mounts = BTreeMap::new();
     for (tag, (pos, axis, max_r, pass_len)) in clip_collar_specs {
         let eval_clip = st.harness_clips.values().find(|c| c.tag == tag);
         let clip_kind = eval_clip.map_or(crate::harness::ClipKind::PClamp, |c| c.clip_kind);
@@ -1767,6 +1768,9 @@ pub(crate) fn eval_harness_route(
             panel_thickness_mm: mount.as_ref().map_or(2.0, |m| m.panel_thickness_mm),
         };
 
+        if let Some(mount) = mount {
+            clip_mounts.insert(tag.clone(), mount);
+        }
         for (suffix, body) in crate::harness_clip_geom::build_clip_geometry(&geom_input) {
             let body_name = format!("{}:clip_{tag}{suffix}", spec.name);
             st.bodies.retain(|b| b.name != body_name);
@@ -1839,6 +1843,7 @@ pub(crate) fn eval_harness_route(
             bodies: created_bodies,
             segment_bodies,
             sheath_bodies,
+            clip_mounts,
             hardware_bodies,
             contact_zones,
             anchor_bodies,

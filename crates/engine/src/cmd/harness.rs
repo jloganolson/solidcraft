@@ -52,14 +52,14 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::harness::{
     AutoRoutedSegmentSummary, ConnectorMetaParam, HarnessBomParams, HarnessBomResult, HarnessCheckParams, HarnessCheckResult,
-    HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult, HarnessClipsSuggestParams,
-    HarnessClipsSuggestResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult, HarnessLibraryListParams,
-    HarnessLibraryListResult, HarnessLibraryLoadParams, HarnessLibraryLoadResult, HarnessNailboardExportParams, HarnessNailboardExportResult,
-    HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult, HarnessPortCreateParams,
-    HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult, HarnessRouteAutoParams,
-    HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams, HarnessRouteRelaxParams,
-    HarnessRouteRelaxResult, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult, HarnessWirevizSyncParams,
-    HarnessWirevizSyncResult, KeepoutZoneParam, SegmentSummary, SuggestedClipStation, WirevizDiffEntry,
+    HarnessClearanceCoverage, HarnessClearancePass, HarnessClipCreateParams, HarnessClipDeleteParams, HarnessClipEditParams, HarnessClipResult,
+    HarnessClipsSuggestParams, HarnessClipsSuggestResult, HarnessDeleteResult, HarnessGuideExportParams, HarnessGuideExportResult,
+    HarnessLibraryListParams, HarnessLibraryListResult, HarnessLibraryLoadParams, HarnessLibraryLoadResult, HarnessNailboardExportParams,
+    HarnessNailboardExportResult, HarnessNetlistGetParams, HarnessNetlistGetResult, HarnessNetlistSetParams, HarnessNetlistSetResult,
+    HarnessPortCreateParams, HarnessPortDeleteParams, HarnessPortEditParams, HarnessPortListParams, HarnessPortListResult, HarnessPortResult,
+    HarnessRouteAutoParams, HarnessRouteAutoResult, HarnessRouteCreateParams, HarnessRouteDeleteParams, HarnessRouteEditParams,
+    HarnessRouteRelaxParams, HarnessRouteRelaxResult, HarnessRouteResult, HarnessWirevizImportParams, HarnessWirevizImportResult,
+    HarnessWirevizSyncParams, HarnessWirevizSyncResult, KeepoutZoneParam, SegmentSummary, SuggestedClipStation, WirevizDiffEntry,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -2654,6 +2654,57 @@ fn aabbs_overlap(a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3) -> bool
     a.max.x >= b.min.x && b.max.x >= a.min.x && a.max.y >= b.min.y && b.max.y >= a.min.y && a.max.z >= b.min.z && b.max.z >= a.min.z
 }
 
+impl HarnessClearanceCoverage {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, complete: enabled, passes: Vec::new(), omitted_bodies: Vec::new() }
+    }
+
+    fn omit(&mut self, body: &str) {
+        self.complete = false;
+        if !self.omitted_bodies.iter().any(|n| n == body) {
+            self.omitted_bodies.push(body.to_string());
+        }
+    }
+
+    fn record(&mut self, route: &str, pose: Option<&str>, pass: &str, reply: &Value) -> Result<()> {
+        // Both inspect commands expose unchecked and truncated. A missing
+        // result field must never imply a completed check with zero hits.
+        let malformed = || EngineError::Internal("harness.check".into(), format!("missing coverage data in {pass}"));
+        let count = |key: &str| reply.get(key)?.as_u64().and_then(|v| usize::try_from(v).ok());
+        let flag = |key: &str| reply.get(key).and_then(Value::as_bool).ok_or_else(malformed);
+        let unchecked = reply.get("unchecked").and_then(Value::as_array).ok_or_else(malformed)?;
+        let truncated = flag("truncated")?;
+        let near = pass == "near";
+        let (skipped_pairs, pairs_not_checked, budget_exceeded) = if near {
+            reply.get("near").and_then(Value::as_array).ok_or_else(malformed)?;
+            (0, count("unchecked_count").ok_or_else(malformed)?, false)
+        } else {
+            reply.get("interferences").and_then(Value::as_array).ok_or_else(malformed)?;
+            (count("skipped_pairs").ok_or_else(malformed)?, count("pairs_not_checked").ok_or_else(malformed)?, flag("budget_exceeded")?)
+        };
+        let complete = unchecked.is_empty() && !truncated && !budget_exceeded && skipped_pairs == 0 && pairs_not_checked == 0;
+        self.complete &= complete;
+        self.passes.push(HarnessClearancePass {
+            route: route.to_string(),
+            pose: pose.map(str::to_string),
+            pass: pass.to_string(),
+            complete,
+            truncated,
+            skipped_pairs,
+            budget_exceeded,
+            pairs_not_checked,
+            pairs_candidate: count("pairs_candidate"),
+            pairs_excluded: count("pairs_excluded"),
+            pairs_cleared: count("pairs_cleared"),
+            pairs_intersected: count("pairs_intersected"),
+            pairs_checked: count("pairs_checked"),
+            unchecked: unchecked.clone(),
+            ms: reply.get("ms").and_then(Value::as_f64),
+        });
+        Ok(())
+    }
+}
+
 /// Universal All-Pairs 21/21 OCCT B-Rep Solid Interference Gate for `harness.check`:
 /// - **Pass 1:** ALL harness solids (`wire_*`, `sheath_*`, `clip_*`, `clip_*_strap/_cushion/_standoff`,
 ///   `port_*`/`_nut`/`_sleeve`, `boot_*`) × ALL non-harness chassis/component bodies (`vol >= 0.25 mm³`),
@@ -2667,6 +2718,7 @@ fn check_route_clearance(
     clearance_mm: f64,
     pose_label: Option<&str>,
     clip_host_bodies: &BTreeMap<String, String>,
+    coverage: &mut HarnessClearanceCoverage,
 ) -> Result<Vec<ClearanceHit>> {
     const MIN_OVERLAP_VOL_MM3: f64 = 0.25;
 
@@ -2709,6 +2761,14 @@ fn check_route_clearance(
         .map(|b| b.name.clone())
         .collect();
 
+    for name in ws.bodies.iter().map(|b| &b.name).chain(&route.bodies) {
+        if !existing_non_mesh.contains_key(name.as_str()) {
+            coverage.omit(name);
+        }
+    }
+    if all_harness_existing.is_empty() || (all_harness_existing.len() == 1 && other_bodies.is_empty()) {
+        coverage.complete = false;
+    }
     if all_harness_existing.is_empty() {
         return Ok(Vec::new());
     }
@@ -2761,7 +2821,7 @@ fn check_route_clearance(
     // Per-clip metadata: (clip_kind, own_host_body, world_origin).
     let mut clip_meta: BTreeMap<String, (ClipKind, Option<String>, Vec3)> = BTreeMap::new();
     for ec in ws.harness_clips.values() {
-        let host = ec.owner_body.clone().or_else(|| clip_host_bodies.get(&ec.tag).cloned());
+        let host = route.clip_mounts.get(&ec.tag).and_then(|seat| seat.frame_body.clone()).or_else(|| clip_host_bodies.get(&ec.tag).cloned());
         clip_meta.insert(ec.tag.clone(), (ec.clip_kind, host, ec.world_origin));
     }
 
@@ -3089,6 +3149,7 @@ fn check_route_clearance(
             s,
             &json!({ "bodies": all_harness_existing, "against": other_bodies, "exclude_pairs": pass1_exclude }),
         )?;
+        coverage.record(&route.name, pose_label, "chassis", &reply)?;
         for o in reply.get("interferences").and_then(Value::as_array).into_iter().flatten() {
             let a = get_str(o, "a");
             let b = get_str(o, "b");
@@ -3117,6 +3178,7 @@ fn check_route_clearance(
                 s,
                 &json!({ "bodies": seg_bodies, "against": other_bodies, "clearance": clearance_mm }),
             )?;
+            coverage.record(&route.name, pose_label, "near", &reply)?;
             for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(d) = n.get("distance_mm").and_then(Value::as_f64)
                     && d < clearance_mm
@@ -3220,6 +3282,7 @@ fn check_route_clearance(
             s,
             &json!({ "bodies": all_harness_existing, "exclude_pairs": pass2_exclude }),
         )?;
+        coverage.record(&route.name, pose_label, "internal", &reply)?;
         for o in reply.get("interferences").and_then(Value::as_array).into_iter().flatten() {
             let a = get_str(o, "a");
             let b = get_str(o, "b");
@@ -3603,7 +3666,7 @@ fn check_clip_anchoring_and_holes(
         })
         .collect();
 
-    if frame_bodies.is_empty() {
+    if frame_bodies.is_empty() && !ws.harness_clips.values().any(|clip| clip.owner_body.is_some()) {
         return Ok((Vec::new(), Vec::new(), Vec::new(), BTreeMap::new()));
     }
 
@@ -3662,24 +3725,21 @@ fn check_clip_anchoring_and_holes(
 
     for (tag, (clip_pos, clip_axis, explicit_axis, max_od, actual_od, clip_kind, seg_id)) in clips {
         let max_reach = (max_od * 0.5).max(actual_od * 0.5) + extra_reach_mm.max(2.0);
-        // Collect ALL candidate frame faces within `max_reach` (sorted nearest-first) so a nearby
-        // adjacent component wall/cutout never masks the real solid steel floor right beneath the clamp!
-        let mut candidates: Vec<(&str, &solidcraft_kernel::Body, f64, usize)> = Vec::new();
-        for &(name, body, bb) in &frame_bodies {
-            if clip_pos.x < bb.min.x - max_reach
-                || clip_pos.x > bb.max.x + max_reach
-                || clip_pos.y < bb.min.y - max_reach
-                || clip_pos.y > bb.max.y + max_reach
-                || clip_pos.z < bb.min.z - max_reach
-                || clip_pos.z > bb.max.z + max_reach
-            {
-                continue;
-            }
-            if let Some((d, fi)) = body.face_and_dist_at(clip_pos, max_reach) {
-                candidates.push((name, body, d, fi));
-            }
-        }
-        candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+        // Validate the very same seat used to construct this route's hardware.
+        // Do not search for a better-looking face on a neighbouring component.
+        let owner = ws.harness_clips.values().find(|c| c.tag == tag).and_then(|c| c.owner_body.as_deref());
+        let mount = route.clip_mounts.get(&tag);
+        let candidates: Vec<_> = frame_bodies
+            .iter()
+            .filter_map(|&(name, body, _)| {
+                let m = mount?;
+                if m.frame_body.as_deref() != Some(name) || owner.is_some_and(|wanted| name != wanted) {
+                    return None;
+                }
+                let dist = clip_pos.distance(m.surface_point);
+                (dist <= max_reach).then_some((name, body, dist, m))
+            })
+            .collect();
 
         if candidates.is_empty() {
             // Find closest body within 400 mm purely for diagnostic context.
@@ -3713,7 +3773,7 @@ fn check_clip_anchoring_and_holes(
                 clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
                 bolt_point: None,
                 message: format!(
-                    "clip `{tag}` is floating {:.1} mm from nearest frame solid{} (max mounting reach {:.1} mm) — bolt clip flush onto a real structural frame/tray surface",
+                    "clip `{tag}` has no valid mount on its resolved host within reach. Nearest frame solid is {:.1} mm away{} (max reach {:.1} mm)",
                     reported_dist,
                     diag_body.as_deref().map_or(String::new(), |b| format!(" `{b}`")),
                     max_reach
@@ -3723,35 +3783,13 @@ fn check_clip_anchoring_and_holes(
         }
 
         let axis_vec = clip_axis.and_then(unit_dir);
-        let primary_offset = (actual_od * 0.5 + 4.5).clamp(7.0, 13.0);
-        let compact_offset = (actual_od * 0.5 + 3.2).clamp(6.0, 10.5);
-
         let mut verified_hole: Option<ClipMountingHole> = None;
         let mut verified_seated_no_hole: Option<(String, f64, [f64; 3])> = None;
         let mut first_failure: Option<ClipAnchorViolation> = None;
 
-        for (frame_name, frame_body, dist, fi) in candidates {
-            // Resolve exact mounting face surface point & outward normal (toward clip).
-            let (surface_pt, normal) = match solidcraft_kernel::face_surface(frame_body, fi) {
-                Some(solidcraft_kernel::FaceSurface::Plane { point, normal, .. }) => {
-                    let mut n = unit_dir(Vec3::from(normal)).unwrap_or(Vec3::Z);
-                    let sp = project_point_onto_plane(clip_pos, point, n);
-                    if (clip_pos - sp).dot(n) < 0.0 {
-                        n = n * -1.0;
-                    }
-                    (sp, n)
-                }
-                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius, .. }) => {
-                    let a = unit_dir(Vec3::from(axis)).unwrap_or(Vec3::Z);
-                    let on_axis = origin + a * (clip_pos - origin).dot(a);
-                    let n = unit_dir(clip_pos - on_axis).unwrap_or(Vec3::X);
-                    (on_axis + n * radius, n)
-                }
-                _ => {
-                    let n = Vec3::Z;
-                    (clip_pos - n * dist, n)
-                }
-            };
+        for (frame_name, frame_body, dist, seat) in candidates {
+            let surface_pt = seat.surface_point;
+            let normal = seat.surface_normal;
 
             // Explicit `ClipKind::Grommet` OR legacy geometric through-bore bulkhead grommet heuristic.
             let heuristic_grommet =
@@ -3979,39 +4017,19 @@ fn check_clip_anchoring_and_holes(
                 continue;
             }
 
-            // Standard flush-bolted P-clamp: probe lateral mounting ears perpendicular to cable axis for a valid M4 bolt hole with edge margin.
-            let lateral_hint = axis_vec.and_then(|a| normal.cross(a).normalized());
-            let (u, v) = plane_basis(normal, lateral_hint);
-            let mut chosen: Option<(Vec3, bool)> = None;
-            let mut fallback_bolt = surface_pt + u * primary_offset;
-
-            for &off in &[primary_offset, compact_offset] {
-                for &side in &[u, u * -1.0, v, v * -1.0] {
-                    let candidate = surface_pt + side * off;
-                    if !point_backed_by_body(frame_body, candidate, normal) {
-                        continue;
-                    }
-                    let margin_ok = if min_edge_margin_mm > 0.0 {
-                        let (mu, mv) = plane_basis(normal, Some(side));
-                        [mu, mu * -1.0, mv, mv * -1.0]
-                            .iter()
-                            .all(|&d| point_backed_by_body(frame_body, candidate + d * min_edge_margin_mm, normal))
-                    } else {
-                        true
-                    };
-                    if margin_ok {
-                        chosen = Some((candidate, true));
-                        break;
-                    }
-                    if chosen.is_none() {
-                        chosen = Some((candidate, false));
-                        fallback_bolt = candidate;
-                    }
+            // A stricter margin must reject an unsafe ear, never move the hole
+            // to the opposite side while leaving the modeled ear in place.
+            let offset = seat.bolt_side_dir.zip(seat.bolt_offset_mm);
+            let fallback_bolt = offset.map_or(surface_pt, |(side, off)| surface_pt + side * off);
+            let chosen = offset.and_then(|(side, _)| {
+                if !point_backed_by_body(frame_body, fallback_bolt, normal) {
+                    return None;
                 }
-                if chosen.is_some_and(|(_, ok)| ok) {
-                    break;
-                }
-            }
+                let (u, v) = plane_basis(normal, Some(side));
+                let margin_ok = min_edge_margin_mm <= 0.0
+                    || [u, u * -1.0, v, v * -1.0].iter().all(|&d| point_backed_by_body(frame_body, fallback_bolt + d * min_edge_margin_mm, normal));
+                Some((fallback_bolt, margin_ok))
+            });
 
             match chosen {
                 Some((hole_pt, true)) => {
@@ -5083,6 +5101,7 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let nominal_routes: Vec<EvaluatedHarnessRoute> = find_route(s, cmd, req.harness.as_ref())?;
     let mut aggregate = DrcReport { ok: true, ..Default::default() };
     let mut poses_checked = 1_usize;
+    let mut coverage = HarnessClearanceCoverage::new(check_clearance);
 
     // 1. Static nominal pose check.
     for route in &nominal_routes {
@@ -5116,7 +5135,7 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
             clip_host_bodies = hosts;
         }
         if check_clearance {
-            rep.clearance_hits.extend(check_route_clearance(s, route, clearance_mm, None, &clip_host_bodies)?);
+            rep.clearance_hits.extend(check_route_clearance(s, route, clearance_mm, None, &clip_host_bodies, &mut coverage)?);
         }
         if opts.check_port_exit {
             rep.port_exit_violations.extend(check_port_unplug_clearance(s, route, None)?);
@@ -5212,6 +5231,9 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
                 poses_checked += 1;
 
                 let posed_routes: Vec<EvaluatedHarnessRoute> = find_route(&scratch, cmd, req.harness.as_ref())?;
+                if check_clearance && !nominal_routes.iter().map(|r| r.feature_id).eq(posed_routes.iter().map(|r| r.feature_id)) {
+                    coverage.complete = false;
+                }
                 for (nom, posed) in nominal_routes.iter().zip(posed_routes.iter()) {
                     let mut pose_opts = opts;
                     // Static checks (strain relief, plating, static spans, retention, vibration) already checked on nominal; avoid duplicate clutter.
@@ -5228,7 +5250,14 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
                     rep.over_stretch_violations.extend(check_dynamic_overstretch(&nom.segments, &posed.segments, &pose_label));
                     if check_clearance {
                         let empty_hosts = BTreeMap::new();
-                        rep.clearance_hits.extend(check_route_clearance(&mut scratch, posed, clearance_mm, Some(&pose_label), &empty_hosts)?);
+                        rep.clearance_hits.extend(check_route_clearance(
+                            &mut scratch,
+                            posed,
+                            clearance_mm,
+                            Some(&pose_label),
+                            &empty_hosts,
+                            &mut coverage,
+                        )?);
                     }
                     if opts.check_port_exit {
                         rep.port_exit_violations.extend(check_port_unplug_clearance(&mut scratch, posed, Some(&pose_label))?);
@@ -5279,8 +5308,10 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let to_vals = |items: Vec<Value>| items;
+    coverage.complete &= !coverage.passes.is_empty();
     let res = HarnessCheckResult {
-        ok: aggregate.ok,
+        ok: aggregate.ok && (!check_clearance || coverage.complete),
+        clearance_coverage: coverage,
         poses_checked,
         bend_violations: to_vals(aggregate.bend_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         clip_fill_violations: to_vals(aggregate.clip_fill_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
@@ -6249,6 +6280,70 @@ mod clip_dfm_tests {
             json!({"harness": "H_DFM", "check_clearance": false, "check_port_exit": false}),
         );
         (s, chk)
+    }
+
+    #[test]
+    fn closer_vertical_component_cannot_take_a_plate_hole() {
+        let (mut s, before) = setup_plate_harness(3.5, "fir_tree", 30.0);
+        assert_eq!(before["clearance_coverage"]["enabled"], false);
+        assert_eq!(before["clearance_coverage"]["complete"], false);
+        // The side of this neighbouring component is 7.5 mm from the clip, the selected floor 8 mm.
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "name":"Adjacent", "body_name":"Adjacent", "corner":[90.0,37.5,3.5],
+                "length":40.0, "width":20.0, "height":24.0
+            }),
+        );
+        let check = run(&mut s, "harness.check", json!({"check_port_exit":false}));
+        let hole = &check["mounting_holes"][0];
+        assert_eq!(hole["frame_body"], "DeckPlate", "{check}");
+        assert_eq!(hole["hole_xyz_mm"], json!([110.0, 30.0, 3.5]));
+        assert_eq!(hole["surface_normal"], json!([0.0, 0.0, 1.0]));
+        let coverage = &check["clearance_coverage"];
+        assert_eq!(coverage["enabled"], true);
+        assert_eq!(coverage["complete"], true, "{coverage}");
+        assert_eq!(coverage["passes"][0]["pass"], "chassis");
+        assert_eq!(coverage["passes"][1]["pass"], "internal");
+    }
+
+    #[test]
+    fn unresolved_queries_never_count_as_complete_even_without_hits() {
+        let clean = json!({"interferences":[], "unchecked":[], "budget_exceeded":false,
+            "truncated":false, "pairs_not_checked":0, "skipped_pairs":0});
+        for (key, value) in [
+            ("unchecked", json!([{"a":"wire", "b":"panel", "reason":"failed boolean"}])),
+            ("budget_exceeded", json!(true)),
+            ("truncated", json!(true)),
+            ("pairs_not_checked", json!(1)),
+            ("skipped_pairs", json!(1)),
+        ] {
+            let mut partial = clean.clone();
+            partial[key] = value;
+            let mut coverage = super::HarnessClearanceCoverage::new(true);
+            coverage.record("H", Some("rotation=2"), "chassis", &partial).unwrap();
+            coverage.record("H", None, "internal", &clean).unwrap();
+            assert!(!coverage.complete, "{key}");
+            assert_eq!(coverage.passes[0].pose.as_deref(), Some("rotation=2"));
+        }
+        let mut coverage = super::HarnessClearanceCoverage::new(true);
+        assert!(coverage.record("H", None, "internal", &json!({})).is_err());
+        coverage.record("H", None, "near", &json!({"near":[],"unchecked":[],"unchecked_count":1,"truncated":false})).unwrap();
+        assert!(!coverage.complete);
+    }
+
+    #[test]
+    fn saddle_has_no_hole_and_failed_margin_cannot_move_an_ear() {
+        let (_, saddle) = setup_plate_harness(3.5, "printed_saddle", 30.0);
+        assert_eq!(saddle["mounting_holes"], json!([]));
+        assert_eq!(saddle["clip_anchor_violations"], json!([]));
+        let (mut s, original) = setup_plate_harness(3.5, "p_clamp", 48.0);
+        let y = original["mounting_holes"][0]["hole_xyz_mm"][1].as_f64().unwrap();
+        assert!(y > 48.0 && y < 57.0);
+        let strict = run(&mut s, "harness.check", json!({"check_clearance":false, "min_hole_edge_margin_mm":8.0}));
+        assert_eq!(strict["mounting_holes"], json!([]), "{strict}");
+        assert_eq!(strict["clip_anchor_violations"][0]["kind"], "edge_overhang");
     }
 
     #[test]

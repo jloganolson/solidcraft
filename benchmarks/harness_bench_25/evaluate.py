@@ -425,6 +425,9 @@ def evaluate_case(case_dir: Path, target: str, cli_path: str) -> dict[str, Any]:
         result["drc_total_violations"] = total_v
         result["poses_checked"] = int(chk.get("poses_checked", 1))
 
+        coverage = chk.get("clearance_coverage") or {}
+        if coverage.get("enabled") is not True or coverage.get("complete") is not True or not coverage.get("passes"):
+            result["p0_failures"].append("clearance_coverage_incomplete")
         raw_all_pairs = chk.get("all_pairs_brep_collisions")
         all_pairs_brep = (
             int(raw_all_pairs)
