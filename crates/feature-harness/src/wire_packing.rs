@@ -121,6 +121,8 @@ pub struct EvaluatedWire {
     pub required_bend_radius_mm: f64,
     /// Exact C1-continuous 3D centerline pieces (pin stubs + smooth packed/twisted/braided spans).
     pub pieces: Vec<CenterlinePiece>,
+    /// Owning graph segment ID(s) for each entry in `pieces` (lockstep: `piece_segment_ids.len() == pieces.len()`).
+    pub piece_segment_ids: Vec<Vec<String>>,
     /// Exact 3D physical wire arc length (mm).
     pub arc_length_mm: f64,
     /// Certified minimum bend radius along this individual wire.
@@ -908,6 +910,10 @@ struct DraftWire {
     pts: Vec<Vec3>,
     orig_pts: Vec<Vec3>,
     tangents: Vec<Vec3>,
+    /// Global arc-length station for each entry in `pts` (parallel to `pts`, non-decreasing).
+    station_s: Vec<f64>,
+    /// Ordered `(g_start, g_end, seg_id)` intervals along the wire's global spine.
+    seg_ranges: Vec<(f64, f64, String)>,
     /// Optional per-station hollow-sheath bore constraint `(spine_pos, spine_tan, max_center_r_mm)`
     /// for stations inside covered trunks so pairwise wire separation redistributes conductors
     /// tangentially INSIDE the sheath bore instead of bursting out through the sleeve wall!
@@ -1381,6 +1387,67 @@ fn hermite_samples_to_pieces(samples: &[(Vec3, Vec3)]) -> Vec<CenterlinePiece> {
         });
     }
     pieces
+}
+
+/// Fit C1-continuous cubic Bézier spans through `(pos, unit_tangent)` samples while tagging each
+/// emitted piece in exact lockstep with its owning graph segment ID(s) from `station_s`/`seg_ranges`.
+fn hermite_samples_to_pieces_with_segments(
+    samples: &[(Vec3, Vec3)],
+    station_s: &[f64],
+    seg_ranges: &[(f64, f64, String)],
+) -> (Vec<CenterlinePiece>, Vec<Vec<String>>) {
+    if samples.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut pieces = Vec::with_capacity(samples.len() - 1);
+    let mut piece_segment_ids = Vec::with_capacity(samples.len() - 1);
+    for (k, w) in samples.windows(2).enumerate() {
+        let (p0, t0) = w[0];
+        let (p3, t1) = w[1];
+        let chord = p0.distance(p3);
+        if !(chord > 1e-4) {
+            continue;
+        }
+        let chord_dir = (p3 - p0) * (1.0 / chord);
+        let piece = if t0.dot(chord_dir) > 1.0 - 1e-7 && t1.dot(chord_dir) > 1.0 - 1e-7 {
+            CenterlinePiece::Line { a: vec3_to_arr(p0), b: vec3_to_arr(p3) }
+        } else {
+            let cos_a = t0.dot(t1).clamp(-0.98, 1.0);
+            let h_scale = if cos_a < 0.88 {
+                let half = 0.5 * cos_a.acos();
+                let s = half.sin();
+                if s > 1e-6 { ((2.0 / 3.0) * (0.5 * half).tan() / s).clamp(1.0 / 3.0, 0.48) } else { 1.0 / 3.0 }
+            } else {
+                1.0 / 3.0
+            };
+            let h = chord * h_scale;
+            let p1 = p0 + t0 * h;
+            let p2 = p3 - t1 * h;
+            CenterlinePiece::CubicBezier {
+                ctrl: [vec3_to_arr(p0), vec3_to_arr(p1), vec3_to_arr(p2), vec3_to_arr(p3)],
+            }
+        };
+        let mut owners: Vec<String> = Vec::new();
+        if let (Some(&s0), Some(&s1)) = (station_s.get(k), station_s.get(k + 1)) {
+            let sa = s0.min(s1);
+            let sb = s0.max(s1);
+            for (g_start, g_end, seg_id) in seg_ranges {
+                if sb.min(*g_end) - sa.max(*g_start) > 1e-4 && !owners.iter().any(|existing| existing == seg_id) {
+                    owners.push(seg_id.clone());
+                }
+            }
+            if owners.is_empty() && !seg_ranges.is_empty() {
+                let mid = 0.5 * (sa + sb);
+                let idx = seg_ranges.partition_point(|(_, g_end, _)| *g_end < mid).min(seg_ranges.len().saturating_sub(1));
+                if let Some((_, _, seg_id)) = seg_ranges.get(idx) {
+                    owners.push(seg_id.clone());
+                }
+            }
+        }
+        pieces.push(piece);
+        piece_segment_ids.push(owners);
+    }
+    (pieces, piece_segment_ids)
 }
 
 /// Exact monotonic integral `S(s) = ∫_0^s w(u) du` and exact derivative `w(s) = dS/ds` where
@@ -2048,11 +2115,13 @@ pub fn solve_individual_wire_paths(
             let n_samp = ((ft.total_len / 10.0).ceil() as usize).clamp(2, 64);
             let mut pts = Vec::with_capacity(n_samp + 1);
             let mut tangents = Vec::with_capacity(n_samp + 1);
+            let mut station_s = Vec::with_capacity(n_samp + 1);
             for k in 0..=n_samp {
                 let s = ft.total_len * (k as f64) / (n_samp as f64);
                 let fr = ft.eval(s);
                 pts.push(fr.pos);
                 tangents.push(fr.t);
+                station_s.push(s);
             }
             drafts.push(DraftWire {
                 wire_id: wid,
@@ -2077,6 +2146,8 @@ pub fn solve_individual_wire_paths(
                 bore_bounds: vec![None; pts.len()],
                 pts,
                 tangents,
+                station_s,
+                seg_ranges: vec![(0.0, ft.total_len, seg.id.clone())],
                 modified: false,
                 direct_pieces: Some(direct_pieces),
             });
@@ -2243,6 +2314,7 @@ pub fn solve_individual_wire_paths(
 
         // Precompute per-segment packing + twist/braid descriptors along global arc length.
         struct WireSegInfo<'a> {
+            seg_id: &'a str,
             g_start: f64,
             g_end: f64,
             seg_len: f64,
@@ -2292,6 +2364,7 @@ pub fn solve_individual_wire_paths(
             let start_tangent_travel = if forward { seg.start_tangent } else { seg.end_tangent * -1.0 };
             let end_tangent_travel = if forward { seg.end_tangent } else { seg.start_tangent * -1.0 };
             seg_infos.push(WireSegInfo {
+                seg_id: seg.id.as_str(),
                 g_start,
                 g_end,
                 seg_len,
@@ -2419,6 +2492,7 @@ pub fn solve_individual_wire_paths(
         // port stub meeting a downward-sloping continuation segment at a degree-2 branch node) and
         // replace the zero-radius kink with a physical smooth fillet / quarter-circle crown arch.
         struct CornerFillet {
+            s_corner: f64,
             s_cut_lo: f64,
             s_cut_hi: f64,
             apex: Option<(Vec3, Vec3)>,
@@ -2458,10 +2532,10 @@ pub fn solve_individual_wire_paths(
                     }
                     probe += 4.0;
                 }
-                fillets.push(CornerFillet { s_cut_lo: s_a, s_cut_hi: s_b.min(total_spine_len - eff_end_stub), apex: Some((p_apex, n_turn)) });
+                fillets.push(CornerFillet { s_corner, s_cut_lo: s_a, s_cut_hi: s_b.min(total_spine_len - eff_end_stub), apex: Some((p_apex, n_turn)) });
             } else {
                 let cut_fwd = r_arc.min(b.seg_len * 0.45).min((total_spine_len - eff_end_stub - s_corner).max(0.0));
-                fillets.push(CornerFillet { s_cut_lo: s_a, s_cut_hi: s_corner + cut_fwd, apex: None });
+                fillets.push(CornerFillet { s_corner, s_cut_lo: s_a, s_cut_hi: s_corner + cut_fwd, apex: None });
             }
         }
 
@@ -2508,15 +2582,19 @@ pub fn solve_individual_wire_paths(
         let ds_fd = 0.25_f64;
         let mut hermite_pts: Vec<(Vec3, Vec3)> = Vec::with_capacity(s_stations.len() + fillets.len());
         let mut bore_bounds: Vec<Option<(Vec3, Vec3, f64)>> = Vec::with_capacity(s_stations.len() + fillets.len());
+        let mut station_s: Vec<f64> = Vec::with_capacity(s_stations.len() + fillets.len());
         let mut fillet_idx = 0_usize;
         for (idx_s, &s_val) in s_stations.iter().enumerate() {
             // Insert any crown apex whose fillet spans the gap between the previous station and `s_val`.
-            while fillet_idx < fillets.len() && s_val >= fillets[fillet_idx].s_cut_hi - 1.5 {
-                if let Some((p_apex, t_apex)) = fillets[fillet_idx].apex
+            while let Some(fl) = fillets.get(fillet_idx)
+                && s_val >= fl.s_cut_hi - 1.5
+            {
+                if let Some((p_apex, t_apex)) = fl.apex
                     && hermite_pts.last().is_none_or(|(prev, _)| prev.distance(p_apex) > 2.0)
                 {
                     hermite_pts.push((p_apex, t_apex));
                     bore_bounds.push(None);
+                    station_s.push(fl.s_corner);
                 }
                 fillet_idx += 1;
             }
@@ -2561,6 +2639,7 @@ pub fn solve_individual_wire_paths(
                 };
                 hermite_pts.push((pos, t_wire));
                 bore_bounds.push(bound);
+                station_s.push(s_val);
             }
         }
         let start_stub_piece = if eff_start_stub > 1e-4 {
@@ -2574,6 +2653,7 @@ pub fn solve_individual_wire_paths(
             None
         };
         let (pts, tangents): (Vec<Vec3>, Vec<Vec3>) = hermite_pts.into_iter().unzip();
+        let seg_ranges: Vec<(f64, f64, String)> = seg_infos.iter().map(|si| (si.g_start, si.g_end, si.seg_id.to_string())).collect();
         drafts.push(DraftWire {
             wire_id: wid,
             cable_id: rw.connection.cable_id.clone(),
@@ -2597,15 +2677,19 @@ pub fn solve_individual_wire_paths(
             bore_bounds,
             pts,
             tangents,
+            station_s,
+            seg_ranges,
             modified: false,
             direct_pieces: None,
         });
     }
 
-    let build_wire_pieces = |d: &DraftWire, pts: &[Vec3]| -> Vec<CenterlinePiece> {
+    let build_wire_pieces = |d: &DraftWire, pts: &[Vec3]| -> (Vec<CenterlinePiece>, Vec<Vec<String>>) {
         let mut p = Vec::new();
+        let mut piece_segs: Vec<Vec<String>> = Vec::new();
         if let Some(ref st) = d.start_stub_piece {
             p.push(st.clone());
+            piece_segs.push(d.segment_ids.first().cloned().into_iter().collect());
         }
         let m = pts.len();
         let samples: Vec<(Vec3, Vec3)> = if d.modified && m >= 2 {
@@ -2633,11 +2717,14 @@ pub fn solve_individual_wire_paths(
         } else {
             pts.iter().copied().zip(d.tangents.iter().copied()).collect()
         };
-        p.extend(hermite_samples_to_pieces(&samples));
+        let (span_pieces, span_segs) = hermite_samples_to_pieces_with_segments(&samples, &d.station_s, &d.seg_ranges);
+        p.extend(span_pieces);
+        piece_segs.extend(span_segs);
         if let Some(ref en) = d.end_stub_piece {
             p.push(en.clone());
+            piece_segs.push(d.segment_ids.last().cloned().into_iter().collect());
         }
-        p
+        (p, piece_segs)
     };
 
     // Smooth-first STRICTLY LOCAL bend-radius guard: widens bypass bells with pure Laplacian
@@ -2645,15 +2732,16 @@ pub fn solve_individual_wire_paths(
     // widening alone cannot restore `R_min >= target_r`. NEVER shrinks displacements globally across
     // distant segments (e.g. an unrelated tight bend 300 mm away on `orig_pts` can NEVER erase a
     // clean collision bypass elsewhere on the wire!).
-    let apply_bend_guard = |d: &mut DraftWire| -> (Vec<CenterlinePiece>, BendCertification, bool) {
+    let apply_bend_guard = |d: &mut DraftWire| -> (Vec<CenterlinePiece>, Vec<Vec<String>>, BendCertification, bool) {
         if !d.modified
             && let Some(ref direct) = d.direct_pieces
         {
             let beziers = extract_beziers(direct);
             let cert = certify_spans_bend_radius(&beziers);
-            return (direct.clone(), cert, false);
+            let direct_segs = vec![d.segment_ids.first().cloned().into_iter().collect(); direct.len()];
+            return (direct.clone(), direct_segs, cert, false);
         }
-        let mut cur_pieces = build_wire_pieces(d, &d.pts);
+        let (mut cur_pieces, mut cur_piece_segs) = build_wire_pieces(d, &d.pts);
         let mut cert = certify_spans_bend_radius(&extract_beziers(&cur_pieces));
         let mut clamped = false;
         if d.modified && cert.min_radius_mm < d.required_bend_radius_mm {
@@ -2705,11 +2793,11 @@ pub fn solve_individual_wire_paths(
                     };
                     d.pts[k] = d.orig_pts[k] + blended;
                 }
-                cur_pieces = build_wire_pieces(d, &d.pts);
+                (cur_pieces, cur_piece_segs) = build_wire_pieces(d, &d.pts);
                 cert = certify_spans_bend_radius(&extract_beziers(&cur_pieces));
             }
         }
-        (cur_pieces, cert, clamped)
+        (cur_pieces, cur_piece_segs, cert, clamped)
     };
 
     // Round 1: Bézier-aware (t=0.25/0.50/0.75) deterministic mass-weighted 3D pairwise separation.
@@ -2721,7 +2809,7 @@ pub fn solve_individual_wire_paths(
     let mut clamped_flags = vec![false; drafts.len()];
     let mut any_clamped = false;
     for (idx, d) in drafts.iter_mut().enumerate() {
-        let (_, _, clamped) = apply_bend_guard(d);
+        let (_, _, _, clamped) = apply_bend_guard(d);
         if clamped {
             clamped_flags[idx] = true;
             any_clamped = true;
@@ -2733,7 +2821,7 @@ pub fn solve_individual_wire_paths(
 
     let mut out_wires = Vec::with_capacity(drafts.len());
     for mut d in drafts {
-        let (pieces, bend_cert, _) = apply_bend_guard(&mut d);
+        let (pieces, piece_segment_ids, bend_cert, _) = apply_bend_guard(&mut d);
 
         let arc_length_mm: f64 = pieces.iter().map(CenterlinePiece::arc_length_mm).sum();
         if !(arc_length_mm > 1e-3) {
@@ -2753,6 +2841,7 @@ pub fn solve_individual_wire_paths(
             min_bend_factor: d.min_bend_factor,
             required_bend_radius_mm: d.required_bend_radius_mm,
             pieces,
+            piece_segment_ids,
             arc_length_mm,
             bend_cert,
             lay_mode: d.lay_mode,
@@ -4196,6 +4285,269 @@ mod tests {
                     }
                     s += if s < 45.0 || s > ti.total_len - 45.0 { 2.0 } else { 8.0 };
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn piece_segment_ownership_tracks_boundaries_fillets_and_direct_bypass() {
+        // 1. Direct unit test of `hermite_samples_to_pieces_with_segments`:
+        //    - piece starting at `SEG_A.g_end` (100.0 -> 115.0) is tagged strictly `["SEG_B"]`
+        //    - corner-fillet piece straddling `SEG_A.g_end` (90.0 -> 110.0) is tagged `["SEG_A", "SEG_B"]`, never `"SEG_C"`
+        let seg_ranges = vec![
+            (0.0, 100.0, "SEG_A".to_string()),
+            (100.0, 200.0, "SEG_B".to_string()),
+            (200.0, 300.0, "SEG_C".to_string()),
+        ];
+        let samples_boundary = vec![
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(100.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(115.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(200.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(250.0, 0.0, 0.0), Vec3::X),
+        ];
+        let stations_boundary = vec![0.0, 100.0, 115.0, 200.0, 250.0];
+        let (pcs, owners) = hermite_samples_to_pieces_with_segments(&samples_boundary, &stations_boundary, &seg_ranges);
+        assert_eq!(pcs.len(), owners.len());
+        assert_eq!(owners, vec![vec!["SEG_A"], vec!["SEG_B"], vec!["SEG_B"], vec!["SEG_C"]]);
+
+        let samples_fillet = vec![
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(90.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(110.0, 10.0, 0.0), Vec3::Y),
+            (Vec3::new(200.0, 100.0, 0.0), Vec3::Y),
+        ];
+        let stations_fillet = vec![0.0, 90.0, 110.0, 200.0];
+        let (fpcs, fowners) = hermite_samples_to_pieces_with_segments(&samples_fillet, &stations_fillet, &seg_ranges);
+        assert_eq!(fpcs.len(), fowners.len());
+        assert_eq!(fowners[0], vec!["SEG_A"]);
+        assert_eq!(fowners[1], vec!["SEG_A", "SEG_B"]);
+        assert!(!fowners[1].iter().any(|s| s == "SEG_C"));
+        assert_eq!(fowners[2], vec!["SEG_B"]);
+
+        let g18 = WireGauge::parse("18 AWG").expect("18 AWG");
+
+        // 2. End-to-end single-wire direct bypass path: `piece_segment_ids.len() == pieces.len()`
+        //    and every piece is tagged with `["SEG_DIRECT"]`.
+        {
+            let mut nodes = BTreeMap::new();
+            nodes.insert(
+                "J1".into(),
+                ResolvedNode {
+                    id: "J1".into(),
+                    position: Vec3::new(0.0, 0.0, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J1".into(),
+                        exit_dir: Vec3::X,
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 5.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            nodes.insert(
+                "J2".into(),
+                ResolvedNode {
+                    id: "J2".into(),
+                    position: Vec3::new(120.0, 0.0, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J2".into(),
+                        exit_dir: Vec3::new(-1.0, 0.0, 0.0),
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 5.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            let mut net = HarnessNetlist::default();
+            net.connectors.insert("J1".into(), LogicalConnector { refdes: "J1".into(), meta: ConnectorMeta { connector_type: "Generic 1P".into(), pincount: 1, ..ConnectorMeta::default() } });
+            net.connectors.insert("J2".into(), LogicalConnector { refdes: "J2".into(), meta: ConnectorMeta { connector_type: "Generic 1P".into(), pincount: 1, ..ConnectorMeta::default() } });
+            net.cables.insert(
+                "C1".into(),
+                LogicalCable {
+                    id: "C1".into(),
+                    gauge: g18,
+                    insulation: InsulationType::Silicone,
+                    declared_length_m: None,
+                    wirecount: 1,
+                    wires: vec![LogicalWire { index: 1, color: "RD".into(), gauge: g18, insulation: InsulationType::Silicone, od_override_mm: None, shielded: false }],
+                    shield: false,
+                    cable_type: "Power".into(),
+                    mpn: String::new(),
+                    notes: String::new(),
+                },
+            );
+            net.connections.push(NetConnection { from_refdes: "J1".into(), from_pin: 1, to_refdes: "J2".into(), to_pin: 1, cable_id: "C1".into(), wire_index: 1 });
+            let mut port_nodes = BTreeMap::new();
+            port_nodes.insert("J1".into(), "J1".into());
+            port_nodes.insert("J2".into(), "J2".into());
+            let edges = vec![("SEG_DIRECT".into(), "J1".into(), "J2".into())];
+            let (routed, wire_map) = assign_wires_to_segments(&net, &port_nodes, &edges, None);
+            let segs = evaluate_harness_segments(
+                &[SegmentInput {
+                    id: "SEG_DIRECT".into(),
+                    from_node: "J1".into(),
+                    to_node: "J2".into(),
+                    clips: Vec::new(),
+                    waypoints: Vec::new(),
+                    wires: wire_map.get("SEG_DIRECT").into_iter().flatten().map(|w| crate::bundle_od::BundleWire { gauge: w.gauge, insulation: w.insulation, od_override_mm: w.od_override_mm, shielded: w.shielded }).collect(),
+                    fallback_od_mm: None,
+                    covering: None,
+                    slack_fraction: 0.0,
+                    extra_length_mm: 0.0,
+                    is_dynamic: false,
+                    min_bend_factor: 3.0,
+                    min_bend_radius_floor_mm: None,
+                    packing_factor_override: None,
+                }],
+                &nodes,
+            )
+            .expect("eval direct");
+            let (eval_wires, _) = solve_individual_wire_paths(&segs, &nodes, &net, &routed, &BTreeMap::new());
+            assert_eq!(eval_wires.len(), 1);
+            let w = &eval_wires[0];
+            assert!(!w.pieces.is_empty());
+            assert_eq!(w.piece_segment_ids.len(), w.pieces.len());
+            for owners in &w.piece_segment_ids {
+                assert_eq!(owners, &vec!["SEG_DIRECT".to_string()]);
+            }
+        }
+
+        // 3. End-to-end multi-segment + un-apexed corner fillet (`SEG_A -> SEG_B -> SEG_C`):
+        //    verify lockstep length, corner fillet straddle tagged `["SEG_A", "SEG_B"]` (never `"SEG_C"`),
+        //    and pure `SEG_B` / `SEG_C` pieces tagged strictly to their own segments.
+        {
+            let mut nodes = BTreeMap::new();
+            nodes.insert(
+                "J1".into(),
+                ResolvedNode {
+                    id: "J1".into(),
+                    position: Vec3::new(0.0, 0.0, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J1".into(),
+                        exit_dir: Vec3::X,
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 5.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            // 60-degree turn at B1 (`dot = cos(60°) = 0.5 < 0.85` and `>= 0.0` -> un-apexed corner fillet!)
+            nodes.insert("B1".into(), ResolvedNode { id: "B1".into(), position: Vec3::new(100.0, 0.0, 0.0), kind: ResolvedNodeKind::Branch { tangent: None } });
+            nodes.insert("B2".into(), ResolvedNode { id: "B2".into(), position: Vec3::new(150.0, 86.6025, 0.0), kind: ResolvedNodeKind::Branch { tangent: None } });
+            nodes.insert(
+                "J2".into(),
+                ResolvedNode {
+                    id: "J2".into(),
+                    position: Vec3::new(200.0, 173.205, 0.0),
+                    kind: ResolvedNodeKind::Port {
+                        refdes: "J2".into(),
+                        exit_dir: Vec3::new(-0.5, -0.866025, 0.0),
+                        stub_length_mm: 8.0,
+                        internal_length_mm: 5.0,
+                        connector_id: None,
+                        pad_normal: None,
+                    },
+                },
+            );
+            let mut net = HarnessNetlist::default();
+            net.connectors.insert("J1".into(), LogicalConnector { refdes: "J1".into(), meta: ConnectorMeta { connector_type: "Generic 2P".into(), pincount: 2, ..ConnectorMeta::default() } });
+            net.connectors.insert("J2".into(), LogicalConnector { refdes: "J2".into(), meta: ConnectorMeta { connector_type: "Generic 2P".into(), pincount: 2, ..ConnectorMeta::default() } });
+            net.cables.insert(
+                "C2".into(),
+                LogicalCable {
+                    id: "C2".into(),
+                    gauge: g18,
+                    insulation: InsulationType::Silicone,
+                    declared_length_m: None,
+                    wirecount: 2,
+                    wires: vec![
+                        LogicalWire { index: 1, color: "RD".into(), gauge: g18, insulation: InsulationType::Silicone, od_override_mm: None, shielded: false },
+                        LogicalWire { index: 2, color: "BK".into(), gauge: g18, insulation: InsulationType::Silicone, od_override_mm: None, shielded: false },
+                    ],
+                    shield: false,
+                    cable_type: "Power".into(),
+                    mpn: String::new(),
+                    notes: String::new(),
+                },
+            );
+            net.connections.push(NetConnection { from_refdes: "J1".into(), from_pin: 1, to_refdes: "J2".into(), to_pin: 1, cable_id: "C2".into(), wire_index: 1 });
+            net.connections.push(NetConnection { from_refdes: "J1".into(), from_pin: 2, to_refdes: "J2".into(), to_pin: 2, cable_id: "C2".into(), wire_index: 2 });
+            let mut port_nodes = BTreeMap::new();
+            port_nodes.insert("J1".into(), "J1".into());
+            port_nodes.insert("J2".into(), "J2".into());
+            let edges = vec![
+                ("SEG_A".into(), "J1".into(), "B1".into()),
+                ("SEG_B".into(), "B1".into(), "B2".into()),
+                ("SEG_C".into(), "B2".into(), "J2".into()),
+            ];
+            let (routed, wire_map) = assign_wires_to_segments(&net, &port_nodes, &edges, None);
+            let mk_seg = |id: &str, a: &str, b: &str| SegmentInput {
+                id: id.into(),
+                from_node: a.into(),
+                to_node: b.into(),
+                clips: Vec::new(),
+                waypoints: Vec::new(),
+                wires: wire_map.get(id).into_iter().flatten().map(|w| crate::bundle_od::BundleWire { gauge: w.gauge, insulation: w.insulation, od_override_mm: w.od_override_mm, shielded: w.shielded }).collect(),
+                fallback_od_mm: None,
+                covering: None,
+                slack_fraction: 0.0,
+                extra_length_mm: 0.0,
+                is_dynamic: false,
+                min_bend_factor: 3.0,
+                min_bend_radius_floor_mm: None,
+                packing_factor_override: None,
+            };
+            let mut segs = evaluate_harness_segments(&[mk_seg("SEG_A", "J1", "B1"), mk_seg("SEG_B", "B1", "B2"), mk_seg("SEG_C", "B2", "J2")], &nodes)
+                .expect("eval corner");
+            // 3a. Smooth G1 multi-segment route: zero boundary bleed across SEG_A -> SEG_B -> SEG_C.
+            {
+                let (eval_wires, _) = solve_individual_wire_paths(&segs, &nodes, &net, &routed, &BTreeMap::new());
+                assert_eq!(eval_wires.len(), 2);
+                for w in &eval_wires {
+                    assert_eq!(w.piece_segment_ids.len(), w.pieces.len(), "lockstep invariant violated on {}", w.wire_id);
+                    assert!(w.piece_segment_ids.iter().all(|o| !o.is_empty()));
+                    assert!(w.piece_segment_ids.iter().any(|o| o.as_slice() == ["SEG_A"]));
+                    assert!(w.piece_segment_ids.iter().any(|o| o.as_slice() == ["SEG_B"]));
+                    assert!(w.piece_segment_ids.iter().any(|o| o.as_slice() == ["SEG_C"]));
+                    assert!(!w.piece_segment_ids.iter().any(|o| o.iter().any(|s| s == "SEG_A") && o.iter().any(|s| s == "SEG_C")));
+                }
+            }
+            // 3b. Sharp C0 60° corner at B1 (`dot = 0.5 < 0.85` -> un-apexed corner fillet straddling SEG_A -> SEG_B).
+            segs[0].end_tangent = Vec3::X;
+            segs[1].start_tangent = Vec3::new(0.5, 0.8660254, 0.0);
+            let (eval_wires, _) = solve_individual_wire_paths(&segs, &nodes, &net, &routed, &BTreeMap::new());
+            assert_eq!(eval_wires.len(), 2);
+            for w in &eval_wires {
+                assert_eq!(w.piece_segment_ids.len(), w.pieces.len(), "lockstep invariant violated on {}", w.wire_id);
+                assert!(
+                    w.piece_segment_ids.iter().all(|o| !o.is_empty()),
+                    "every piece must have >= 1 owner segment on {}",
+                    w.wire_id
+                );
+                assert!(
+                    w.piece_segment_ids.iter().any(|o| o.as_slice() == ["SEG_A", "SEG_B"]),
+                    "expected un-apexed corner fillet straddling SEG_A -> SEG_B: {:?}",
+                    w.piece_segment_ids
+                );
+                assert!(
+                    !w.piece_segment_ids.iter().any(|o| o.iter().any(|s| s == "SEG_A") && o.iter().any(|s| s == "SEG_C")),
+                    "corner fillet must never bleed between SEG_A and unrelated SEG_C: {:?}",
+                    w.piece_segment_ids
+                );
+                assert!(
+                    w.piece_segment_ids.iter().any(|o| o.as_slice() == ["SEG_B"]),
+                    "expected interior pieces owned strictly by SEG_B: {:?}",
+                    w.piece_segment_ids
+                );
+                assert!(
+                    w.piece_segment_ids.iter().any(|o| o.as_slice() == ["SEG_C"]),
+                    "expected pieces owned strictly by SEG_C: {:?}",
+                    w.piece_segment_ids
+                );
             }
         }
     }

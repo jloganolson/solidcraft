@@ -848,6 +848,7 @@ pub struct HarnessCheckResult {
     pub hairpin_junction_violations: Vec<Value>,
     pub unrestrained_breakout_violations: Vec<Value>,
     pub sheath_inflation_violations: Vec<Value>,
+    pub sheath_failures: Vec<Value>,
     pub wire_overlap_violations: Vec<Value>,
     pub port_strain_advisories: Vec<Value>,
     pub vibration_sag_advisories: Vec<Value>,

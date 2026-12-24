@@ -1092,6 +1092,7 @@ pub(crate) fn eval_harness_route(
     // enlarge the modeled collar. These adjustments may invalidate a hole only.
     let nominal_radii: BTreeMap<_, _> = clip_collar_specs.iter().map(|(tag, spec)| (tag.clone(), spec.2)).collect();
     let mut failed_sheath_segments: BTreeSet<String> = BTreeSet::new();
+    let mut sheath_failures: BTreeMap<String, crate::harness::SheathFailureReason> = BTreeMap::new();
     let mut emitted_sheath_spans: BTreeMap<String, (Vec<CenterlinePiece>, f64)> = BTreeMap::new();
     let mut emitted_cuff_spans: BTreeMap<String, Vec<(Vec<CenterlinePiece>, f64)>> = BTreeMap::new();
     // 5b. In `Individual` mode: sweep EVERY SINGLE PHYSICAL WIRE at exact wire OD + IEC insulation color,
@@ -1323,8 +1324,19 @@ pub(crate) fn eval_harness_route(
             let mut seg_sheath_plan = BTreeMap::new();
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
-                let Some(pk) = segment_packings.get(&seg.id) else { continue };
-                if pk.slots.is_empty() || seg.arc_length_mm < 4.0 {
+                let Some(pk) = segment_packings.get(&seg.id) else {
+                    sheath_failures.insert(seg.id.clone(), crate::harness::SheathFailureReason::EmptyPacking);
+                    continue;
+                };
+                if pk.slots.is_empty() {
+                    sheath_failures.insert(seg.id.clone(), crate::harness::SheathFailureReason::EmptyPacking);
+                    continue;
+                }
+                if seg.arc_length_mm < 4.0 {
+                    sheath_failures.insert(
+                        seg.id.clone(),
+                        crate::harness::SheathFailureReason::TooShort { arc_length_mm: seg.arc_length_mm, min_mm: 4.0 },
+                    );
                     continue;
                 }
                 let raw_trim_start = seg_end_trim(seg, pk, &seg.from_node, true);
@@ -1351,7 +1363,17 @@ pub(crate) fn eval_harness_route(
                     }
                 }
                 let plans = compute_bore_safe_sheath_trim_and_radius(seg, pk, &wire_samples, raw_trim_start, raw_trim_end, wall_t, &protected);
-                let Some(plan) = plans.first() else { continue };
+                let Some(plan) = plans.first() else {
+                    sheath_failures.insert(
+                        seg.id.clone(),
+                        crate::harness::SheathFailureReason::TrimmedEmpty {
+                            arc_length_mm: seg.arc_length_mm,
+                            trim_start_mm: raw_trim_start,
+                            trim_end_mm: raw_trim_end,
+                        },
+                    );
+                    continue;
+                };
                 let r_outer = plan.inner + wall_t;
                 seg_sheath_plan.insert(seg.id.clone(), plans);
                 let rgb = cov
@@ -1368,14 +1390,37 @@ pub(crate) fn eval_harness_route(
                 let Some(cov) = seg.covering.as_ref() else { continue };
                 let Some(plans) = seg_sheath_plan.get(&seg.id) else { continue };
                 let wall = cov.effective_wall_mm().clamp(0.65, 2.0);
-                let sweep = plans.iter().find_map(|&SheathPlan { start: trim_start, end: trim_end, inner: r_inner }| {
+                let mut primary_failure: Option<crate::harness::SheathFailureReason> = None;
+                let mut sweep = None;
+                for &SheathPlan { start: trim_start, end: trim_end, inner: r_inner } in plans {
                     let r_outer = r_inner + wall;
-                    if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 || trim_start + trim_end + 4.0 >= seg.arc_length_mm {
-                        return None;
+                    if seg.bend_cert.has_cusp {
+                        primary_failure.get_or_insert(crate::harness::SheathFailureReason::HasCusp);
+                        continue;
+                    }
+                    if seg.bend_cert.min_radius_mm <= r_outer * 1.05 {
+                        primary_failure.get_or_insert(crate::harness::SheathFailureReason::BendRadiusTooTight {
+                            min_radius_mm: seg.bend_cert.min_radius_mm,
+                            required_mm: r_outer * 1.05,
+                        });
+                        continue;
+                    }
+                    if trim_start + trim_end + 4.0 >= seg.arc_length_mm {
+                        primary_failure.get_or_insert(crate::harness::SheathFailureReason::TrimmedEmpty {
+                            arc_length_mm: seg.arc_length_mm,
+                            trim_start_mm: trim_start,
+                            trim_end_mm: trim_end,
+                        });
+                        continue;
                     }
                     let mut sheath_pieces = trim_centerline_by_arc_length(&seg.pieces, trim_start, trim_end);
                     if sheath_pieces.is_empty() {
-                        return None;
+                        primary_failure.get_or_insert(crate::harness::SheathFailureReason::TrimmedEmpty {
+                            arc_length_mm: seg.arc_length_mm,
+                            trim_start_mm: trim_start,
+                            trim_end_mm: trim_end,
+                        });
+                        continue;
                     }
                     // In `Solid`/`Translucent` mode, slightly lap collinear degree-2 covered trunk joints
                     // (`+0.4 mm`, strictly inside the 4 mm node contact zone) so straight sleeves never show a seam.
@@ -1397,9 +1442,16 @@ pub(crate) fn eval_harness_route(
                             sheath_pieces.push(CenterlinePiece::Line { a: [e_pt.x, e_pt.y, e_pt.z], b: [p_ext.x, p_ext.y, p_ext.z] });
                         }
                     }
-                    let swept = checked_sheath_sweep(&sheath_pieces, r_inner, r_outer)?;
-                    Some((swept, sheath_pieces, trim_start, trim_end, r_inner, r_outer))
-                });
+                    let Some(swept) = checked_sheath_sweep(&sheath_pieces, r_inner, r_outer) else {
+                        primary_failure.get_or_insert(crate::harness::SheathFailureReason::SweepFailed {
+                            r_inner_mm: r_inner,
+                            r_outer_mm: r_outer,
+                        });
+                        continue;
+                    };
+                    sweep = Some((swept, sheath_pieces, trim_start, trim_end, r_inner, r_outer));
+                    break;
+                }
                 if let Some((swept, sheath_pieces, trim_start, trim_end, r_inner, r_outer)) = sweep {
                     if let Some(first) = plans.first()
                         && (r_outer - (first.inner + wall)).abs() > 1e-9
@@ -1497,7 +1549,12 @@ pub(crate) fn eval_harness_route(
                     }
                     if cuffs_ok {
                         failed_sheath_segments.remove(&seg.id);
+                        sheath_failures.remove(&seg.id);
+                    } else {
+                        sheath_failures.insert(seg.id.clone(), crate::harness::SheathFailureReason::CuffFailed);
                     }
+                } else if let Some(reason) = primary_failure {
+                    sheath_failures.insert(seg.id.clone(), reason);
                 }
             }
         }
@@ -1764,7 +1821,13 @@ pub(crate) fn eval_harness_route(
                     continue;
                 }
                 let wr = (w.od_mm * 0.5).max(0.25);
-                for piece in &w.pieces {
+                for (idx, piece) in w.pieces.iter().enumerate() {
+                    if w.piece_segment_ids
+                        .get(idx)
+                        .is_some_and(|owners| !owners.is_empty() && !owners.iter().any(|sid| seg_ids.iter().any(|cs| cs == sid)))
+                    {
+                        continue;
+                    }
                     for k in 0..=12 {
                         let p = eval_centerline_piece(piece, f64::from(k) / 12.0);
                         let rel = p - clip_pos;
@@ -1949,6 +2012,7 @@ pub(crate) fn eval_harness_route(
                 })
                 .collect(),
             failed_sheath_segments,
+            sheath_failures,
             clip_mounts,
             hardware_bodies,
             contact_zones,

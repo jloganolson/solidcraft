@@ -4356,6 +4356,7 @@ mod tests {
                 min_bend_factor: 3.0,
                 required_bend_radius_mm: 10.2,
                 pieces: vec![CenterlinePiece::Line { a, b }],
+                piece_segment_ids: vec![vec![seg.into()]],
                 arc_length_mm: len,
                 bend_cert: BendCertification {
                     min_radius_mm: f64::INFINITY,

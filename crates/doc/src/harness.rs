@@ -657,6 +657,57 @@ pub struct EvaluatedHarnessClip {
     pub world_surface_point: Option<Vec3>,
 }
 
+/// Machine-readable reason why a covered segment's outer sheath solid failed to emit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SheathFailureReason {
+    EmptyPacking,
+    TooShort { arc_length_mm: f64, min_mm: f64 },
+    HasCusp,
+    BendRadiusTooTight { min_radius_mm: f64, required_mm: f64 },
+    TrimmedEmpty { arc_length_mm: f64, trim_start_mm: f64, trim_end_mm: f64 },
+    SweepFailed { r_inner_mm: f64, r_outer_mm: f64 },
+    CuffFailed,
+}
+
+impl SheathFailureReason {
+    /// Stable snake_case diagnostic code matching the serde tag.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyPacking => "empty_packing",
+            Self::TooShort { .. } => "too_short",
+            Self::HasCusp => "has_cusp",
+            Self::BendRadiusTooTight { .. } => "bend_radius_too_tight",
+            Self::TrimmedEmpty { .. } => "trimmed_empty",
+            Self::SweepFailed { .. } => "sweep_failed",
+            Self::CuffFailed => "cuff_failed",
+        }
+    }
+
+    /// Human-readable diagnostic detail including exact numeric thresholds.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::EmptyPacking => "no packed wires in segment cross-section".into(),
+            Self::TooShort { arc_length_mm, min_mm } => {
+                format!("segment arc length {arc_length_mm:.2} mm < minimum {min_mm:.2} mm")
+            }
+            Self::HasCusp => "segment centerline has a geometric cusp".into(),
+            Self::BendRadiusTooTight { min_radius_mm, required_mm } => {
+                format!("segment bend radius {min_radius_mm:.2} mm <= required {required_mm:.2} mm")
+            }
+            Self::TrimmedEmpty { arc_length_mm, trim_start_mm, trim_end_mm } => {
+                format!(
+                    "sheath trimmed empty (arc_length={arc_length_mm:.2} mm, trim_start={trim_start_mm:.2} mm, trim_end={trim_end_mm:.2} mm)"
+                )
+            }
+            Self::SweepFailed { r_inner_mm, r_outer_mm } => {
+                format!("annular sheath sweep failed (r_inner={r_inner_mm:.2} mm, r_outer={r_outer_mm:.2} mm)")
+            }
+            Self::CuffFailed => "peeled sheath termination cuff sweep failed".into(),
+        }
+    }
+}
+
 /// Interior station of a successfully swept covering. The radius is a probe hint only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SheathProbe {
@@ -697,6 +748,8 @@ pub struct EvaluatedHarnessRoute {
     pub sheath_probes: BTreeMap<String, SheathProbe>,
     /// Covered segment IDs whose outer sheath solid failed to emit in individual-wire mode.
     pub failed_sheath_segments: BTreeSet<String>,
+    /// Explicit failure reason for every segment in `failed_sheath_segments` (1:1 key sync).
+    pub sheath_failures: BTreeMap<String, SheathFailureReason>,
     /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
     pub hardware_bodies: Vec<String>,
     /// Per-route mounting decisions, rebuilt with clip bodies and never persisted as design input.
