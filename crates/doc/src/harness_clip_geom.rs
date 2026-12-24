@@ -193,27 +193,27 @@ pub(crate) fn resolve_clip_mount_context(
 
     // For grommets, prefer a face whose normal is aligned with the cable axis, and orient `n_panel`
     // strictly OUTWARD from the solid panel so `sp - n_panel * (panel_t / 2)` lands dead-center in the wall!
-    if clip_kind == ClipKind::Grommet {
-        if let Some(&(idx, _, sp, n)) = candidates.iter().find(|c| c.3.dot(axis_u).abs() > 0.70).or_else(|| candidates.first()) {
-            let fb = &frame_refs[idx].1;
-            let in_neg = fb.contains(sp - n * 0.4) || fb.contains(sp - n * 1.0);
-            let in_pos = fb.contains(sp + n * 0.4) || fb.contains(sp + n * 1.0);
-            let n_panel = if in_pos && !in_neg { n * -1.0 } else { n };
-            let thick = probe_panel_thickness(fb, sp, n_panel, 2.5);
-            return Some(ClipMountContext {
-                axis: axis_u,
-                base_half_w_mm,
-                base_half_len_mm,
-                groove_od_mm,
-                min_bolt_offset_mm,
-                frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
-                surface_point: sp,
-                surface_normal: n_panel,
-                bolt_side_dir: None,
-                bolt_offset_mm: None,
-                panel_thickness_mm: thick,
-            });
-        }
+    if clip_kind == ClipKind::Grommet
+        && let Some(&(idx, _, sp, n)) = candidates.iter().find(|c| c.3.dot(axis_u).abs() > 0.70).or_else(|| candidates.first())
+    {
+        let fb = &frame_refs[idx].1;
+        let in_neg = fb.contains(sp - n * 0.4) || fb.contains(sp - n * 1.0);
+        let in_pos = fb.contains(sp + n * 0.4) || fb.contains(sp + n * 1.0);
+        let n_panel = if in_pos && !in_neg { n * -1.0 } else { n };
+        let thick = probe_panel_thickness(fb, sp, n_panel, 2.5);
+        return Some(ClipMountContext {
+            axis: axis_u,
+            base_half_w_mm,
+            base_half_len_mm,
+            groove_od_mm,
+            min_bolt_offset_mm,
+            frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
+            surface_point: sp,
+            surface_normal: n_panel,
+            bolt_side_dir: None,
+            bolt_offset_mm: None,
+            panel_thickness_mm: thick,
+        });
     }
 
     // For surface-mounted clips, prefer a face mostly perpendicular to the cable axis (`|n · axis| < 0.88`).

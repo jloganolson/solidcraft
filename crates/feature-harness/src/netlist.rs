@@ -574,23 +574,149 @@ fn connector_strip_length_mm(conn: Option<&LogicalConnector>, gauge: WireGauge) 
     strip_length_mm(gauge)
 }
 
-/// Resolve gauge-qualified dual terminal MPNs (e.g. `"39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)"`)
-/// to the exact single terminal MPN matching `gauge` for per-wire From-To CSV rows.
-fn resolve_terminal_mpn_for_gauge(raw: &str, gauge: WireGauge) -> String {
-    let trimmed = raw.trim();
-    let sep = if trimmed.contains(';') { ';' } else if trimmed.contains('|') { '|' } else { return trimmed.to_string(); };
-    let n = gauge.nearest_awg();
-    for part in trimmed.split(sep) {
-        let p = part.trim();
-        let low = p.to_ascii_lowercase();
-        if n <= 16 && low.contains("16awg") {
-            return p.split_whitespace().next().unwrap_or(p).to_string();
+/// Parse an inline AWG gauge or range such as `(16AWG)`, `18-24AWG`, or `18–24 awg`.
+fn parse_inline_awg_range(part: &str) -> Option<(u8, u8)> {
+    let low = part.to_ascii_lowercase();
+    let idx = low.find("awg")?;
+    let before = low.get(..idx)?.trim_end();
+    let tail_start = before
+        .rfind(|c: char| !(c.is_ascii_digit() || c == '-' || c == '–' || c == '—'))
+        .map_or(0, |pos| pos + before.get(pos..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8));
+    let token = before.get(tail_start..)?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let normalized = token.replace(['–', '—'], "-");
+    if let Some((a, b)) = normalized.split_once('-') {
+        let lo = a.trim().parse::<u8>().ok()?;
+        let hi = b.trim().parse::<u8>().ok()?;
+        if lo <= 36 && hi <= 36 {
+            return Some((lo.min(hi), lo.max(hi)));
         }
-        if n >= 18 && (low.contains("18-24") || low.contains("18–24") || low.contains("20-24") || low.contains("22-24")) {
-            return p.split_whitespace().next().unwrap_or(p).to_string();
+        return None;
+    }
+    let single = normalized.parse::<u8>().ok()?;
+    (single <= 36).then_some((single, single))
+}
+
+/// Resolve compact dual-gauge descriptors such as `"DIN46228-16/14AWG"` to one gauge-specific label.
+fn resolve_compact_dual_awg(trimmed: &str, awg: u8) -> Option<String> {
+    let len = trimmed.len();
+    if len < 6 {
+        return None;
+    }
+    let suffix = trimmed.get(len - 3..)?;
+    if !suffix.eq_ignore_ascii_case("awg") {
+        return None;
+    }
+    let body = trimmed.get(..len - 3)?;
+    let sep_pos = body.rfind(['-', '_', ' '])?;
+    let prefix = body.get(..=sep_pos)?;
+    let gauge_pair = body.get(sep_pos + 1..)?;
+    let (a_str, b_str) = gauge_pair.split_once('/')?;
+    let a = a_str.trim().parse::<u8>().ok()?;
+    let b = b_str.trim().parse::<u8>().ok()?;
+    if a > 36 || b > 36 {
+        return None;
+    }
+    let chosen = if awg == a {
+        a
+    } else if awg == b {
+        b
+    } else if awg.abs_diff(a) <= awg.abs_diff(b) {
+        a
+    } else {
+        b
+    };
+    Some(format!("{prefix}{chosen}{suffix}"))
+}
+
+/// Resolve gauge- and OD-qualified multi-option terminal MPNs
+/// (e.g. `"39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)"`, `"43030-0001+0038"`,
+/// `"39-00-0039+0047"`, `"0191930109 / 0191930082"`, or `"DIN46228-16/14AWG"`)
+/// to a single terminal MPN matching `gauge` and `wire_od_mm` for per-wire From-To BOM/CSV rows.
+pub fn resolve_terminal_mpn_for_gauge(raw: &str, gauge: WireGauge, wire_od_mm: f64) -> String {
+    let trimmed = raw.trim();
+    let awg = gauge.nearest_awg();
+    if let Some(compact) = resolve_compact_dual_awg(trimmed, awg) {
+        return compact;
+    }
+
+    let (raw_parts, expand_plus): (Vec<&str>, bool) = if trimmed.contains(';') {
+        (trimmed.split(';').collect(), false)
+    } else if trimmed.contains('|') {
+        (trimmed.split('|').collect(), false)
+    } else if trimmed.contains(" / ") {
+        (trimmed.split(" / ").collect(), false)
+    } else if trimmed.contains('+') {
+        (trimmed.split('+').collect(), true)
+    } else {
+        return trimmed.to_string();
+    };
+
+    let mut candidates: Vec<(usize, String, &str)> = Vec::with_capacity(raw_parts.len());
+    let mut first_prefix: Option<(&str, usize)> = None;
+    for (idx, raw_part) in raw_parts.into_iter().enumerate() {
+        let p = raw_part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let token = p.split_whitespace().next().unwrap_or(p);
+        let expanded = if expand_plus {
+            if idx == 0 {
+                if let Some(dash) = token.rfind('-') {
+                    first_prefix = Some((token.get(..=dash).unwrap_or(""), token.len().saturating_sub(dash + 1)));
+                }
+                token.to_string()
+            } else if !token.contains('-')
+                && let Some((prefix, suf_len)) = first_prefix
+                && token.len() <= suf_len
+            {
+                format!("{prefix}{token}")
+            } else {
+                token.to_string()
+            }
+        } else {
+            token.to_string()
+        };
+        candidates.push((idx, expanded, p));
+    }
+
+    let Some((_, first_mpn, _)) = candidates.first() else {
+        return trimmed.to_string();
+    };
+
+    let mut best: Option<(bool, u8, usize, &str)> = None;
+    for (idx, mpn, raw_part) in &candidates {
+        let spec = if let Some((lo, hi)) = parse_inline_awg_range(raw_part) {
+            Some((lo, hi, None))
+        } else {
+            crate::connector_library::lookup_terminal_awg_od(mpn)
+        };
+        if let Some((awg_min, awg_max, od_range)) = spec
+            && awg >= awg_min
+            && awg <= awg_max
+        {
+            let od_fits = match od_range {
+                None => true,
+                Some((lo, hi)) => wire_od_mm.is_finite() && wire_od_mm >= lo - 1e-6 && wire_od_mm <= hi + 1e-6,
+            };
+            let span = awg_max.saturating_sub(awg_min);
+            let better = match best {
+                None => true,
+                Some((best_od, best_span, best_idx, _)) => {
+                    (od_fits && !best_od)
+                        || (od_fits == best_od && span < best_span)
+                        || (od_fits == best_od && span == best_span && *idx < best_idx)
+                }
+            };
+            if better {
+                best = Some((od_fits, span, *idx, mpn.as_str()));
+            }
         }
     }
-    trimmed.split(sep).next().map(|s| s.split_whitespace().next().unwrap_or(s.trim())).unwrap_or(trimmed).to_string()
+
+    best.map_or_else(|| first_mpn.clone(), |(_, _, _, mpn)| mpn.to_string())
 }
 
 /// Build a complete [`HarnessBom`] + factory From-To table from routed wires and segment lengths.
@@ -602,6 +728,20 @@ pub fn build_harness_bom(
     port_internal_mm: &BTreeMap<String, f64>,
     round_increment_mm: f64,
 ) -> HarnessBom {
+    build_harness_bom_with_wire_lengths(harness_name, netlist, routed_wires, segments, port_internal_mm, round_increment_mm, &BTreeMap::new())
+}
+
+/// Build a complete [`HarnessBom`] using per-conductor evaluated 3D arc lengths when available,
+/// falling back to summed segment centerline lengths if a wire's arc length is absent.
+pub fn build_harness_bom_with_wire_lengths(
+    harness_name: &str,
+    netlist: &HarnessNetlist,
+    routed_wires: &[RoutedWire],
+    segments: &[BomSegmentInput],
+    port_internal_mm: &BTreeMap<String, f64>,
+    round_increment_mm: f64,
+    wire_arc_lengths_mm: &BTreeMap<String, f64>,
+) -> HarnessBom {
     let seg_map: BTreeMap<&str, &BomSegmentInput> = segments.iter().map(|s| (s.segment_id.as_str(), s)).collect();
     let mut wires = Vec::with_capacity(routed_wires.len());
     let mut cable_cut_lengths_m: BTreeMap<String, f64> = BTreeMap::new();
@@ -612,18 +752,33 @@ pub fn build_harness_bom(
     let mut spool_accum: BTreeMap<(String, String, String), (usize, f64)> = BTreeMap::new();
 
     for rw in routed_wires {
-        let mut measured_3d = 0.0_f64;
-        let mut with_slack = 0.0_f64;
+        let mut seg_measured_3d = 0.0_f64;
+        let mut seg_slack_only = 0.0_f64;
+        let mut seg_extra = 0.0_f64;
         for seg_id in &rw.segment_ids {
             if let Some(s) = seg_map.get(seg_id.as_str()) {
-                measured_3d += s.arc_length_mm;
-                with_slack += s.arc_length_mm * (1.0 + s.slack_fraction.max(0.0)) + s.extra_length_mm.max(0.0);
+                seg_measured_3d += s.arc_length_mm;
+                seg_slack_only += s.arc_length_mm * s.slack_fraction.max(0.0);
+                seg_extra += s.extra_length_mm.max(0.0);
             }
         }
+        let wire_id = format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index);
+        let (measured_3d, with_slack) = match wire_arc_lengths_mm.get(&wire_id).copied() {
+            Some(len) if len.is_finite() && len > 0.0 => {
+                let eff_slack_frac = if seg_measured_3d > 1e-6 { seg_slack_only / seg_measured_3d } else { 0.0 };
+                (len, len * (1.0 + eff_slack_frac) + seg_extra)
+            }
+            _ => (seg_measured_3d, seg_measured_3d + seg_slack_only + seg_extra),
+        };
         let int_a = port_internal_mm.get(&rw.connection.from_refdes).copied().unwrap_or(10.0);
         let int_b = port_internal_mm.get(&rw.connection.to_refdes).copied().unwrap_or(10.0);
         let raw_cut = with_slack + int_a.max(0.0) + int_b.max(0.0);
         let cut_mm = round_up_mm(raw_cut, round_increment_mm);
+
+        let wire_od = rw
+            .od_override_mm
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| crate::wire_table::jacket_od_mm(rw.gauge, rw.insulation));
 
         let from_conn = netlist.connectors.get(&rw.connection.from_refdes);
         let to_conn = netlist.connectors.get(&rw.connection.to_refdes);
@@ -631,16 +786,15 @@ pub fn build_harness_bom(
         let to_pin_label = to_conn.map(|c| c.meta.pin_label(rw.connection.to_pin)).unwrap_or_else(|| format!("Pin {}", rw.connection.to_pin));
         let from_terminal_mpn = from_conn
             .and_then(|c| c.meta.terminal_mpn.as_deref())
-            .map(|s| resolve_terminal_mpn_for_gauge(s, rw.gauge))
+            .map(|s| resolve_terminal_mpn_for_gauge(s, rw.gauge, wire_od))
             .unwrap_or_default();
         let to_terminal_mpn = to_conn
             .and_then(|c| c.meta.terminal_mpn.as_deref())
-            .map(|s| resolve_terminal_mpn_for_gauge(s, rw.gauge))
+            .map(|s| resolve_terminal_mpn_for_gauge(s, rw.gauge, wire_od))
             .unwrap_or_default();
 
         let strip_a = connector_strip_length_mm(from_conn, rw.gauge);
         let strip_b = connector_strip_length_mm(to_conn, rw.gauge);
-        let wire_id = format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index);
         let gauge_str = rw.gauge.display_label();
         let ul_style = rw.insulation.recommended_ul_style().to_string();
         let label_text =
@@ -820,5 +974,78 @@ mod tests {
         assert!(ContactPlating::Gold.mismatches(ContactPlating::Tin));
         assert!(!ContactPlating::Tin.mismatches(ContactPlating::Tin));
         assert!(!ContactPlating::Gold.mismatches(ContactPlating::Gold));
+    }
+
+    #[test]
+    fn resolve_terminal_mpn_handles_combined_specs() {
+        use crate::wire_table::jacket_od_mm;
+        let od18_ptfe = jacket_od_mm(WireGauge::Awg(18), InsulationType::Ptfe);
+        let od22_ptfe = jacket_od_mm(WireGauge::Awg(22), InsulationType::Ptfe);
+        let od24_ptfe = jacket_od_mm(WireGauge::Awg(24), InsulationType::Ptfe);
+
+        assert_eq!(resolve_terminal_mpn_for_gauge("43030-0001+0038", WireGauge::Awg(18), od18_ptfe), "43030-0038");
+        assert_eq!(resolve_terminal_mpn_for_gauge("43030-0001+0038", WireGauge::Awg(22), od22_ptfe), "43030-0001");
+
+        assert_eq!(resolve_terminal_mpn_for_gauge("39-00-0039+0047", WireGauge::Awg(18), od18_ptfe), "39-00-0039");
+        assert_eq!(resolve_terminal_mpn_for_gauge("39-00-0039+0047", WireGauge::Awg(22), od22_ptfe), "39-00-0047");
+        assert_eq!(resolve_terminal_mpn_for_gauge("39-00-0039+0047", WireGauge::Awg(24), od24_ptfe), "39-00-0047");
+
+        assert_eq!(resolve_terminal_mpn_for_gauge("0191930109 / 0191930082", WireGauge::Awg(10), 3.9), "0191930109");
+        assert_eq!(resolve_terminal_mpn_for_gauge("0191930109 / 0191930082", WireGauge::Awg(16), 2.05), "0191930082");
+
+        assert_eq!(resolve_terminal_mpn_for_gauge("DIN46228-16/14AWG", WireGauge::Awg(14), 2.55), "DIN46228-14AWG");
+        assert_eq!(resolve_terminal_mpn_for_gauge("DIN46228-16/14AWG", WireGauge::Awg(16), 2.05), "DIN46228-16AWG");
+
+        assert_eq!(
+            resolve_terminal_mpn_for_gauge("39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)", WireGauge::Awg(16), 2.05),
+            "39-00-0078"
+        );
+        assert_eq!(
+            resolve_terminal_mpn_for_gauge("39-00-0078 (16AWG) | 39-00-0039 (18-24AWG)", WireGauge::Awg(20), 1.65),
+            "39-00-0039"
+        );
+
+        assert_eq!(resolve_terminal_mpn_for_gauge("H0,5/14", WireGauge::Awg(20), 1.35), "H0,5/14");
+        assert_eq!(resolve_terminal_mpn_for_gauge("SPH-002T-P0.5S", WireGauge::Awg(26), 0.88), "SPH-002T-P0.5S");
+    }
+
+    #[test]
+    fn bom_uses_individual_wire_arc_lengths_with_fallback() {
+        let mut net = HarnessNetlist::default();
+        net.connectors.insert("J1".into(), LogicalConnector { refdes: "J1".into(), meta: ConnectorMeta { terminal_mpn: Some("43030-0001+0038".into()), ..Default::default() } });
+        net.connectors.insert("J2".into(), LogicalConnector { refdes: "J2".into(), meta: ConnectorMeta::default() });
+        let rw = RoutedWire {
+            connection: NetConnection { from_refdes: "J1".into(), from_pin: 1, cable_id: "W1".into(), wire_index: 1, to_refdes: "J2".into(), to_pin: 1 },
+            segment_ids: vec!["S1".into()],
+            color: "RD".into(),
+            gauge: WireGauge::Awg(18),
+            insulation: InsulationType::Ptfe,
+            od_override_mm: None,
+            shielded: false,
+        };
+        let segs = vec![BomSegmentInput {
+            segment_id: "S1".into(),
+            arc_length_mm: 100.0,
+            slack_fraction: 0.10,
+            extra_length_mm: 5.0,
+            core_od_mm: 2.0,
+            bundle_od_mm: 2.0,
+            covering: None,
+        }];
+        let mut port_int = BTreeMap::new();
+        port_int.insert("J1".into(), 10.0);
+        port_int.insert("J2".into(), 10.0);
+
+        let mut wire_lens = BTreeMap::new();
+        wire_lens.insert("W1:1".into(), 120.0);
+        let bom_ind = build_harness_bom_with_wire_lengths("H", &net, &[rw.clone()], &segs, &port_int, 5.0, &wire_lens);
+        assert_eq!(bom_ind.wires.len(), 1);
+        assert!((bom_ind.wires[0].measured_3d_mm - 120.0).abs() < 1e-9);
+        assert!((bom_ind.wires[0].cut_length_mm - 160.0).abs() < 1e-9); // 120 * 1.10 + 5 + 10 + 10 = 157 -> 160
+        assert_eq!(bom_ind.wires[0].from_terminal_mpn, "43030-0038");
+
+        let bom_fb = build_harness_bom("H", &net, &[rw], &segs, &port_int, 5.0);
+        assert!((bom_fb.wires[0].measured_3d_mm - 100.0).abs() < 1e-9);
+        assert!((bom_fb.wires[0].cut_length_mm - 135.0).abs() < 1e-9); // 100 * 1.10 + 5 + 10 + 10 = 135
     }
 }

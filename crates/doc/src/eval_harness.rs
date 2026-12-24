@@ -16,7 +16,7 @@ use solidcraft_feature_harness::spline_graph::{
     project_point_onto_line, project_point_onto_plane, radial_dir, unit_dir, unit_dir_or,
 };
 use solidcraft_feature_harness::wire_packing::{
-    EvaluatedWire, SheathDisplayMode, WireRenderMode, iec_wire_rgb, solve_individual_wire_paths, trim_centerline_by_arc_length,
+    EvaluatedWire, SheathDisplayMode, WireRenderMode, iec_wire_rgb, sanitize_wire_id, solve_individual_wire_paths, trim_centerline_by_arc_length,
 };
 use solidcraft_feature_harness::wire_table::color_info;
 use solidcraft_geom::{PlaneGeom, Vec3Geom};
@@ -1107,29 +1107,91 @@ pub(crate) fn eval_harness_route(
     let nominal_radii: BTreeMap<_, _> = clip_collar_specs.iter().map(|(tag, spec)| (tag.clone(), spec.2)).collect();
     let mut failed_sheath_segments: BTreeSet<String> = BTreeSet::new();
     let mut sheath_failures: BTreeMap<String, crate::harness::SheathFailureReason> = BTreeMap::new();
+    let mut failed_wires: BTreeMap<String, String> = BTreeMap::new();
     let mut emitted_sheath_spans: BTreeMap<String, (Vec<CenterlinePiece>, f64)> = BTreeMap::new();
     let mut emitted_cuff_spans: BTreeMap<String, Vec<(Vec<CenterlinePiece>, f64)>> = BTreeMap::new();
     // 5b. In `Individual` mode: sweep EVERY SINGLE PHYSICAL WIRE at exact wire OD + IEC insulation color,
     //     plus separate smooth hollow peelable/translucent sheathing over covered trunk spans!
     if run_individual {
+        let mut routed_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut san_to_wids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for rw in &routed_wires {
+            let wid = format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index);
+            *routed_counts.entry(wid.clone()).or_insert(0) += 1;
+            san_to_wids.entry(sanitize_wire_id(&wid)).or_default().insert(wid);
+        }
+        for (wid, count) in &routed_counts {
+            if *count > 1 {
+                failed_wires.insert(wid.clone(), format!("duplicate routed wire id `{wid}` ({count} occurrences)"));
+            }
+        }
+        for (san, wids) in &san_to_wids {
+            if wids.len() > 1 {
+                let list = wids.iter().cloned().collect::<Vec<_>>().join(", ");
+                for wid in wids {
+                    failed_wires.insert(
+                        wid.clone(),
+                        format!("sanitized wire id collision `{san}` shared by [{list}]"),
+                    );
+                }
+            }
+        }
+        let mut eval_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for wire in &evaluated_wires {
-            let wire_r = (wire.od_mm * 0.5).max(0.25);
-            // Skip sweeping severely kinked / near-self-intersecting wires (`R_min <= 2.2 * wire_r`)
-            // so SMLib's strict control-net check never aborts route creation — `EvaluatedWire` still
-            // records the exact `BendViolation` coordinates for `harness.check`!
-            if wire.bend_cert.has_cusp || wire.bend_cert.min_radius_mm <= wire_r * 2.2 {
+            *eval_counts.entry(wire.wire_id.as_str()).or_insert(0) += 1;
+        }
+        for rw in &routed_wires {
+            let wid = format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index);
+            if !eval_counts.contains_key(wid.as_str()) {
+                let msg = if rw.segment_ids.is_empty() {
+                    "routed wire has empty segment path (dropped before centerline evaluation)".to_string()
+                } else {
+                    "routed wire was dropped during centerline evaluation".to_string()
+                };
+                failed_wires.entry(wid).or_insert(msg);
+            }
+        }
+        for (wid, count) in eval_counts {
+            if count > 1 {
+                failed_wires.insert(wid.to_string(), format!("duplicate evaluated wire path `{wid}` ({count} occurrences)"));
+            }
+        }
+        for wire in &evaluated_wires {
+            if failed_wires.contains_key(&wire.wire_id) {
                 continue;
             }
-            let Some((start_pt, start_tan)) = wire.start_point_and_tangent() else { continue };
-            let Some(plane) = Plane::from_normal(start_pt, start_tan) else { continue };
-            let Ok(point_path) = centerline_to_point_path(&wire.pieces) else { continue };
-            if let Ok(swept) = kernel::sweep_point_path_with(&plane, &circle_region(wire_r), &point_path, &SweepControl::default()) {
+            let wire_r = (wire.od_mm * 0.5).max(0.25);
+            // Only skip physically self-intersecting / cusped wires (`R_min <= 1.15 * wire_r`);
+            // try both single-circle and 8-arc validated sweeps so tight valid bends are checked
+            // in B-Rep clearance DRC, and record any omission in `failed_wires` (fail closed!).
+            if wire.bend_cert.has_cusp {
+                failed_wires.insert(wire.wire_id.clone(), "wire centerline has a geometric cusp".into());
+                continue;
+            }
+            if wire.bend_cert.min_radius_mm <= wire_r * 1.15 {
+                failed_wires.insert(
+                    wire.wire_id.clone(),
+                    format!(
+                        "bend radius {:.2} mm <= {:.2} mm (1.15x wire radius {:.2} mm)",
+                        wire.bend_cert.min_radius_mm,
+                        wire_r * 1.15,
+                        wire_r
+                    ),
+                );
+                continue;
+            }
+            if let Some(swept) = checked_wire_sweep(&wire.pieces, wire_r) {
                 let body_name = format!("{}:wire_{}", spec.name, wire.sanitized_id());
                 let mut mb = ModelBody::new(body_name.clone(), swept.with_color(Some(iec_wire_rgb(&wire.color))), f.id);
                 mb.component = f.component;
                 st.bodies.push(mb);
                 created_bodies.push(body_name.clone());
                 segment_bodies.push(body_name);
+            } else {
+                failed_wires.insert(
+                    wire.wire_id.clone(),
+                    format!("wire B-Rep sweep failed validation (r={wire_r:.2} mm, R_min={:.2} mm)", wire.bend_cert.min_radius_mm),
+                );
             }
         }
 
@@ -1724,7 +1786,7 @@ pub(crate) fn eval_harness_route(
                     // Realistic rectangular overmolded USB-C / USB-A plug + tapered strain-relief boot + metallic shell tip.
                     let is_usba = low.contains("usb_a") || low.contains("usb-a") || low.contains("usb3");
                     let (bw, bh, shell_w, shell_h) = if is_usba { (14.6, 7.4, 12.0, 4.5) } else { (11.4, 6.2, 8.4, 2.8) };
-                    let overmold_len = (raw_stub.max(7.5)).min(8.5);
+                    let overmold_len = raw_stub.clamp(7.5, 8.5);
                     let boot_end = (*stub_length_mm - 0.5).clamp(overmold_len + 2.5, 13.5);
                     let mut usb_parts = Vec::new();
                     if let Ok(mut v) = kernel::extrude(&plane, &[rect_region(bw, bh)], 0.0, overmold_len)
@@ -2030,6 +2092,7 @@ pub(crate) fn eval_harness_route(
                 .collect(),
             failed_sheath_segments,
             sheath_failures,
+            failed_wires,
             clip_mounts,
             hardware_bodies,
             contact_zones,
@@ -2161,6 +2224,26 @@ fn min_dist_to_polyline(p: Vec3, pts: &[Vec3]) -> f64 {
         }
     }
     best_sq.sqrt()
+}
+
+/// Validate a solid circular wire sweep before publication, retrying with an
+/// exact 8-arc circle profile when a semicircular spline control net folds on a tight bend.
+fn checked_wire_sweep(pieces: &[CenterlinePiece], radius: f64) -> Option<Body> {
+    let (origin, tangent) = pieces.first()?.start_point_and_tangent()?;
+    let plane = Plane::from_normal(origin, tangent)?;
+    let path = centerline_to_point_path(pieces).ok()?;
+    let sweep = |region| {
+        let body = kernel::sweep_point_path_with(&plane, &region, &path, &SweepControl::default()).ok()?;
+        kernel::check_kept(&body).ok()?;
+        Some(body)
+    };
+    sweep(circle_region(radius)).or_else(|| {
+        let angle = std::f64::consts::FRAC_PI_4;
+        let outer = Loop2 {
+            segs: (0..8).map(|i| Seg2::Arc { center: Vec2::ZERO, radius, start: f64::from(i) * angle, sweep: angle }).collect(),
+        };
+        sweep(Region2 { outer, holes: Vec::new() })
+    })
 }
 
 /// Validate before publication: deferred feature validation would otherwise
@@ -3712,6 +3795,156 @@ mod tests {
                 assert!(x_span > y_span + 4.0, "expected unrotated J_PCB housing X_span ({x_span:.2}) > Y_span ({y_span:.2})");
                 assert!(pin_x_span > pin_y_span + 4.0, "expected unrotated J_PCB pins X_span ({pin_x_span:.2}) > Y_span ({pin_y_span:.2})");
             }
+        }
+    }
+
+    #[test]
+    fn reconciliation_catches_dropped_path_and_sanitized_id_collision() {
+        use crate::FeatureKind;
+        use crate::harness::{RouteNodeSpec, RouteSegmentSpec};
+        use solidcraft_feature_harness::netlist::{HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection};
+        use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+
+        let make_cable = |id: &str, color: &str| LogicalCable {
+            id: id.into(),
+            gauge: WireGauge::Awg(22),
+            insulation: InsulationType::Ptfe,
+            declared_length_m: None,
+            wirecount: 1,
+            wires: vec![LogicalWire {
+                index: 1,
+                color: color.into(),
+                gauge: WireGauge::Awg(22),
+                insulation: InsulationType::Ptfe,
+                od_override_mm: None,
+                shielded: false,
+            }],
+            shield: false,
+            cable_type: String::new(),
+            mpn: String::new(),
+            notes: String::new(),
+        };
+        let add_pair_ports = |doc: &mut Document| {
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: "J_A".into(),
+                        anchor: GeoRef::Point { p: Vec3::new(0.0, 0.0, 0.0) },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(Vec3::X)),
+                        flip_exit: false,
+                        stub_length: Expr::new("4 mm"),
+                        internal_length: Expr::new("5 mm"),
+                        mating_clearance: None,
+                        connector_id: None,
+                        pad_normal: None,
+                        row_dir: None,
+                        meta: ConnectorMeta::default(),
+                    }),
+                },
+                Some("J_A"),
+            )
+            .expect("J_A");
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: "J_B".into(),
+                        anchor: GeoRef::Point { p: Vec3::new(40.0, 0.0, 0.0) },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(-Vec3::X)),
+                        flip_exit: false,
+                        stub_length: Expr::new("4 mm"),
+                        internal_length: Expr::new("5 mm"),
+                        mating_clearance: None,
+                        connector_id: None,
+                        pad_normal: None,
+                        row_dir: None,
+                        meta: ConnectorMeta::default(),
+                    }),
+                },
+                Some("J_B"),
+            )
+            .expect("J_B");
+        };
+        let add_route = |doc: &mut Document, name: &str| {
+            doc.add_feature(
+                FeatureKind::HarnessRoute {
+                    spec: Box::new(HarnessRouteSpec {
+                        name: name.into(),
+                        nodes: vec![
+                            RouteNodeSpec { id: "J_A".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_A".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "J_B".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_B".into(), occurrence_path: Vec::new() } },
+                        ],
+                        segments: vec![RouteSegmentSpec {
+                            id: "SEG_1".into(),
+                            from: "J_A".into(),
+                            to: "J_B".into(),
+                            clips: Vec::new(),
+                            waypoints: Vec::new(),
+                            covering: None,
+                            slack_percent: Expr::new("0"),
+                            extra_length: Expr::new("0 mm"),
+                            is_dynamic: false,
+                            min_bend_factor: Expr::new("3"),
+                            min_bend_radius_floor: None,
+                            fallback_od: None,
+                            lay_mode: None,
+                        }],
+                        netlist_filter: None,
+                        packing_factor: None,
+                        wire_mode: Some(WireRenderMode::Individual),
+                        sheath_mode: Some(SheathDisplayMode::Hidden),
+                        sheath_peel_mm: None,
+                    }),
+                },
+                Some(name),
+            )
+            .expect("route");
+        };
+
+        // 1. Dropped path: loopback wire J_A:1 -> J_A:2 yields empty segment_ids.
+        {
+            let mut doc = Document::new("dropped_wire_path");
+            let mut net = HarnessNetlist::default();
+            for r in ["J_A", "J_B"] {
+                net.connectors.insert(r.into(), LogicalConnector { refdes: r.into(), meta: ConnectorMeta { pincount: 3, ..Default::default() } });
+            }
+            net.cables.insert("W_LOOP".into(), make_cable("W_LOOP", "RD"));
+            net.cables.insert("W_OK".into(), make_cable("W_OK", "BK"));
+            net.connections.push(NetConnection { from_refdes: "J_A".into(), from_pin: 1, cable_id: "W_LOOP".into(), wire_index: 1, to_refdes: "J_A".into(), to_pin: 2 });
+            net.connections.push(NetConnection { from_refdes: "J_A".into(), from_pin: 3, cable_id: "W_OK".into(), wire_index: 1, to_refdes: "J_B".into(), to_pin: 1 });
+            doc.harness_netlist = net;
+            add_pair_ports(&mut doc);
+            add_route(&mut doc, "H_DROP");
+            let st = eval_doc(&doc);
+            let route = st.harness_routes.values().next().expect("route");
+            assert!(route.failed_wires.contains_key("W_LOOP:1"), "expected W_LOOP:1 in failed_wires: {:?}", route.failed_wires);
+            assert!(!route.failed_wires.contains_key("W_OK:1"), "W_OK:1 should succeed: {:?}", route.failed_wires);
+            assert!(st.bodies.iter().any(|b| b.name == "H_DROP:wire_W_OK_1"));
+            assert!(!st.bodies.iter().any(|b| b.name == "H_DROP:wire_W_LOOP_1"));
+        }
+
+        // 2. Sanitized-ID collision: W.A:1 and W_A:1 both sanitize to W_A_1.
+        {
+            let mut doc = Document::new("sanitized_wire_collision");
+            let mut net = HarnessNetlist::default();
+            for r in ["J_A", "J_B"] {
+                net.connectors.insert(r.into(), LogicalConnector { refdes: r.into(), meta: ConnectorMeta { pincount: 2, ..Default::default() } });
+            }
+            net.cables.insert("W.A".into(), make_cable("W.A", "RD"));
+            net.cables.insert("W_A".into(), make_cable("W_A", "BK"));
+            net.connections.push(NetConnection { from_refdes: "J_A".into(), from_pin: 1, cable_id: "W.A".into(), wire_index: 1, to_refdes: "J_B".into(), to_pin: 1 });
+            net.connections.push(NetConnection { from_refdes: "J_A".into(), from_pin: 2, cable_id: "W_A".into(), wire_index: 1, to_refdes: "J_B".into(), to_pin: 2 });
+            doc.harness_netlist = net;
+            add_pair_ports(&mut doc);
+            add_route(&mut doc, "H_COLLIDE");
+            let st = eval_doc(&doc);
+            let route = st.harness_routes.values().next().expect("route");
+            assert!(route.failed_wires.contains_key("W.A:1"), "expected W.A:1 collision failure: {:?}", route.failed_wires);
+            assert!(route.failed_wires.contains_key("W_A:1"), "expected W_A:1 collision failure: {:?}", route.failed_wires);
+            assert!(!st.bodies.iter().any(|b| b.name == "H_COLLIDE:wire_W_A_1"), "ambiguous collided wire body must not be emitted");
         }
     }
 }

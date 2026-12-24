@@ -133,6 +133,14 @@ pub struct EvaluatedWire {
     pub segment_ids: Vec<String>,
 }
 
+/// Sanitize a logical wire identifier into a SolidCraft body-name suffix (e.g. `"W_CAN:1"` -> `"W_CAN_1"`).
+pub fn sanitize_wire_id(wire_id: &str) -> String {
+    wire_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect()
+}
+
 impl EvaluatedWire {
     /// Start point and unit tangent of the physical wire centerline.
     pub fn start_point_and_tangent(&self) -> Option<(Vec3, Vec3)> {
@@ -141,10 +149,7 @@ impl EvaluatedWire {
 
     /// Sanitized body suffix safe for SolidCraft body names (e.g. `"W_CAN_1"`).
     pub fn sanitized_id(&self) -> String {
-        self.wire_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-            .collect()
+        sanitize_wire_id(&self.wire_id)
     }
 }
 

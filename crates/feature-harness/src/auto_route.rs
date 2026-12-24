@@ -172,10 +172,10 @@ struct ConstrainedField<'a, F: ObstacleField> {
 
 impl<F: ObstacleField> ObstacleField for ConstrainedField<'_, F> {
     fn is_free(&mut self, pt: Vec3, r: f64) -> bool {
-        if let Some((lo, hi)) = self.keep_inside_bounds {
-            if pt.x < lo.x + r || pt.x > hi.x - r || pt.y < lo.y + r || pt.y > hi.y - r || pt.z < lo.z + r || pt.z > hi.z - r {
-                return false;
-            }
+        if let Some((lo, hi)) = self.keep_inside_bounds
+            && (pt.x < lo.x + r || pt.x > hi.x - r || pt.y < lo.y + r || pt.y > hi.y - r || pt.z < lo.z + r || pt.z > hi.z - r)
+        {
+            return false;
         }
         for &(lo, hi) in self.keepout_zones {
             if pt.x >= lo.x - r && pt.x <= hi.x + r && pt.y >= lo.y - r && pt.y <= hi.y + r && pt.z >= lo.z - r && pt.z <= hi.z + r {

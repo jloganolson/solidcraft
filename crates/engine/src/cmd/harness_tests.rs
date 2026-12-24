@@ -218,13 +218,56 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
     assert_eq!(check["ok"], true, "expected clean DRC: {check}");
     assert_eq!(check["mounting_holes"].as_array().unwrap().len(), 2, "expected 2 verified SpineRail M4 holes: {check}");
 
-    // 5. Parametric rebuild: shift `spine_z` from 220 mm to 250 mm (+30 mm) and verify exact +30 mm delta!
+    // 5. Parametric rebuild: shift `spine_z` from 220 mm to 250 mm (+30 mm) and verify exact +30 mm centerline
+    //    delta, BOM-to-evaluated-wire parity, and physical bounds (incl. helical twist copper take-up on `seg_trunk`).
+    let bom_before = run(&mut s, "harness.bom", json!({"harness": "H_UMB"}));
+    let pwr_before = bom_before["wires"].as_array().unwrap().iter().find(|w| w["cable_id"] == "W_UMB_PWR").unwrap();
+    let measured_before = pwr_before["measured_3d_mm"].as_f64().unwrap();
+    let ws_before = s.world_state().unwrap();
+    let route_before = ws_before.harness_routes.values().find(|r| r.name == "H_UMB").unwrap();
+    let wire_before = route_before.wires.iter().find(|w| w.wire_id == pwr_before["wire_id"].as_str().unwrap()).unwrap();
+    let centerline_before: f64 = route_before
+        .segments
+        .iter()
+        .filter(|seg| seg.id == "seg_base" || seg.id == "seg_trunk")
+        .map(|seg| seg.arc_length_mm)
+        .sum();
     run(&mut s, "parameters.change", json!({"name": "spine_z", "expression": "250 mm"}));
     let bom_after = run(&mut s, "harness.bom", json!({"harness": "H_UMB"}));
     let pwr_wire = bom_after["wires"].as_array().unwrap().iter().find(|w| w["cable_id"] == "W_UMB_PWR").unwrap();
     let measured_after = pwr_wire["measured_3d_mm"].as_f64().unwrap();
-    // Base (Z=20) straight up to SpinePlate bottom face (Z=250) = exact 230.0 mm!
-    assert!((measured_after - 230.0).abs() < 0.5, "expected ~230 mm after +30 mm shift, got {measured_after} (before total={len_before})");
+    let ws_after = s.world_state().unwrap();
+    let route_after = ws_after.harness_routes.values().find(|r| r.name == "H_UMB").unwrap();
+    let wire_after = route_after.wires.iter().find(|w| w.wire_id == pwr_wire["wire_id"].as_str().unwrap()).unwrap();
+    let centerline_after: f64 = route_after
+        .segments
+        .iter()
+        .filter(|seg| seg.id == "seg_base" || seg.id == "seg_trunk")
+        .map(|seg| seg.arc_length_mm)
+        .sum();
+    // Base (Z=20) straight up to SpinePlate bottom face (Z=220 -> Z=250) = exact 200.0 -> 230.0 mm centerline.
+    assert!((centerline_before - 200.0).abs() < 0.5, "expected ~200 mm centerline before shift, got {centerline_before}");
+    assert!((centerline_after - 230.0).abs() < 0.5, "expected ~230 mm centerline after +30 mm shift, got {centerline_after}");
+    assert!(
+        ((centerline_after - centerline_before) - 30.0).abs() < 0.5,
+        "expected +30 mm centerline shift, got {centerline_before} -> {centerline_after}"
+    );
+    assert!(
+        (measured_before - wire_before.arc_length_mm).abs() < 1e-6,
+        "expected BOM measured_3d_mm ({measured_before}) to match individual wire arc_length_mm ({})",
+        wire_before.arc_length_mm
+    );
+    assert!(
+        (measured_after - wire_after.arc_length_mm).abs() < 1e-6,
+        "expected BOM measured_3d_mm ({measured_after}) to match individual wire arc_length_mm ({})",
+        wire_after.arc_length_mm
+    );
+    assert!(measured_after >= centerline_after, "expected individual wire arc length >= centerline ({centerline_after}), got {measured_after}");
+    let wire_delta = measured_after - measured_before;
+    assert!(
+        (29.5..=35.0).contains(&wire_delta),
+        "expected individual wire delta in [29.5, 35.0] mm (incl. twist take-up), got {measured_before} -> {measured_after} (delta={wire_delta}, before total={len_before})"
+    );
 
     // 6. WireViz comment-preserving sync!
     let sync = run(

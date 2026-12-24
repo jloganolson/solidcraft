@@ -761,6 +761,8 @@ pub struct EvaluatedHarnessRoute {
     pub failed_sheath_segments: BTreeSet<String>,
     /// Explicit failure reason for every segment in `failed_sheath_segments` (1:1 key sync).
     pub sheath_failures: BTreeMap<String, SheathFailureReason>,
+    /// Individual wires that failed to emit a validated B-Rep solid (`wire_id -> diagnostic reason`).
+    pub failed_wires: BTreeMap<String, String>,
     /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
     pub hardware_bodies: Vec<String>,
     /// Per-route mounting decisions, rebuilt with clip bodies and never persisted as design input.

@@ -33,12 +33,12 @@ use solidcraft_feature_harness::drc::{
     ring_lug_expected_stud_axis, run_drc, sample_segment_polyline, segment_min_awg,
 };
 use solidcraft_feature_harness::spline_graph::{CenterlinePiece, ResolvedNodeKind, project_point_onto_plane, unit_dir};
-use solidcraft_feature_harness::wire_packing::{EvaluatedWire, check_individual_wire_bends};
+use solidcraft_feature_harness::wire_packing::{EvaluatedWire, check_individual_wire_bends, sanitize_wire_id};
 use solidcraft_feature_harness::nailboard::{NailboardOptions, flatten_harness};
 use solidcraft_feature_harness::nailboard_scene::{NailboardSceneOptions, SheetPreset, build_nailboard_scene};
 use solidcraft_feature_harness::netlist::{
-    BomSegmentInput, ConnectorMate, HarnessBom, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection, build_harness_bom,
-    format_from_to_csv,
+    BomSegmentInput, ConnectorMate, HarnessBom, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection,
+    build_harness_bom_with_wire_lengths, format_from_to_csv,
 };
 use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
 use solidcraft_geom::Vec3Geom;
@@ -650,7 +650,13 @@ fn build_bom_for_route(s: &Session, route: &EvaluatedHarnessRoute, round_up_mm: 
             covering: seg.covering.clone(),
         })
         .collect();
-    build_harness_bom(&route.name, &s.doc.harness_netlist, &route.routed_wires, &seg_inputs, &port_internal, round_up_mm)
+    let mut wire_arc_lengths: BTreeMap<String, f64> = BTreeMap::new();
+    for w in &route.wires {
+        if w.arc_length_mm.is_finite() && w.arc_length_mm > 0.0 {
+            wire_arc_lengths.insert(w.wire_id.clone(), w.arc_length_mm);
+        }
+    }
+    build_harness_bom_with_wire_lengths(&route.name, &s.doc.harness_netlist, &route.routed_wires, &seg_inputs, &port_internal, round_up_mm, &wire_arc_lengths)
 }
 
 fn route_result_json(cmd: &str, route: &EvaluatedHarnessRoute) -> Result<Value> {
@@ -2938,6 +2944,52 @@ fn check_route_clearance(
         .map(|b| b.name.clone())
         .collect();
 
+    let passes_before = coverage.passes.len();
+    let mut missing_wires: BTreeSet<String> = BTreeSet::new();
+    let mut colliding_sanitized: BTreeSet<String> = BTreeSet::new();
+    if matches!(route.wire_mode, WireRenderMode::Individual) {
+        let mut san_to_wids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut routed_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for rw in &route.routed_wires {
+            let wid = format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index);
+            *routed_counts.entry(wid.clone()).or_insert(0) += 1;
+            san_to_wids.entry(sanitize_wire_id(&wid)).or_default().insert(wid);
+        }
+        let mut eval_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for w in &route.wires {
+            *eval_counts.entry(w.wire_id.as_str()).or_insert(0) += 1;
+            san_to_wids.entry(w.sanitized_id()).or_default().insert(w.wire_id.clone());
+            let wb = format!("{}:wire_{}", route.name, w.sanitized_id());
+            if !existing_non_mesh.contains_key(wb.as_str()) {
+                missing_wires.insert(wb);
+            }
+        }
+        for (san, wids) in &san_to_wids {
+            if wids.len() > 1 {
+                colliding_sanitized.insert(san.clone());
+                missing_wires.insert(format!("{}:wire_{san}", route.name));
+            }
+        }
+        for (wid, count) in &routed_counts {
+            let san = sanitize_wire_id(wid);
+            let wb = format!("{}:wire_{san}", route.name);
+            if *count > 1 || eval_counts.get(wid.as_str()).copied().unwrap_or(0) != 1 || !existing_non_mesh.contains_key(wb.as_str()) {
+                missing_wires.insert(wb);
+            }
+        }
+        for (wid, count) in eval_counts {
+            if count > 1 {
+                missing_wires.insert(format!("{}:wire_{}", route.name, sanitize_wire_id(wid)));
+            }
+        }
+        for wid in route.failed_wires.keys() {
+            missing_wires.insert(format!("{}:wire_{}", route.name, sanitize_wire_id(wid)));
+        }
+    }
+    for wb in &missing_wires {
+        coverage.omit(wb);
+    }
+
     for name in ws.bodies.iter().map(|b| &b.name).chain(&route.bodies) {
         if index.disjoint.contains(name.as_str()) && !all_harness_set.contains(name.as_str()) {
             if !coverage.omitted_bodies.contains(name) && !coverage.disjoint_mesh_bodies.contains(name) {
@@ -2954,12 +3006,25 @@ fn check_route_clearance(
 
     // Build topology lookup tables for exact body classification and minimal mating exemptions.
     let prefix = format!("{}:", route.name);
-    let wire_by_sanitized: BTreeMap<String, usize> = route
-        .wires
-        .iter()
-        .enumerate()
-        .map(|(idx, w)| (w.sanitized_id(), idx))
-        .collect();
+    let mut wire_by_sanitized: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, w) in route.wires.iter().enumerate() {
+        let san = w.sanitized_id();
+        if colliding_sanitized.contains(&san) {
+            continue;
+        }
+        match wire_by_sanitized.entry(san) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let san_key = entry.remove_entry().0;
+                let wb = format!("{}:wire_{san_key}", route.name);
+                colliding_sanitized.insert(san_key);
+                coverage.omit(&wb);
+                missing_wires.insert(wb);
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(idx);
+            }
+        }
+    }
     let seg_ids: BTreeSet<&str> = route.segments.iter().map(|seg| seg.id.as_str()).collect();
     let seg_endpoints: BTreeMap<&str, (&str, &str)> = route
         .segments
@@ -3312,7 +3377,7 @@ fn check_route_clearance(
             let exempt_host: Option<&str> = match body_classes.get(hb.as_str()) {
                 Some(HarnessBodyClass::ClipHardware { tag, is_strap }) => clip_meta.get(tag).and_then(|(k, host, _)| {
                     (matches!(k, ClipKind::Grommet) || (matches!(k, ClipKind::FirTree) && !*is_strap))
-                        .then(|| host.as_deref())
+                        .then_some(host.as_deref())
                         .flatten()
                 }),
                 Some(HarnessBodyClass::PortHardware { refdes }) => port_meta.get(refdes).and_then(|(host, _, _, _)| host.as_deref()),
@@ -3851,6 +3916,21 @@ fn check_route_clearance(
         }
     }
 
+    if !missing_wires.is_empty()
+        && let Some(passes_slice) = coverage.passes.get_mut(passes_before..)
+    {
+        for pass in passes_slice {
+            if pass.pass == "chassis" || pass.pass == "internal" || pass.pass == "near" {
+                pass.complete = false;
+                for wb in &missing_wires {
+                    if !pass.unchecked.iter().any(|v| v.as_str() == Some(wb.as_str())) {
+                        pass.unchecked.push(Value::String(wb.clone()));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(hits)
 }
 
@@ -3904,6 +3984,21 @@ fn wire_owns_clip_at_point(wire: &EvaluatedWire, owned_segs: &BTreeSet<&str>, pt
         }
     }
     false
+}
+
+fn collect_wire_failures(route: &EvaluatedHarnessRoute, pose: Option<&str>, out: &mut Vec<Value>) {
+    for (wire_id, reason) in &route.failed_wires {
+        let san = sanitize_wire_id(wire_id);
+        let mut obj = serde_json::Map::new();
+        obj.insert("route".into(), json!(route.name));
+        obj.insert("wire_id".into(), json!(wire_id));
+        obj.insert("body".into(), json!(format!("{}:wire_{san}", route.name)));
+        obj.insert("reason".into(), json!(reason));
+        if let Some(p) = pose {
+            obj.insert("pose".into(), json!(p));
+        }
+        out.push(Value::Object(obj));
+    }
 }
 
 fn collect_sheath_failures(route: &EvaluatedHarnessRoute, pose: Option<&str>, out: &mut Vec<Value>) {
@@ -5492,8 +5587,10 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut poses_checked = 1_usize;
     let mut coverage = HarnessClearanceCoverage::new(check_clearance);
     let mut sheath_failures: Vec<Value> = Vec::new();
+    let mut wire_failures: Vec<Value> = Vec::new();
     for route in &nominal_routes {
         collect_sheath_failures(route, None, &mut sheath_failures);
+        collect_wire_failures(route, None, &mut wire_failures);
     }
 
     let nominal_world = s.world_state()?;
@@ -5509,10 +5606,18 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
                 FeatureKind::HarnessRoute { spec } if f.id == route.feature_id => spec.netlist_filter.as_deref(),
                 _ => None,
             });
-            rep.completeness_violations.extend(timed!(
+            let comp = timed!(
                 "check_netlist_completeness",
                 check_netlist_completeness(&route.routed_wires, &route.nodes, &s.doc.harness_netlist, route_filter,)
-            ));
+            );
+            if check_clearance {
+                for v in &comp {
+                    if v.kind == "unrouted_wire" {
+                        coverage.omit(&format!("{}:unrouted_{}", route.name, sanitize_wire_id(&v.item_id)));
+                    }
+                }
+            }
+            rep.completeness_violations.extend(comp);
         }
         if !keepouts.is_empty() || keep_inside_env.is_some() {
             rep.keepout_violations.extend(check_keepouts_and_envelope(&route.segments, &keepouts, keep_inside_env.as_ref()));
@@ -5669,7 +5774,49 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
                         rep.port_exit_violations
                             .extend(timed!("check_port_unplug_clearance", check_port_unplug_clearance(&pose_index, posed, Some(&pose_label)))?);
                     }
+                    if opts.check_completeness {
+                        let posed_filter = scratch.doc.features.iter().find_map(|f| match &f.kind {
+                            FeatureKind::HarnessRoute { spec } if f.id == posed.feature_id => spec.netlist_filter.as_deref(),
+                            _ => None,
+                        });
+                        let mut comp = check_netlist_completeness(&posed.routed_wires, &posed.nodes, &scratch.doc.harness_netlist, posed_filter);
+                        for v in &mut comp {
+                            v.message = format!("[{pose_label}] {}", v.message);
+                            if check_clearance && v.kind == "unrouted_wire" {
+                                coverage.omit(&format!("{}:unrouted_{}", posed.name, sanitize_wire_id(&v.item_id)));
+                            }
+                        }
+                        rep.completeness_violations.extend(comp);
+                    }
+                    let mut nom_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for rw in &nom.routed_wires {
+                        *nom_counts.entry(format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index)).or_insert(0) += 1;
+                    }
+                    let mut posed_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    for rw in &posed.routed_wires {
+                        *posed_counts.entry(format!("{}:{}", rw.connection.cable_id, rw.connection.wire_index)).or_insert(0) += 1;
+                    }
+                    let all_wids: BTreeSet<&String> = nom_counts.keys().chain(posed_counts.keys()).collect();
+                    for wid in all_wids {
+                        let nc = nom_counts.get(wid).copied().unwrap_or(0);
+                        let pc = posed_counts.get(wid).copied().unwrap_or(0);
+                        if nc != pc {
+                            let san = sanitize_wire_id(wid);
+                            let wb = format!("{}:wire_{san}", posed.name);
+                            wire_failures.push(json!({
+                                "route": posed.name,
+                                "wire_id": wid,
+                                "body": wb,
+                                "reason": format!("pose routed wire multiplicity mismatch (nominal={nc}, pose={pc})"),
+                                "pose": pose_label,
+                            }));
+                            if check_clearance {
+                                coverage.omit(&wb);
+                            }
+                        }
+                    }
                     collect_sheath_failures(posed, Some(&pose_label), &mut sheath_failures);
+                    collect_wire_failures(posed, Some(&pose_label), &mut wire_failures);
                     rep.recompute_ok();
                     aggregate.extend(rep);
                 }
@@ -5720,7 +5867,7 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
     timings_ms.insert("total".into(), start_check.elapsed().as_secs_f64() * 1000.0);
     let res = HarnessCheckResult {
         timings_ms,
-        ok: aggregate.ok && (!check_clearance || coverage.complete),
+        ok: aggregate.ok && (!check_clearance || coverage.complete) && wire_failures.is_empty(),
         clearance_coverage: coverage,
         poses_checked,
         bend_violations: to_vals(aggregate.bend_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
@@ -5756,6 +5903,7 @@ fn harness_check(s: &mut Session, p: &Value) -> Result<Value> {
             aggregate.sheath_inflation_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect(),
         ),
         sheath_failures,
+        wire_failures,
         wire_overlap_violations: to_vals(aggregate.wire_overlap_violations.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         port_strain_advisories: to_vals(aggregate.port_strain_advisories.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
         vibration_sag_advisories: to_vals(aggregate.vibration_sag_advisories.into_iter().filter_map(|v| serde_json::to_value(v).ok()).collect()),
@@ -6241,7 +6389,7 @@ fn route_relax(s: &mut Session, p: &Value) -> Result<Value> {
                         None
                     };
                     if let Some(tp) = target_pt {
-                        target_sum = target_sum + (tp - node.position);
+                        target_sum += tp - node.position;
                         count += 1;
                     }
                 }
@@ -6490,9 +6638,9 @@ fn route_relax(s: &mut Session, p: &Value) -> Result<Value> {
                         if let Some(cu) = chord.normalized() {
                             let w = if is_bad { 2.0 } else { 1.0 };
                             if sg.to_node == n_spec.id {
-                                tan_acc = tan_acc - cu * w;
+                                tan_acc -= cu * w;
                             } else {
-                                tan_acc = tan_acc + cu * w;
+                                tan_acc += cu * w;
                             }
                         }
                         if is_bad
@@ -9089,5 +9237,299 @@ mod clip_dfm_tests {
             nviols.iter().any(|v| v["kind"] == "port_non_axial_exit"),
             "expected FixedAxial port_non_axial_exit when pad_normal is orthogonal: {nviols:?}"
         );
+    }
+
+    #[test]
+    fn unemitted_wire_fails_clearance_coverage_closed_and_tight_valid_wire_sweeps() {
+        // 1. Positive case: 10 AWG silicone (OD=5.2 mm, r=2.6 mm, 1.15r=2.99 mm, 2.2r=5.72 mm)
+        //    on a ~4.5 mm quarter-circle bend (`1.4r < R_min < 2.2r`) must sweep cleanly via
+        //    `checked_wire_sweep` and report complete coverage with zero wire_failures.
+        {
+            let mut s = Session::new(solidcraft_doc::Document::new("wire_tight_valid"));
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "W_TIGHT", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 1, "colors": ["RD"]}],
+                    "connections": [{"from": "J_A:1", "cable": "W_TIGHT:1", "to": "J_B:1"}]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [0.0, 0.0, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "2 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [18.5, 18.5, 10.0]}, "exit_dir": [0.0, -1.0, 0.0], "stub_length": "2 mm"}));
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_VALID",
+                    "wire_mode": "individual",
+                    "sheath_mode": "hidden",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_A", "to": "J_B", "min_bend_factor": 0.5}]
+                }),
+            );
+            let ws = s.world_state().expect("world state");
+            let route = ws.harness_routes.values().next().expect("route");
+            let wire = route.wires.first().expect("wire");
+            let wr = wire.od_mm * 0.5;
+            assert!(
+                wire.bend_cert.min_radius_mm > wr * 1.15 && wire.bend_cert.min_radius_mm < wr * 2.2,
+                "test geometry must sit in (1.15r, 2.2r): R_min={:.3}, r={wr:.3}",
+                wire.bend_cert.min_radius_mm
+            );
+            assert!(route.failed_wires.is_empty(), "valid tight wire must sweep cleanly: {:?}", route.failed_wires);
+            assert!(ws.bodies.iter().any(|b| b.name == "H_VALID:wire_W_TIGHT_1"), "expected swept wire body in world_state");
+            let chk = run(&mut s, "harness.check", json!({"harness": "H_VALID", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}));
+            assert_eq!(chk["wire_failures"], json!([]), "expected empty wire_failures: {chk}");
+            assert_eq!(chk["clearance_coverage"]["complete"], true, "expected complete coverage: {chk}");
+            assert_eq!(chk["clearance_coverage"]["omitted_bodies"], json!([]), "expected zero omitted_bodies: {chk}");
+        }
+
+        // 2. Negative fail-closed case: 180-deg hairpin (`R_min <= 1.15r`) omits wire solid and
+        //    MUST record failed_wires, wire_failures, omitted_bodies, complete=false, ok=false.
+        {
+            let mut s = Session::new(solidcraft_doc::Document::new("wire_hairpin_omit"));
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "W_TIGHT", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 1, "colors": ["RD"]}],
+                    "connections": [{"from": "J_A:1", "cable": "W_TIGHT:1", "to": "J_B:1"}]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [0.0, 0.0, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "2 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [0.0, 2.5, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "2 mm"}));
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_FAIL",
+                    "wire_mode": "individual",
+                    "sheath_mode": "hidden",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_A", "to": "J_B", "min_bend_factor": 0.5}]
+                }),
+            );
+            let ws = s.world_state().expect("world state");
+            let route = ws.harness_routes.values().next().expect("route");
+            assert!(route.failed_wires.contains_key("W_TIGHT:1"), "hairpin wire must record failed_wires: {:?}", route.failed_wires);
+            let chk = run(&mut s, "harness.check", json!({"harness": "H_FAIL", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}));
+            assert_eq!(chk["ok"], false, "omitted wire must fail ok: {chk}");
+            assert_eq!(chk["clearance_coverage"]["complete"], false, "omitted wire must fail clearance_coverage.complete: {chk}");
+            let omitted = chk["clearance_coverage"]["omitted_bodies"].as_array().expect("omitted_bodies");
+            assert!(omitted.iter().any(|v| v == "H_FAIL:wire_W_TIGHT_1"), "expected H_FAIL:wire_W_TIGHT_1 in omitted_bodies: {omitted:?}");
+            let wf = chk["wire_failures"].as_array().expect("wire_failures");
+            assert!(wf.iter().any(|v| v["wire_id"] == "W_TIGHT:1"), "expected W_TIGHT:1 in wire_failures: {wf:?}");
+            let chk_noclr = run(&mut s, "harness.check", json!({"harness": "H_FAIL", "check_clearance": false, "check_port_exit": false, "check_floating_wires": false}));
+            assert_eq!(chk_noclr["ok"], false, "wire_failures must force ok=false even with check_clearance=false");
+        }
+
+        // 3. Positive-clearance `near` pass MUST also mark `complete=false` and list missing wire in `unchecked`.
+        {
+            let mut s = Session::new(solidcraft_doc::Document::new("wire_hairpin_near"));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"name": "Wall", "body_name": "Wall", "corner": [0.0, 30.0, 0.0], "length": 40.0, "width": 5.0, "height": 30.0}),
+            );
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "W_TIGHT", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 1, "colors": ["RD"]}],
+                    "connections": [{"from": "J_A:1", "cable": "W_TIGHT:1", "to": "J_B:1"}]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [0.0, 0.0, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "2 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [0.0, 2.5, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "2 mm"}));
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_FAIL",
+                    "wire_mode": "individual",
+                    "sheath_mode": "hidden",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_A", "to": "J_B", "min_bend_factor": 0.5}]
+                }),
+            );
+            let chk = run(&mut s, "harness.check", json!({"harness": "H_FAIL", "check_clearance": true, "clearance_mm": 2.0, "check_port_exit": false, "check_floating_wires": false}));
+            assert_eq!(chk["clearance_coverage"]["complete"], false);
+            let passes = chk["clearance_coverage"]["passes"].as_array().expect("passes");
+            for name in ["chassis", "near", "internal"] {
+                let pass = passes.iter().find(|p| p["pass"] == name).unwrap_or_else(|| panic!("missing `{name}` pass in {passes:?}"));
+                assert_eq!(pass["complete"], false, "`{name}` pass must be marked incomplete: {pass}");
+                let unchecked = pass["unchecked"].as_array().expect("unchecked");
+                assert!(
+                    unchecked.iter().any(|v| v == "H_FAIL:wire_W_TIGHT_1"),
+                    "`{name}` pass unchecked must include H_FAIL:wire_W_TIGHT_1: {unchecked:?}"
+                );
+            }
+        }
+
+        // 4. Dropped-path reconciliation: loopback wire (`segment_ids.is_empty()`) fails closed even with `check_completeness=false`.
+        {
+            let mut s = Session::new(solidcraft_doc::Document::new("wire_drop_reconcile"));
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Ring Lug M4", "pincount": 3, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Ring Lug M4", "pincount": 1, "plating": "Tin"}
+                    ],
+                    "cables": [
+                        {"id": "W_LOOP", "gauge": "22 AWG", "insulation": "ptfe", "wirecount": 1, "colors": ["RD"]},
+                        {"id": "W_OK", "gauge": "22 AWG", "insulation": "ptfe", "wirecount": 1, "colors": ["BK"]}
+                    ],
+                    "connections": [
+                        {"from": "J_A:1", "cable": "W_LOOP:1", "to": "J_A:2"},
+                        {"from": "J_A:3", "cable": "W_OK:1", "to": "J_B:1"}
+                    ]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [0.0, 0.0, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "4 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [40.0, 0.0, 10.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "4 mm"}));
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_DROP",
+                    "wire_mode": "individual",
+                    "sheath_mode": "hidden",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_A", "to": "J_B", "min_bend_factor": 3.0}]
+                }),
+            );
+            let chk = run(&mut s, "harness.check", json!({"harness": "H_DROP", "check_completeness": false, "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}));
+            assert_eq!(chk["ok"], false, "dropped path must fail ok: {chk}");
+            assert_eq!(chk["clearance_coverage"]["complete"], false);
+            assert!(chk["clearance_coverage"]["omitted_bodies"].as_array().expect("omitted").iter().any(|v| v == "H_DROP:wire_W_LOOP_1"));
+            assert!(chk["wire_failures"].as_array().expect("wire_failures").iter().any(|v| v["wire_id"] == "W_LOOP:1"));
+        }
+
+        // 5. Sanitized-ID collision rejection: `W.A:1` and `W_A:1` both sanitize to `W_A_1`.
+        {
+            let mut s = Session::new(solidcraft_doc::Document::new("wire_sanitized_collision"));
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Ring Lug M4", "pincount": 2, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Ring Lug M4", "pincount": 2, "plating": "Tin"}
+                    ],
+                    "cables": [
+                        {"id": "W.A", "gauge": "22 AWG", "insulation": "ptfe", "wirecount": 1, "colors": ["RD"]},
+                        {"id": "W_A", "gauge": "22 AWG", "insulation": "ptfe", "wirecount": 1, "colors": ["BK"]}
+                    ],
+                    "connections": [
+                        {"from": "J_A:1", "cable": "W.A:1", "to": "J_B:1"},
+                        {"from": "J_A:2", "cable": "W_A:1", "to": "J_B:2"}
+                    ]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [0.0, 0.0, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "4 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [40.0, 0.0, 10.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "4 mm"}));
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_COLLIDE",
+                    "wire_mode": "individual",
+                    "sheath_mode": "hidden",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_A", "to": "J_B", "min_bend_factor": 3.0}]
+                }),
+            );
+            let ws = s.world_state().expect("world state");
+            let route = ws.harness_routes.values().next().expect("route");
+            assert!(route.failed_wires.contains_key("W.A:1"), "expected W.A:1 in failed_wires: {:?}", route.failed_wires);
+            assert!(route.failed_wires.contains_key("W_A:1"), "expected W_A:1 in failed_wires: {:?}", route.failed_wires);
+            assert!(!ws.bodies.iter().any(|b| b.name == "H_COLLIDE:wire_W_A_1"), "collided wire body must not be emitted");
+            let chk = run(&mut s, "harness.check", json!({"harness": "H_COLLIDE", "check_clearance": true, "clearance_mm": 0.0, "check_port_exit": false, "check_floating_wires": false}));
+            assert_eq!(chk["ok"], false);
+            assert_eq!(chk["clearance_coverage"]["complete"], false);
+            let wf = chk["wire_failures"].as_array().expect("wire_failures");
+            assert!(wf.iter().any(|v| v["wire_id"] == "W.A:1"), "missing W.A:1 in wire_failures: {wf:?}");
+            assert!(wf.iter().any(|v| v["wire_id"] == "W_A:1"), "missing W_A:1 in wire_failures: {wf:?}");
+        }
+
+        // 6. BOM single-MPN resolution (`43030-0001+0038`) and individual conductor arc lengths.
+        {
+            let mut s = Session::new(solidcraft_doc::Document::new("wire_bom_mpn_arc_len"));
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_BOM", "connector_type": "Molex Micro-Fit 3.0", "terminal_mpn": "43030-0001+0038", "pincount": 2, "plating": "Tin"},
+                        {"refdes": "J_FAR", "connector_type": "Molex Micro-Fit 3.0", "pincount": 2, "plating": "Tin"}
+                    ],
+                    "cables": [
+                        {"id": "W_18", "gauge": "18 AWG", "insulation": "ptfe", "wirecount": 1, "colors": ["RD"]},
+                        {"id": "W_22", "gauge": "22 AWG", "insulation": "ptfe", "wirecount": 1, "colors": ["BK"]}
+                    ],
+                    "connections": [
+                        {"from": "J_BOM:1", "cable": "W_18:1", "to": "J_FAR:1"},
+                        {"from": "J_BOM:2", "cable": "W_22:1", "to": "J_FAR:2"}
+                    ]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_BOM", "anchor": {"point": [0.0, 0.0, 10.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "4 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_FAR", "anchor": {"point": [40.0, 20.0, 10.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "4 mm"}));
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_BOM",
+                    "wire_mode": "individual",
+                    "sheath_mode": "hidden",
+                    "nodes": [
+                        {"id": "J_BOM", "kind": "port", "refdes": "J_BOM"},
+                        {"id": "J_FAR", "kind": "port", "refdes": "J_FAR"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_BOM", "to": "J_FAR", "min_bend_factor": 3.0}]
+                }),
+            );
+            let ws = s.world_state().expect("world state");
+            let route = ws.harness_routes.values().next().expect("route");
+            let w18_arc = route.wires.iter().find(|w| w.wire_id == "W_18:1").expect("W_18:1").arc_length_mm;
+            let w22_arc = route.wires.iter().find(|w| w.wire_id == "W_22:1").expect("W_22:1").arc_length_mm;
+            let bom = run(&mut s, "harness.bom", json!({"harness": "H_BOM"}));
+            let rows = bom["wires"].as_array().expect("wires");
+            let r18 = rows.iter().find(|r| r["wire_id"] == "W_18:1").expect("W_18:1 row");
+            let r22 = rows.iter().find(|r| r["wire_id"] == "W_22:1").expect("W_22:1 row");
+            assert_eq!(r18["from_terminal_mpn"], "43030-0038", "18 AWG must resolve to 43030-0038: {r18}");
+            assert_eq!(r22["from_terminal_mpn"], "43030-0001", "22 AWG must resolve to 43030-0001: {r22}");
+            assert!((r18["measured_3d_mm"].as_f64().expect("len18") - w18_arc).abs() < 1e-6);
+            assert!((r22["measured_3d_mm"].as_f64().expect("len22") - w22_arc).abs() < 1e-6);
+        }
     }
 }

@@ -859,6 +859,68 @@ pub fn infer_connector_from_meta(meta: &ConnectorMeta) -> Option<&'static Connec
     None
 }
 
+/// Known standalone crimp-terminal AWG & optional insulation OD ranges (sorted by MPN).
+/// Sources: Molex Micro-Fit 3.0 / Mini-Fit Jr. / VersaKrimp datasheets.
+const KNOWN_TERMINAL_SPECS: &[(&str, u8, u8, Option<(f64, f64)>)] = &[
+    ("0191930080", 14, 16, None),
+    ("0191930082", 14, 16, None),
+    ("0191930106", 10, 12, None),
+    ("0191930109", 10, 12, None),
+    ("0191930200", 8, 8, None),
+    ("0191930202", 8, 8, None),
+    ("39-00-0038", 18, 24, Some((1.30, 3.10))),
+    ("39-00-0039", 18, 24, Some((1.30, 3.10))),
+    ("39-00-0040", 18, 24, Some((1.30, 3.10))),
+    ("39-00-0041", 18, 24, Some((1.30, 3.10))),
+    ("39-00-0046", 22, 28, Some((0.90, 1.80))),
+    ("39-00-0047", 22, 28, Some((0.90, 1.80))),
+    ("39-00-0048", 22, 28, Some((0.90, 1.80))),
+    ("39-00-0049", 22, 28, Some((0.90, 1.80))),
+    ("39-00-0077", 16, 16, Some((1.80, 3.10))),
+    ("39-00-0078", 16, 16, Some((1.80, 3.10))),
+    ("39-00-0079", 16, 16, Some((1.80, 3.10))),
+    ("39-00-0080", 16, 16, Some((1.80, 3.10))),
+    ("43030-0001", 20, 24, Some((1.42, 1.85))),
+    ("43030-0004", 26, 30, Some((0.0, 1.27))),
+    ("43030-0007", 18, 18, Some((0.0, 1.85))),
+    ("43030-0038", 18, 18, Some((0.0, 1.85))),
+    ("43031-0001", 20, 24, Some((1.42, 1.85))),
+    ("43031-0004", 26, 30, Some((0.0, 1.27))),
+    ("43031-0007", 18, 18, Some((0.0, 1.85))),
+    ("43031-0038", 18, 18, Some((0.0, 1.85))),
+];
+
+/// Look up `(awg_min, awg_max, optional_od_range_mm)` for a crimp-terminal MPN.
+///
+/// Checks [`KNOWN_TERMINAL_SPECS`] first, then falls back to [`CONNECTOR_LIBRARY`] and
+/// custom registered connectors.
+pub fn lookup_terminal_awg_od(mpn: &str) -> Option<(u8, u8, Option<(f64, f64)>)> {
+    let needle = mpn.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if let Some(&(_, awg_min, awg_max, od)) = KNOWN_TERMINAL_SPECS.iter().find(|&&(k, _, _, _)| k.eq_ignore_ascii_case(needle)) {
+        return Some((awg_min, awg_max, od));
+    }
+    for entry in CONNECTOR_LIBRARY {
+        for c in entry.crimp_contacts {
+            if c.mpn.eq_ignore_ascii_case(needle) {
+                return Some((c.awg_min, c.awg_max, Some((0.0, c.max_od_mm))));
+            }
+        }
+    }
+    if let Ok(guard) = custom_registry().read() {
+        for entry in guard.iter() {
+            for c in &entry.crimp_contacts {
+                if c.mpn.eq_ignore_ascii_case(needle) {
+                    return Some((c.awg_min, c.awg_max, Some((0.0, c.max_od_mm))));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
