@@ -3357,7 +3357,14 @@ fn check_route_clearance(
                     let b = get_str(n, "b");
                     let (hb, ob) = if all_harness_set.contains(a.as_str()) { (a, b) } else { (b, a) };
                     let near_pt = parse_point3(n.get("from")).or_else(|| parse_point3(n.get("to")));
-                    if near_pt.is_some_and(|pt| in_contact_zone(&route.contact_zones, pt)) {
+                    let in_port_zone = near_pt.is_some_and(|pt| in_contact_zone(&route.contact_zones, pt));
+                    let in_validated_clip_host_zone = near_pt.is_some_and(|pt| {
+                        route.clip_contact_zones.iter().any(|(tag, center, radius)| {
+                            pt.distance(*center) <= *radius
+                                && clip_host_bodies.get(tag.as_str()).is_some_and(|host| host == ob.as_str())
+                        })
+                    });
+                    if in_port_zone || in_validated_clip_host_zone {
                         continue;
                     }
                     let pair_class = match body_classes.get(hb.as_str()) {
@@ -3403,7 +3410,6 @@ fn check_route_clearance(
                     true
                 }
                 (Sheath { seg_id: sa }, SheathCuff { seg_id: sb }) | (SheathCuff { seg_id: sa }, Sheath { seg_id: sb }) if sa == sb => true,
-                (SheathCuff { seg_id: sa }, SheathCuff { seg_id: sb }) if sa == sb => true,
                 // NOTE: Own wire <-> own sheath/cuff is NEVER exempted! Both `:sheath_<seg_id>` and
                 // `:sheath_cuff_<seg_id>_{a,b}` are true hollow annular tubes (`0.0 mm³` when owned
                 // wires stay inside the bore); piercing the wall fails P0 `wire_pierces_own_sheath`!
@@ -3539,17 +3545,18 @@ fn check_route_clearance(
                         if near_shared_branch { None } else { Some("sheath_x_wire") }
                     }
                 }
-                // 5. Sheath × Sheath: exempt ONLY when sharing a node AND centroid <= 4.0 mm of that node!
+                // 5. Sheath × Sheath: exempt ONLY different segments sharing a node AND centroid <= 4.0 mm of that node!
                 (Sheath { seg_id: sa } | SheathCuff { seg_id: sa }, Sheath { seg_id: sb } | SheathCuff { seg_id: sb }) => {
-                    let near_shared_node = center.is_some_and(|c| {
-                        if let (Some(&(a0, a1)), Some(&(b0, b1))) = (seg_endpoints.get(sa.as_str()), seg_endpoints.get(sb.as_str())) {
-                            [a0, a1].iter().any(|&na| {
-                                (na == b0 || na == b1) && node_pos.get(na).is_some_and(|&np| c.distance(np) <= 4.0)
-                            })
-                        } else {
-                            false
-                        }
-                    });
+                    let near_shared_node = sa != sb
+                        && center.is_some_and(|c| {
+                            if let (Some(&(a0, a1)), Some(&(b0, b1))) = (seg_endpoints.get(sa.as_str()), seg_endpoints.get(sb.as_str())) {
+                                [a0, a1].iter().any(|&na| {
+                                    (na == b0 || na == b1) && node_pos.get(na).is_some_and(|&np| c.distance(np) <= 4.0)
+                                })
+                            } else {
+                                false
+                            }
+                        });
                     if near_shared_node { None } else { Some("sheath_x_sheath") }
                 }
                 // 6. Wire × Wire: exempt ONLY for (a) stacked 1-pin RingLug <= stub+3 mm, OR (b) shared Branch <= 5 mm!
@@ -3779,6 +3786,18 @@ fn check_route_clearance(
         }
     }
 
+    if !route.failed_sheath_segments.is_empty() {
+        let pass = coverage.passes.last_mut().ok_or_else(|| EngineError::Other("missing internal clearance pass".into()))?;
+        for seg_id in &route.failed_sheath_segments {
+            let prefix_tag = format!("{}:sheath_{seg_id}:", route.name);
+            if !pass.sheaths_skipped.iter().any(|entry| entry.starts_with(&prefix_tag)) {
+                pass.sheaths_skipped.push(format!("{prefix_tag} missing required sheath or peeled cuff solid"));
+                pass.complete = false;
+                coverage.complete = false;
+            }
+        }
+    }
+
     Ok(hits)
 }
 
@@ -3855,7 +3874,8 @@ fn check_clip_anchoring_and_holes(
     let ws = index.world;
     let frame_bodies = index.frames.as_slice();
 
-    if frame_bodies.is_empty() && !ws.harness_clips.values().any(|clip| clip.owner_body.is_some()) {
+    let no_frame_context = frame_bodies.is_empty() && !ws.harness_clips.values().any(|clip| clip.owner_body.is_some());
+    if no_frame_context && route.failed_sheath_segments.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new(), BTreeMap::new()));
     }
 
@@ -3874,9 +3894,11 @@ fn check_clip_anchoring_and_holes(
     // Collect every unique clip referenced by `route` along with its `ClipKind`, primary segment ID,
     // explicit axis (if declared), and largest actual swept outer OD (including any protective sheath!).
     let mut clips: BTreeMap<String, (Vec3, Option<Vec3>, Option<Vec3>, f64, f64, ClipKind, String)> = BTreeMap::new();
+    let mut clip_owned_segs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for seg in &route.segments {
         let seg_od = effective_covered_od_mm(seg).max(2.0);
         for cs in &seg.clip_stations {
+            clip_owned_segs.entry(cs.tag.clone()).or_default().insert(seg.id.clone());
             if let Some(eval_clip) = ws.harness_clips.values().find(|c| c.tag == cs.tag) {
                 let exp_ax = if explicit_axis_tags.contains(&cs.tag) { eval_clip.world_axis } else { None };
                 clips
@@ -3897,6 +3919,7 @@ fn check_clip_anchoring_and_holes(
             if let Some(node) = route.nodes.get(nid)
                 && let ResolvedNodeKind::Clip { tag, axis, max_bundle_od_mm, .. } = &node.kind
             {
+                clip_owned_segs.entry(tag.clone()).or_default().insert(seg.id.clone());
                 let kind = ws.harness_clips.values().find(|c| c.tag == *tag).map_or(ClipKind::PClamp, |c| c.clip_kind);
                 let exp_ax = if explicit_axis_tags.contains(tag) { *axis } else { None };
                 clips
@@ -3913,6 +3936,38 @@ fn check_clip_anchoring_and_holes(
     let mut clip_host_bodies: BTreeMap<String, String> = BTreeMap::new();
 
     for (tag, (clip_pos, clip_axis, explicit_axis, max_od, actual_od, clip_kind, seg_id)) in clips {
+        let failed_segs: Vec<&str> = clip_owned_segs
+            .get(&tag)
+            .into_iter()
+            .flatten()
+            .filter(|sid| route.failed_sheath_segments.contains(sid.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !failed_segs.is_empty() {
+            let host_name = route
+                .clip_mounts
+                .get(&tag)
+                .and_then(|m| m.frame_body.clone())
+                .or_else(|| ws.harness_clips.values().find(|c| c.tag == tag).and_then(|c| c.owner_body.clone()));
+            violations.push(ClipAnchorViolation {
+                clip_tag: tag.clone(),
+                kind: "missing_sheath".into(),
+                distance_to_frame_mm: 0.0,
+                max_reach_mm: 0.0,
+                nearest_body: host_name,
+                clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                bolt_point: None,
+                message: format!(
+                    "clip `{tag}` ({}) owns covered segment(s) [{}] whose outer sheath solid failed to emit — cannot verify clip anchoring, mounting holes, or host clearance exemptions",
+                    clip_kind.as_str(),
+                    failed_segs.join(", ")
+                ),
+            });
+            continue;
+        }
+        if no_frame_context {
+            continue;
+        }
         let max_reach = (max_od * 0.5).max(actual_od * 0.5) + extra_reach_mm.max(2.0);
         // Validate the very same seat used to construct this route's hardware.
         // Do not search for a better-looking face on a neighbouring component.
@@ -7567,5 +7622,634 @@ mod clip_dfm_tests {
             bad["brep_collision_counts"]["chassis_x_port"].as_u64().unwrap_or(0) >= 1,
             "expected chassis_x_port on P1S_ForeignRail: {bad}"
         );
+    }
+
+    fn assert_zero_kernel_intersection(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, label: &str) {
+        let inter = solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Intersect)
+            .unwrap_or_else(|e| panic!("direct kernel boolean intersect failed (fail-closed) for {label}: {e}"));
+        if let Some(solid) = inter {
+            let mass = solidcraft_kernel::measure_mass(&solid)
+                .unwrap_or_else(|e| panic!("direct kernel measure_mass failed (fail-closed) for {label}: {e}"));
+            assert!(
+                mass.volume <= 1e-4,
+                "non-zero direct kernel intersection for {label}: vol={:.6} mm³",
+                mass.volume
+            );
+        }
+    }
+
+    #[test]
+    fn failed_sheath_blocks_clip_anchoring_holes_and_host_exemptions() {
+        const P_CLAMP_ENV_OFFSET: f64 = 3.27 + 4.5;
+
+        let build_scene = |with_kink: bool| -> Session {
+            let mut s = Session::new(solidcraft_doc::Document::new(if with_kink { "failed_sheath_kink" } else { "failed_sheath_ctrl" }));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"name": "Deck", "body_name": "Deck", "corner": [0.0, -60.0, 0.0], "length": 240.0, "width": 120.0, "height": 4.0}),
+            );
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Generic 2P", "pincount": 2, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Generic 2P", "pincount": 2, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "C_PWR", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 2, "colors": ["RD", "BK"]}],
+                    "connections": [
+                        {"from": "J_A:1", "cable": "C_PWR:1", "to": "J_B:1"},
+                        {"from": "J_A:2", "cable": "C_PWR:2", "to": "J_B:2"}
+                    ]
+                }),
+            );
+            run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [20.0, 0.0, 18.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [220.0, 0.0, 18.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(
+                &mut s,
+                "harness.clip.create",
+                json!({"tag": "CL_P", "anchor": {"face": [75.0, 0.0, 4.0], "body": "Deck"}, "axis": [1.0, 0.0, 0.0], "normal_offset": "14 mm", "max_bundle_od": "18 mm", "clip_kind": "p_clamp"}),
+            );
+            run(
+                &mut s,
+                "harness.clip.create",
+                json!({"tag": "CL_S", "anchor": {"face": [165.0, 0.0, 4.0], "body": "Deck"}, "axis": [1.0, 0.0, 0.0], "normal_offset": "14 mm", "max_bundle_od": "18 mm", "clip_kind": "printed_saddle"}),
+            );
+            let waypoints = if with_kink {
+                json!([[118.0, 0.0, 18.0], [120.0, 12.0, 18.0], [122.0, 0.0, 18.0]])
+            } else {
+                json!([])
+            };
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_SHEATH",
+                    "wire_mode": "individual",
+                    "sheath_mode": "solid",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{
+                        "id": "SEG_1",
+                        "from": "J_A",
+                        "to": "J_B",
+                        "clips": ["CL_P", "CL_S"],
+                        "waypoints": waypoints,
+                        "covering": {"kind": "pvc_sleeve", "wall_mm": 1.2}
+                    }]
+                }),
+            );
+            s
+        };
+
+        // Failed sheath (tight bend R_min <= 1.05 * r_outer skips sheath sweep).
+        let mut s = build_scene(true);
+        let ws = s.world_state().expect("world state");
+        let route = ws.harness_routes.values().next().expect("route").clone();
+        assert!(route.failed_sheath_segments.contains("SEG_1"), "SEG_1 must be recorded as failed sheath");
+        assert!(route.sheath_bodies.is_empty(), "sheath sweep must be skipped on tight bend");
+
+        // Nominal covered collar/saddle sizing must still be preserved.
+        let cov_r = solidcraft_feature_harness::drc::effective_covered_radius_mm(&route.segments[0]);
+        let p_mount = route.clip_mounts.get("CL_P").expect("CL_P mount");
+        let s_mount = route.clip_mounts.get("CL_S").expect("CL_S mount");
+        assert!(
+            p_mount.min_bolt_offset_mm - P_CLAMP_ENV_OFFSET >= cov_r - 1e-6,
+            "CL_P nominal covered sizing lost: swept_r={:.3}, cov_r={:.3}",
+            p_mount.min_bolt_offset_mm - P_CLAMP_ENV_OFFSET,
+            cov_r
+        );
+        assert!(
+            s_mount.base_half_w_mm >= cov_r + 0.25 + 3.8 + 1.0 - 1e-6,
+            "CL_S nominal covered saddle sizing lost: base_half_w={:.3}, cov_r={:.3}",
+            s_mount.base_half_w_mm,
+            cov_r
+        );
+
+        // Direct anchor helper check: zero holes, zero clip_host_bodies exemptions, missing_sheath on both clips.
+        {
+            let index = super::PoseBodyIndex::new(&ws, 0.0).expect("pose index");
+            let (violations, holes, _adv, hosts) = super::check_clip_anchoring_and_holes(&mut s, &index, &route, 12.0, 3.5).expect("anchor check");
+            assert!(holes.is_empty(), "failed sheath must emit zero mounting holes: {holes:?}");
+            assert!(hosts.is_empty(), "failed sheath must emit zero clip_host_bodies exemptions: {hosts:?}");
+            for tag in ["CL_P", "CL_S"] {
+                assert!(
+                    violations.iter().any(|v| v.clip_tag == tag && v.kind == "missing_sheath"),
+                    "expected missing_sheath violation on {tag}: {violations:?}"
+                );
+            }
+        }
+
+        // harness.check with check_clearance: false AND check_clearance: true.
+        for check_clr in [false, true] {
+            let chk = run(
+                &mut s,
+                "harness.check",
+                json!({
+                    "harness": "H_SHEATH",
+                    "check_clearance": check_clr,
+                    "check_port_exit": false,
+                    "check_floating_wires": false,
+                    "check_bend_radius": false,
+                    "check_wire_overlaps": false
+                }),
+            );
+            assert_eq!(chk["ok"], false, "failed sheath must fail harness.check (check_clearance={check_clr}): {chk}");
+            assert_eq!(chk["mounting_holes"].as_array().map(Vec::len).unwrap_or(99), 0, "zero mounting holes expected: {chk}");
+            let cavs = chk["clip_anchor_violations"].as_array().expect("clip_anchor_violations");
+            for tag in ["CL_P", "CL_S"] {
+                assert!(
+                    cavs.iter().any(|v| v["clip_tag"] == tag && v["kind"] == "missing_sheath"),
+                    "missing_sheath expected on {tag} (check_clearance={check_clr}): {chk}"
+                );
+            }
+            if check_clr {
+                assert_eq!(
+                    chk["clearance_coverage"]["complete"], false,
+                    "failed sheath must report incomplete containment when check_clearance=true: {chk}"
+                );
+            }
+        }
+
+        // Positive control: straight segment sweeps sheath cleanly and passes end-to-end.
+        let mut ctrl = build_scene(false);
+        let ctrl_ws = ctrl.world_state().expect("ctrl world state");
+        let ctrl_route = ctrl_ws.harness_routes.values().next().expect("ctrl route");
+        assert!(ctrl_route.failed_sheath_segments.is_empty(), "control must have zero failed sheaths");
+        assert_eq!(ctrl_route.sheath_bodies.len(), 1, "control must emit sheath body");
+        let ctrl_chk = run(
+            &mut ctrl,
+            "harness.check",
+            json!({
+                "harness": "H_SHEATH",
+                "check_clearance": true,
+                "check_port_exit": false,
+                "check_floating_wires": false
+            }),
+        );
+        assert_eq!(ctrl_chk["ok"], true, "positive control must pass: {ctrl_chk}");
+        assert_eq!(ctrl_chk["clearance_coverage"]["complete"], true, "control coverage must be complete: {ctrl_chk}");
+        assert_eq!(ctrl_chk["mounting_holes"].as_array().map(Vec::len).unwrap_or(0), 1, "control must emit CL_P hole: {ctrl_chk}");
+
+        // Direct-kernel 0.0 mm³ intersection checks on the positive control across wire / sheath / clips.
+        let ctrl_wires: Vec<_> = ctrl_ws.bodies.iter().filter(|b| b.name.starts_with("H_SHEATH:wire_")).collect();
+        let ctrl_sheath = ctrl_ws.bodies.iter().find(|b| b.name == "H_SHEATH:sheath_SEG_1").expect("ctrl sheath");
+        let ctrl_clips: Vec<_> = ctrl_ws.bodies.iter().filter(|b| b.name.starts_with("H_SHEATH:clip_")).collect();
+        assert_eq!(ctrl_wires.len(), 2, "expected 2 wires on control");
+        assert!(!ctrl_clips.is_empty(), "expected CL_P and CL_S hardware bodies on control");
+        for w in &ctrl_wires {
+            assert_zero_kernel_intersection(&w.body, &ctrl_sheath.body, &format!("ctrl {} x sheath", w.name));
+            for cb in &ctrl_clips {
+                assert_zero_kernel_intersection(&w.body, &cb.body, &format!("ctrl {} x {}", w.name, cb.name));
+            }
+        }
+        for cb in &ctrl_clips {
+            assert_zero_kernel_intersection(&ctrl_sheath.body, &cb.body, &format!("ctrl sheath x {}", cb.name));
+        }
+
+        // Unassigned covered branch (empty packed slots / missing packing) in individual mode
+        // must remain in `failed_sheath_segments` and fail closed (no holes, no host exemptions).
+        {
+            let mut u = Session::new(solidcraft_doc::Document::new("unassigned_covered_branch"));
+            run(
+                &mut u,
+                "solid.box",
+                json!({"name": "Deck", "body_name": "Deck", "corner": [0.0, -80.0, 0.0], "length": 240.0, "width": 160.0, "height": 4.0}),
+            );
+            run(
+                &mut u,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Generic 1P", "pincount": 1, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Generic 1P", "pincount": 1, "plating": "Tin"},
+                        {"refdes": "J_UNUSED", "connector_type": "Generic 1P", "pincount": 1, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "C_1", "gauge": "16 AWG", "insulation": "silicone", "wirecount": 1, "colors": ["RD"]}],
+                    "connections": [{"from": "J_A:1", "cable": "C_1:1", "to": "J_B:1"}]
+                }),
+            );
+            run(&mut u, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [20.0, 0.0, 14.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(&mut u, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [200.0, 0.0, 14.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(&mut u, "harness.port.create", json!({"refdes": "J_UNUSED", "anchor": {"point": [110.0, 60.0, 14.0]}, "exit_dir": [0.0, -1.0, 0.0], "stub_length": "8 mm"}));
+            run(
+                &mut u,
+                "harness.clip.create",
+                json!({"tag": "CL_UNASSIGNED", "anchor": {"face": [110.0, 35.0, 4.0], "body": "Deck"}, "axis": [0.0, 1.0, 0.0], "normal_offset": "10 mm", "max_bundle_od": "14 mm", "clip_kind": "p_clamp"}),
+            );
+            run(
+                &mut u,
+                "harness.route.create",
+                json!({
+                    "name": "H_UNASSIGNED",
+                    "wire_mode": "individual",
+                    "sheath_mode": "solid",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "BR_1", "kind": "branch", "position": [110.0, 0.0, 14.0]},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"},
+                        {"id": "J_UNUSED", "kind": "port", "refdes": "J_UNUSED"}
+                    ],
+                    "segments": [
+                        {"id": "SEG_MAIN_1", "from": "J_A", "to": "BR_1"},
+                        {"id": "SEG_MAIN_2", "from": "BR_1", "to": "J_B"},
+                        {
+                            "id": "SEG_UNASSIGNED",
+                            "from": "BR_1",
+                            "to": "J_UNUSED",
+                            "clips": ["CL_UNASSIGNED"],
+                            "covering": {"kind": "pvc_sleeve", "wall_mm": 1.0}
+                        }
+                    ]
+                }),
+            );
+            let u_ws = u.world_state().expect("unassigned world state");
+            let u_route = u_ws.harness_routes.values().next().expect("unassigned route").clone();
+            assert!(
+                u_route.failed_sheath_segments.contains("SEG_UNASSIGNED"),
+                "unassigned covered branch must stay in failed_sheath_segments: {:?}",
+                u_route.failed_sheath_segments
+            );
+            let idx = super::PoseBodyIndex::new(&u_ws, 0.0).expect("unassigned pose index");
+            let (viols, holes, _adv, hosts) = super::check_clip_anchoring_and_holes(&mut u, &idx, &u_route, 12.0, 3.5).expect("unassigned anchor check");
+            assert!(
+                viols.iter().any(|v| v.clip_tag == "CL_UNASSIGNED" && v.kind == "missing_sheath"),
+                "expected missing_sheath on CL_UNASSIGNED: {viols:?}"
+            );
+            assert!(holes.is_empty(), "unassigned covered branch must emit zero holes: {holes:?}");
+            assert!(!hosts.contains_key("CL_UNASSIGNED"), "unassigned covered branch must not get host exemption: {hosts:?}");
+            let u_chk = run(
+                &mut u,
+                "harness.check",
+                json!({
+                    "harness": "H_UNASSIGNED",
+                    "check_clearance": false,
+                    "check_port_exit": false,
+                    "check_floating_wires": false
+                }),
+            );
+            assert_eq!(u_chk["ok"], false, "unassigned covered branch must fail harness.check: {u_chk}");
+        }
+
+        // All 5 ClipKinds (PClamp, PrintedSaddle, FirTree, ZipTieBridge, Grommet) on a failed-sheath
+        // covered segment must fail closed with `missing_sheath`, zero holes, and zero host exemptions.
+        {
+            let mut all5 = Session::new(solidcraft_doc::Document::new("failed_sheath_all_five_kinds"));
+            run(
+                &mut all5,
+                "solid.box",
+                json!({"name": "Deck", "body_name": "Deck", "corner": [0.0, -60.0, 0.0], "length": 340.0, "width": 120.0, "height": 4.0}),
+            );
+            run(
+                &mut all5,
+                "solid.box",
+                json!({"name": "Bulkhead", "body_name": "Bulkhead", "corner": [284.0, -40.0, 4.0], "length": 2.0, "width": 80.0, "height": 36.0}),
+            );
+            run(
+                &mut all5,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Generic 2P", "pincount": 2, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Generic 2P", "pincount": 2, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "C_PWR", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 2, "colors": ["RD", "BK"]}],
+                    "connections": [
+                        {"from": "J_A:1", "cable": "C_PWR:1", "to": "J_B:1"},
+                        {"from": "J_A:2", "cable": "C_PWR:2", "to": "J_B:2"}
+                    ]
+                }),
+            );
+            run(&mut all5, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [20.0, 0.0, 18.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(&mut all5, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [320.0, 0.0, 18.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            for (tag, x, kind) in [
+                ("CL_PC", 65.0, "p_clamp"),
+                ("CL_PS", 110.0, "printed_saddle"),
+                ("CL_FT", 210.0, "fir_tree"),
+                ("CL_ZT", 250.0, "zip_tie_bridge"),
+            ] {
+                run(
+                    &mut all5,
+                    "harness.clip.create",
+                    json!({"tag": tag, "anchor": {"face": [x, 0.0, 4.0], "body": "Deck"}, "axis": [1.0, 0.0, 0.0], "normal_offset": "14 mm", "max_bundle_od": "18 mm", "clip_kind": kind}),
+                );
+            }
+            run(
+                &mut all5,
+                "harness.clip.create",
+                json!({"tag": "CL_GR", "anchor": {"face": [284.0, 0.0, 18.0], "body": "Bulkhead"}, "axis": [1.0, 0.0, 0.0], "normal_offset": "0 mm", "max_bundle_od": "18 mm", "clip_kind": "grommet"}),
+            );
+            run(
+                &mut all5,
+                "harness.route.create",
+                json!({
+                    "name": "H_ALL5",
+                    "wire_mode": "individual",
+                    "sheath_mode": "solid",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{
+                        "id": "SEG_1",
+                        "from": "J_A",
+                        "to": "J_B",
+                        "clips": ["CL_PC", "CL_PS", "CL_FT", "CL_ZT", "CL_GR"],
+                        "waypoints": [[158.0, 0.0, 18.0], [160.0, 12.0, 18.0], [162.0, 0.0, 18.0]],
+                        "covering": {"kind": "pvc_sleeve", "wall_mm": 1.2}
+                    }]
+                }),
+            );
+            let ws5 = all5.world_state().expect("all5 world state");
+            let rt5 = ws5.harness_routes.values().next().expect("all5 route").clone();
+            assert!(rt5.failed_sheath_segments.contains("SEG_1"), "SEG_1 must be failed");
+            let idx5 = super::PoseBodyIndex::new(&ws5, 0.0).expect("all5 pose index");
+            let (viols, holes, _adv, hosts) = super::check_clip_anchoring_and_holes(&mut all5, &idx5, &rt5, 12.0, 3.5).expect("all5 anchor check");
+            assert!(holes.is_empty(), "all 5 clip kinds must emit zero holes on failed sheath: {holes:?}");
+            assert!(hosts.is_empty(), "all 5 clip kinds must emit zero host exemptions on failed sheath: {hosts:?}");
+            for tag in ["CL_PC", "CL_PS", "CL_FT", "CL_ZT", "CL_GR"] {
+                assert!(
+                    viols.iter().any(|v| v.clip_tag == tag && v.kind == "missing_sheath"),
+                    "expected missing_sheath on {tag}: {viols:?}"
+                );
+            }
+        }
+
+        // Empty-frame scene (`frame_bodies.is_empty()`) with a failed-sheath covered segment
+        // must still emit hard `missing_sheath` violations, zero holes, and zero host exemptions.
+        {
+            let mut empty = Session::new(solidcraft_doc::Document::new("failed_sheath_empty_frame"));
+            run(
+                &mut empty,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_A", "connector_type": "Generic 2P", "pincount": 2, "plating": "Tin"},
+                        {"refdes": "J_B", "connector_type": "Generic 2P", "pincount": 2, "plating": "Tin"}
+                    ],
+                    "cables": [{"id": "C_PWR", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 2, "colors": ["RD", "BK"]}],
+                    "connections": [
+                        {"from": "J_A:1", "cable": "C_PWR:1", "to": "J_B:1"},
+                        {"from": "J_A:2", "cable": "C_PWR:2", "to": "J_B:2"}
+                    ]
+                }),
+            );
+            run(&mut empty, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [20.0, 0.0, 18.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(&mut empty, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [220.0, 0.0, 18.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+            run(
+                &mut empty,
+                "harness.clip.create",
+                json!({"tag": "CL_EMPTY", "anchor": {"point": [75.0, 0.0, 18.0]}, "axis": [1.0, 0.0, 0.0], "max_bundle_od": "18 mm", "clip_kind": "p_clamp"}),
+            );
+            run(
+                &mut empty,
+                "harness.route.create",
+                json!({
+                    "name": "H_EMPTY",
+                    "wire_mode": "individual",
+                    "sheath_mode": "solid",
+                    "nodes": [
+                        {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                        {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                    ],
+                    "segments": [{
+                        "id": "SEG_1",
+                        "from": "J_A",
+                        "to": "J_B",
+                        "clips": ["CL_EMPTY"],
+                        "waypoints": [[118.0, 0.0, 18.0], [120.0, 12.0, 18.0], [122.0, 0.0, 18.0]],
+                        "covering": {"kind": "pvc_sleeve", "wall_mm": 1.2}
+                    }]
+                }),
+            );
+            let wse = empty.world_state().expect("empty world state");
+            let rte = wse.harness_routes.values().next().expect("empty route").clone();
+            assert!(rte.failed_sheath_segments.contains("SEG_1"));
+            let idxe = super::PoseBodyIndex::new(&wse, 0.0).expect("empty pose index");
+            assert!(idxe.frames.is_empty(), "expected empty frame_bodies");
+            let (viols, holes, _adv, hosts) = super::check_clip_anchoring_and_holes(&mut empty, &idxe, &rte, 12.0, 3.5).expect("empty anchor check");
+            assert!(holes.is_empty(), "empty-frame failed sheath must emit zero holes: {holes:?}");
+            assert!(hosts.is_empty(), "empty-frame failed sheath must emit zero host exemptions: {hosts:?}");
+            assert!(
+                viols.iter().any(|v| v.clip_tag == "CL_EMPTY" && v.kind == "missing_sheath"),
+                "expected missing_sheath on CL_EMPTY in empty-frame scene: {viols:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_contact_zone_exempts_validated_host_only_not_foreign_chassis() {
+        let mut s = Session::new(solidcraft_doc::Document::new("clip_contact_zone_host_scope"));
+        // Narrow HostDeck mounting pad strictly under CL_HOST (`X = 88..112`, top at Z = 4):
+        // bundle sits at Z = 13 (normal_offset = 9 mm) with 16 AWG + 0.8 mm sleeve (r_outer ≈ 3.25 mm),
+        // so gap to HostDeck is ~5.75 mm < 7.0 mm clearance -> validated host MUST be exempted!
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "HostDeck", "body_name": "HostDeck", "corner": [88.0, -60.0, 0.0], "length": 24.0, "width": 120.0, "height": 4.0}),
+        );
+        run(
+            &mut s,
+            "harness.netlist.set",
+            json!({
+                "connectors": [
+                    {"refdes": "J_A", "connector_type": "Generic 1P", "pincount": 1, "plating": "Tin"},
+                    {"refdes": "J_B", "connector_type": "Generic 1P", "pincount": 1, "plating": "Tin"}
+                ],
+                "cables": [{"id": "C_1", "gauge": "16 AWG", "insulation": "silicone", "wirecount": 1, "colors": ["RD"]}],
+                "connections": [{"from": "J_A:1", "cable": "C_1:1", "to": "J_B:1"}]
+            }),
+        );
+        run(&mut s, "harness.port.create", json!({"refdes": "J_A", "anchor": {"point": [20.0, 0.0, 13.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+        run(&mut s, "harness.port.create", json!({"refdes": "J_B", "anchor": {"point": [180.0, 0.0, 13.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "8 mm"}));
+        run(
+            &mut s,
+            "harness.clip.create",
+            json!({"tag": "CL_HOST", "anchor": {"face": [100.0, 0.0, 4.0], "body": "HostDeck"}, "axis": [1.0, 0.0, 0.0], "normal_offset": "9 mm", "max_bundle_od": "14 mm", "clip_kind": "p_clamp"}),
+        );
+        run(
+            &mut s,
+            "harness.route.create",
+            json!({
+                "name": "H_ZONE",
+                "wire_mode": "individual",
+                "sheath_mode": "solid",
+                "nodes": [
+                    {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                    {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                ],
+                "segments": [{
+                    "id": "SEG_1",
+                    "from": "J_A",
+                    "to": "J_B",
+                    "clips": ["CL_HOST"],
+                    "covering": {"kind": "pvc_sleeve", "wall_mm": 0.8}
+                }]
+            }),
+        );
+
+        // With clearance_mm = 7.0 mm, HostDeck sits at ~5.75 mm < 7.0 mm directly inside CL_HOST's
+        // clip_contact_zone -> validated host MUST be exempted and pass with ok == true.
+        let ok_host = run(
+            &mut s,
+            "harness.check",
+            json!({
+                "harness": "H_ZONE",
+                "check_clearance": true,
+                "clearance_mm": 7.0,
+                "check_port_exit": false,
+                "check_floating_wires": false
+            }),
+        );
+        assert_eq!(ok_host["ok"], true, "validated host deck inside clip contact zone must be exempted: {ok_host}");
+
+        // Place a ForeignBlock strictly inside CL_HOST's contact sphere (centered at [100, 0, 13], radius ~12.5 mm)
+        // at Z = 18.5..24.5 (~2.2 mm gap above sheath top, < 7.0 mm required clearance, zero overlap).
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "ForeignBlock", "body_name": "ForeignBlock", "corner": [97.0, -4.0, 18.5], "length": 6.0, "width": 8.0, "height": 6.0}),
+        );
+        let bad_foreign = run(
+            &mut s,
+            "harness.check",
+            json!({
+                "harness": "H_ZONE",
+                "check_clearance": true,
+                "clearance_mm": 7.0,
+                "check_port_exit": false,
+                "check_floating_wires": false
+            }),
+        );
+        assert_eq!(bad_foreign["ok"], false, "foreign chassis inside clip contact sphere at < clearance_mm must NOT be exempted: {bad_foreign}");
+        let hits = bad_foreign["clearance_hits"].as_array().expect("clearance_hits");
+        assert!(
+            hits.iter().any(|h| h["other_body"] == "ForeignBlock" && h["overlap"] == false),
+            "expected positive-clearance near-miss hit on ForeignBlock: {bad_foreign}"
+        );
+    }
+
+    #[test]
+    fn port_edit_connector_id_invalidates_cache_and_matches_fresh_eval() {
+        const P_CLAMP_ENV_OFFSET: f64 = 3.27 + 4.5;
+
+        let mut s = Session::new(solidcraft_doc::Document::new("port_edit_connector_cache"));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Deck", "body_name": "Deck", "corner": [0.0, -60.0, 0.0], "length": 440.0, "width": 120.0, "height": 4.0}),
+        );
+        run(
+            &mut s,
+            "harness.netlist.set",
+            json!({
+                "connectors": [
+                    {"refdes": "J_A", "connector_type": "Amass XT90", "pincount": 2, "plating": "Gold"},
+                    {"refdes": "J_B", "connector_type": "Amass XT90", "pincount": 2, "plating": "Gold"}
+                ],
+                "cables": [{"id": "C_TRUNK", "gauge": "10 AWG", "insulation": "silicone", "wirecount": 2, "colors": ["RD", "BK"]}],
+                "connections": [
+                    {"from": "J_A:1", "cable": "C_TRUNK:1", "to": "J_B:1"},
+                    {"from": "J_A:2", "cable": "C_TRUNK:2", "to": "J_B:2"}
+                ]
+            }),
+        );
+        run(
+            &mut s,
+            "harness.port.create",
+            json!({"refdes": "J_A", "connector_id": "amass_xt90", "anchor": {"point": [20.0, 0.0, 18.0]}, "exit_dir": [1.0, 0.0, 0.0], "stub_length": "10 mm"}),
+        );
+        run(
+            &mut s,
+            "harness.port.create",
+            json!({"refdes": "J_B", "connector_id": "amass_xt90", "anchor": {"point": [400.0, 0.0, 18.0]}, "exit_dir": [-1.0, 0.0, 0.0], "stub_length": "10 mm"}),
+        );
+        for (tag, x) in [("CL_1", 115.0), ("CL_MID", 210.0), ("CL_2", 305.0)] {
+            run(
+                &mut s,
+                "harness.clip.create",
+                json!({"tag": tag, "anchor": {"face": [x, 0.0, 4.0], "body": "Deck"}, "axis": [1.0, 0.0, 0.0], "normal_offset": "14 mm", "max_bundle_od": "18 mm", "clip_kind": "p_clamp"}),
+            );
+        }
+        run(
+            &mut s,
+            "harness.route.create",
+            json!({
+                "name": "H_TRUNK",
+                "wire_mode": "individual",
+                "sheath_mode": "solid",
+                "nodes": [
+                    {"id": "J_A", "kind": "port", "refdes": "J_A"},
+                    {"id": "J_B", "kind": "port", "refdes": "J_B"}
+                ],
+                "segments": [{
+                    "id": "SEG_1",
+                    "from": "J_A",
+                    "to": "J_B",
+                    "clips": ["CL_1", "CL_MID", "CL_2"],
+                    "covering": {"kind": "pvc_sleeve", "wall_mm": 0.65}
+                }]
+            }),
+        );
+        // Populate evaluation cache with amass_xt90 first.
+        let _warm = s.world_state().expect("warm cache");
+
+        // Edit both ports from amass_xt90 -> amass_xt60.
+        let ed_a = run(&mut s, "harness.port.edit", json!({"refdes": "J_A", "connector_id": "amass_xt60"}));
+        let ed_b = run(&mut s, "harness.port.edit", json!({"refdes": "J_B", "connector_id": "amass_xt60"}));
+        assert_eq!(ed_a["connector_id"], "amass_xt60", "J_A edit reply: {ed_a}");
+        assert_eq!(ed_b["connector_id"], "amass_xt60", "J_B edit reply: {ed_b}");
+
+        let ws_edited = s.world_state().expect("edited world state");
+        for refdes in ["J_A", "J_B"] {
+            let p = ws_edited.harness_ports.values().find(|p| p.refdes == refdes).expect("port");
+            assert_eq!(p.connector_id.as_deref(), Some("amass_xt60"), "stale cached connector_id on {refdes}");
+        }
+
+        // Parity with fresh evaluation of the identical document.
+        let fresh = Session::new((*s.doc).clone());
+        let ws_fresh = fresh.world_state().expect("fresh world state");
+        let rt_edited = ws_edited.harness_routes.values().next().expect("edited route");
+        let rt_fresh = ws_fresh.harness_routes.values().next().expect("fresh route");
+        assert_eq!(rt_edited.bodies, rt_fresh.bodies, "edited vs fresh route bodies diverged");
+        assert_eq!(rt_edited.clip_mounts, rt_fresh.clip_mounts, "edited vs fresh clip_mounts diverged");
+
+        let mount = rt_edited.clip_mounts.get("CL_MID").expect("CL_MID mount");
+        let swept_r = mount.min_bolt_offset_mm - P_CLAMP_ENV_OFFSET;
+        assert!(swept_r <= 7.40, "expected swept_r <= 7.40 mm for 2×10 AWG XT60 trunk, got {swept_r:.3} mm");
+
+        let chk = run(
+            &mut s,
+            "harness.check",
+            json!({
+                "harness": "H_TRUNK",
+                "check_clearance": true,
+                "check_port_exit": false,
+                "check_floating_wires": false
+            }),
+        );
+        assert_eq!(chk["ok"], true, "edited XT60 trunk must pass harness.check: {chk}");
+
+        // Direct kernel 0.0 mm³ intersections across wire / sheath / clamp / cushion.
+        let wires: Vec<_> = ws_edited.bodies.iter().filter(|b| b.name.starts_with("H_TRUNK:wire_")).collect();
+        let sheath = ws_edited.bodies.iter().find(|b| b.name == "H_TRUNK:sheath_SEG_1").expect("sheath");
+        let clips: Vec<_> = ws_edited.bodies.iter().filter(|b| b.name.starts_with("H_TRUNK:clip_CL_MID")).collect();
+        assert_eq!(wires.len(), 2, "expected 2 wires");
+        assert!(!clips.is_empty(), "expected CL_MID hardware bodies");
+        for i in 0..wires.len() {
+            for j in (i + 1)..wires.len() {
+                assert_zero_kernel_intersection(&wires[i].body, &wires[j].body, &format!("{} x {}", wires[i].name, wires[j].name));
+            }
+            assert_zero_kernel_intersection(&wires[i].body, &sheath.body, &format!("{} x sheath", wires[i].name));
+            for cb in &clips {
+                assert_zero_kernel_intersection(&wires[i].body, &cb.body, &format!("{} x {}", wires[i].name, cb.name));
+            }
+        }
+        for cb in &clips {
+            assert_zero_kernel_intersection(&sheath.body, &cb.body, &format!("sheath x {}", cb.name));
+        }
     }
 }

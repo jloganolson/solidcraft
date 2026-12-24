@@ -5,7 +5,7 @@
 //! expressions (`Expr`), and optional occurrence paths so moving a part or changing a bracket
 //! parameter automatically moves attached ports, clips, and 3D routed bundles on rebuild.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 pub use solidcraft_feature_harness::bundle_od::{CoveringKind, CoveringSpec};
@@ -682,13 +682,18 @@ pub struct EvaluatedHarnessRoute {
     pub segment_bodies: Vec<String>,
     /// Swept outer sheathing sleeve bodies (`<harness>:sheath_<seg_id>`).
     pub sheath_bodies: Vec<String>,
+    /// Covered segment IDs whose outer sheath solid failed to emit in individual-wire mode.
+    pub failed_sheath_segments: BTreeSet<String>,
     /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
     pub hardware_bodies: Vec<String>,
     /// Per-route mounting decisions, rebuilt with clip bodies and never persisted as design input.
     pub clip_mounts: BTreeMap<String, ClipMountContext>,
-    /// Localized termination/pass-through contact zones `(world_center, radius_mm)` where shallow
+    /// Localized port termination contact zones `(world_center, radius_mm)` where shallow
     /// face seating against an owning PCB/bulkhead is expected (never exempts solid overlaps).
     pub contact_zones: Vec<(Vec3, f64)>,
+    /// Clip-scoped restraint contact zones `(clip_tag, world_center, radius_mm)` used strictly
+    /// against each clip's validated host body during positive-clearance near-miss checks.
+    pub clip_contact_zones: Vec<(String, Vec3, f64)>,
     /// Owning chassis bodies of referenced ports/clips (retained for provenance metadata).
     pub anchor_bodies: Vec<String>,
 }

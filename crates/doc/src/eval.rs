@@ -1747,7 +1747,13 @@ impl ModelState {
         if !self.harness_ports.is_empty() {
             for (fid, p) in &self.harness_ports {
                 fid.hash(&mut h);
+                p.component.hash(&mut h);
                 p.refdes.hash(&mut h);
+                p.occurrence_path.hash(&mut h);
+                p.connector_id.hash(&mut h);
+                p.owner_body.hash(&mut h);
+                p.world_pad_normal.map(|v| [v.x, v.y, v.z].map(f64::to_bits)).hash(&mut h);
+                serde_json::to_string(&p.meta).unwrap_or_default().hash(&mut h);
                 [
                     p.world_origin.x,
                     p.world_origin.y,

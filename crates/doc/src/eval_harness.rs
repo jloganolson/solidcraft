@@ -5,7 +5,7 @@
 //! parameter or driving an assembly joint automatically updates port frames, clip frames, 3D
 //! Bézier centerlines, swept B-Rep solids, and exact arc lengths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_feature_harness::bundle_od::BundleWire;
 use solidcraft_feature_harness::connector_library::{PortExitMode, resolve_connector};
@@ -983,6 +983,7 @@ pub(crate) fn eval_harness_route(
     let mut sheath_bodies = Vec::new();
     let mut hardware_bodies = Vec::new();
     let mut contact_zones: Vec<(Vec3, f64)> = Vec::new();
+    let mut clip_contact_zones: Vec<(String, Vec3, f64)> = Vec::new();
     let mut branch_max_radius: BTreeMap<String, f64> = BTreeMap::new();
     let mut branch_fallback_tangent: BTreeMap<String, (f64, Vec3)> = BTreeMap::new();
     let mut port_max_radius: BTreeMap<String, f64> = BTreeMap::new();
@@ -1047,7 +1048,7 @@ pub(crate) fn eval_harness_route(
                             .and_modify(|entry| entry.2 = entry.2.max(eff_radius))
                             .or_insert((n.position, c_axis, eff_radius, *pass_length_mm));
                         let len_eff = if *pass_length_mm > 1.0 { pass_length_mm.clamp(7.0, 14.0) } else { 11.5 };
-                        contact_zones.push((n.position, len_eff * 0.5 + eff_radius + 3.5));
+                        clip_contact_zones.push((tag.clone(), n.position, len_eff * 0.5 + eff_radius + 3.5));
                     }
                     _ => {}
                 }
@@ -1060,7 +1061,7 @@ pub(crate) fn eval_harness_route(
                 .entry(cp.tag.clone())
                 .and_modify(|entry| entry.2 = entry.2.max(eff_radius))
                 .or_insert((cp.position, axis, eff_radius, cp.pass_length_mm));
-            contact_zones.push((cp.position, len * 0.5 + eff_radius + 3.5));
+            clip_contact_zones.push((cp.tag.clone(), cp.position, len * 0.5 + eff_radius + 3.5));
         }
 
         // In `Bundle` mode (or on a segment with zero assigned netlist wires), sweep the segment tube directly.
@@ -1090,7 +1091,9 @@ pub(crate) fn eval_harness_route(
     // Freeze nominal packing before sheath trimming and local chord sagitta
     // enlarge the modeled collar. These adjustments may invalidate a hole only.
     let nominal_radii: BTreeMap<_, _> = clip_collar_specs.iter().map(|(tag, spec)| (tag.clone(), spec.2)).collect();
-    let mut seg_sheath_outer_radii: BTreeMap<String, f64> = BTreeMap::new();
+    let mut failed_sheath_segments: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_sheath_spans: BTreeMap<String, (Vec<CenterlinePiece>, f64)> = BTreeMap::new();
+    let mut emitted_cuff_spans: BTreeMap<String, Vec<(Vec<CenterlinePiece>, f64)>> = BTreeMap::new();
     // 5b. In `Individual` mode: sweep EVERY SINGLE PHYSICAL WIRE at exact wire OD + IEC insulation color,
     //     plus separate smooth hollow peelable/translucent sheathing over covered trunk spans!
     if run_individual {
@@ -1309,6 +1312,14 @@ pub(crate) fn eval_harness_route(
                 }
             };
 
+            // Fail closed: every non-Hidden individual-mode covered segment starts marked as failed
+            // and is cleared ONLY after its swept sheath solid actually succeeds.
+            for seg in &evaluated_segments {
+                if seg.covering.is_some() {
+                    failed_sheath_segments.insert(seg.id.clone());
+                }
+            }
+
             let mut seg_sheath_plan: BTreeMap<String, (f64, f64, f64, f64)> = BTreeMap::new();
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
@@ -1336,7 +1347,6 @@ pub(crate) fn eval_harness_route(
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
                 let Some(&(trim_start, trim_end, r_inner, r_outer)) = seg_sheath_plan.get(&seg.id) else { continue };
-                seg_sheath_outer_radii.insert(seg.id.clone(), r_outer);
                 if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 || trim_start + trim_end + 4.0 >= seg.arc_length_mm {
                     continue;
                 }
@@ -1367,8 +1377,12 @@ pub(crate) fn eval_harness_route(
                 let Some((s_pt, s_tan)) = sheath_pieces.first().and_then(CenterlinePiece::start_point_and_tangent) else {
                     continue;
                 };
-                let Some(plane) = Plane::from_normal(s_pt, s_tan) else { continue };
-                let Ok(sheath_path) = centerline_to_point_path(&sheath_pieces) else { continue };
+                let Some(plane) = Plane::from_normal(s_pt, s_tan) else {
+                    continue;
+                };
+                let Ok(sheath_path) = centerline_to_point_path(&sheath_pieces) else {
+                    continue;
+                };
                 if let Ok(swept) = kernel::sweep_point_path_with(&plane, &annulus_region(r_outer, r_inner), &sheath_path, &SweepControl::default()) {
                     let styled = match sheath_mode {
                         SheathDisplayMode::Translucent => swept.with_color(Some([0.16, 0.18, 0.21])).with_paint(Some(kernel::Paint {
@@ -1394,60 +1408,79 @@ pub(crate) fn eval_harness_route(
                     created_bodies.push(body_name.clone());
                     sheath_bodies.push(body_name.clone());
                     segment_bodies.push(body_name);
+                    emitted_sheath_spans.insert(seg.id.clone(), (sheath_pieces.clone(), r_outer));
 
-                    // Upgrade every clip station lying inside this covered span to the EXACT swept
-                    // sheath outer radius (`r_outer`) so P-clamps, printed saddles, fir-tree ties,
-                    // zip-tie bridges, and grommets always wrap cleanly OUTSIDE the sleeve!
-                    let cov_start = trim_start - 2.0;
-                    let cov_end = (seg.arc_length_mm - trim_end) + 2.0;
-                    for cs in &seg.clip_stations {
-                        if cs.arc_length_mm >= cov_start && cs.arc_length_mm <= cov_end
-                            && let Some(entry) = clip_collar_specs.get_mut(&cs.tag)
-                            && r_outer > entry.2
-                        {
-                            entry.2 = r_outer;
-                            let len_eff = if entry.3 > 1.0 { entry.3.clamp(7.0, 14.0) } else { 11.5 };
-                            contact_zones.push((entry.0, len_eff * 0.5 + r_outer + 3.5));
-                        }
-                    }
-                    for (nid, trim) in [(&seg.from_node, trim_start), (&seg.to_node, trim_end)] {
-                        if trim <= 1.0
-                            && let Some(ResolvedNodeKind::Clip { tag, .. }) = resolved_nodes.get(nid).map(|n| &n.kind)
-                            && let Some(entry) = clip_collar_specs.get_mut(tag)
-                            && r_outer > entry.2
-                        {
-                            entry.2 = r_outer;
-                            let len_eff = if entry.3 > 1.0 { entry.3.clamp(7.0, 14.0) } else { 11.5 };
-                            contact_zones.push((entry.0, len_eff * 0.5 + r_outer + 3.5));
-                        }
-                    }
-
-                    // Add slim heat-shrink termination cuffs right at the cut edges when peeled back.
+                    // Add slim heat-shrink termination cuffs swept along exact trimmed subpaths of
+                    // `sheath_pieces` so cuffs follow curved sleeves cleanly without opposing-edge
+                    // collisions or overshoot. Leave `seg.id` in `failed_sheath_segments` if any
+                    // required peeled cuff fails to emit.
+                    let mut cuffs_ok = true;
                     if sheath_mode == SheathDisplayMode::Peeled {
-                        if trim_start > 1.0
-                            && let Ok(mut v) = kernel::extrude(&plane, &[annulus_region(r_outer + 0.28, r_inner + 0.02)], 0.0, 5.0)
-                            && let Some(cuff) = v.pop()
-                        {
-                            let cname = format!("{}:sheath_cuff_{}_a", spec.name, seg.id);
-                            let mut mb = ModelBody::new(cname.clone(), cuff.with_color(Some([0.10, 0.11, 0.13])), f.id);
-                            mb.component = f.component;
-                            st.bodies.push(mb);
-                            created_bodies.push(cname.clone());
-                            hardware_bodies.push(cname);
+                        let sheath_len: f64 = sheath_pieces.iter().map(CenterlinePiece::arc_length_mm).sum();
+                        let emit_a = trim_start > 1.0;
+                        let emit_b = trim_end > 1.0;
+                        let cuff_len = if emit_a && emit_b {
+                            (sheath_len * 0.45).min(5.0)
+                        } else {
+                            (sheath_len * 0.90).min(5.0)
+                        };
+                        let r_cuff_outer = r_outer + 0.28;
+                        if emit_a || emit_b {
+                            if cuff_len <= 0.1 {
+                                cuffs_ok = false;
+                            } else {
+                                let trim_rem = (sheath_len - cuff_len).max(0.0);
+                                if emit_a {
+                                    let cuff_a_pieces = trim_centerline_by_arc_length(&sheath_pieces, 0.0, trim_rem);
+                                    if let Some((ca_pt, ca_tan)) = cuff_a_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
+                                        && let Some(ca_plane) = Plane::from_normal(ca_pt, ca_tan)
+                                        && let Ok(ca_path) = centerline_to_point_path(&cuff_a_pieces)
+                                        && let Ok(cuff) = kernel::sweep_point_path_with(
+                                            &ca_plane,
+                                            &annulus_region(r_cuff_outer, r_inner + 0.02),
+                                            &ca_path,
+                                            &SweepControl::default(),
+                                        )
+                                    {
+                                        let cname = format!("{}:sheath_cuff_{}_a", spec.name, seg.id);
+                                        let mut mb = ModelBody::new(cname.clone(), cuff.with_color(Some([0.10, 0.11, 0.13])), f.id);
+                                        mb.component = f.component;
+                                        st.bodies.push(mb);
+                                        created_bodies.push(cname.clone());
+                                        hardware_bodies.push(cname);
+                                        emitted_cuff_spans.entry(seg.id.clone()).or_default().push((cuff_a_pieces, r_cuff_outer));
+                                    } else {
+                                        cuffs_ok = false;
+                                    }
+                                }
+                                if emit_b {
+                                    let cuff_b_pieces = trim_centerline_by_arc_length(&sheath_pieces, trim_rem, 0.0);
+                                    if let Some((cb_pt, cb_tan)) = cuff_b_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
+                                        && let Some(cb_plane) = Plane::from_normal(cb_pt, cb_tan)
+                                        && let Ok(cb_path) = centerline_to_point_path(&cuff_b_pieces)
+                                        && let Ok(cuff) = kernel::sweep_point_path_with(
+                                            &cb_plane,
+                                            &annulus_region(r_cuff_outer, r_inner + 0.02),
+                                            &cb_path,
+                                            &SweepControl::default(),
+                                        )
+                                    {
+                                        let cname = format!("{}:sheath_cuff_{}_b", spec.name, seg.id);
+                                        let mut mb = ModelBody::new(cname.clone(), cuff.with_color(Some([0.10, 0.11, 0.13])), f.id);
+                                        mb.component = f.component;
+                                        st.bodies.push(mb);
+                                        created_bodies.push(cname.clone());
+                                        hardware_bodies.push(cname);
+                                        emitted_cuff_spans.entry(seg.id.clone()).or_default().push((cuff_b_pieces, r_cuff_outer));
+                                    } else {
+                                        cuffs_ok = false;
+                                    }
+                                }
+                            }
                         }
-                        if trim_end > 1.0
-                            && let Some((e_pt, e_tan)) = sheath_pieces.last().and_then(CenterlinePiece::end_point_and_tangent)
-                            && let Some(e_plane) = Plane::from_normal(e_pt, e_tan)
-                            && let Ok(mut v) = kernel::extrude(&e_plane, &[annulus_region(r_outer + 0.28, r_inner + 0.02)], -5.0, 0.0)
-                            && let Some(cuff) = v.pop()
-                        {
-                            let cname = format!("{}:sheath_cuff_{}_b", spec.name, seg.id);
-                            let mut mb = ModelBody::new(cname.clone(), cuff.with_color(Some([0.10, 0.11, 0.13])), f.id);
-                            mb.component = f.component;
-                            st.bodies.push(mb);
-                            created_bodies.push(cname.clone());
-                            hardware_bodies.push(cname);
-                        }
+                    }
+                    if cuffs_ok {
+                        failed_sheath_segments.remove(&seg.id);
                     }
                 }
             }
@@ -1652,8 +1685,8 @@ pub(crate) fn eval_harness_route(
                     } else {
                         4.2
                     };
-                    let w = (f64::from(cols) * pitch + 2.6).clamp(max_r * 2.1, 34.0);
-                    let h = (f64::from(rows) * pitch + 2.4).clamp(max_r * 1.9, 14.0);
+                    let w = (f64::from(cols) * pitch + 2.6).max(max_r * 2.1).min(34.0);
+                    let h = (f64::from(rows) * pitch + 2.4).max(max_r * 1.9).min(14.0);
                     let depth = (raw_stub * 0.55).clamp(6.0, 11.0).min((*stub_length_mm - 0.5).max(3.0) / 0.55);
                     kernel::extrude(&plane, &[rect_region(w, h)], -depth * 0.45, depth * 0.55)
                         .ok()
@@ -1730,30 +1763,80 @@ pub(crate) fn eval_harness_route(
                     }
                 }
             }
-            // Also measure the curved swept sheath outer envelope (including chord sagitta on curved
-            // trunks) across `±half_win` so P-clamp cushions / saddles never bite their own sheath rim!
+            // Also measure the actually emitted curved swept sheath outer envelope (post-trim/post-lap,
+            // including chord sagitta on curved trunks) and any emitted peeled termination cuffs across
+            // `±half_win` using adaptive arc-length sampling + exact window-boundary crossing checks so
+            // long curved pieces never miss a radial maximum inside the axial window!
+            let mut max_emitted_sheath_env = cur_r;
+            let mut scan_emitted_piece = |piece: &CenterlinePiece, r_out: f64| {
+                let steps = (piece.arc_length_mm() / 1.5).ceil().clamp(16.0, 128.0) as u32;
+                let inv_steps = 1.0 / f64::from(steps);
+                let mut prev_t = 0.0_f64;
+                let mut prev_along = 0.0_f64;
+                let mut has_prev = false;
+                let mut consider = |t: f64| {
+                    let p = eval_centerline_piece(piece, t);
+                    let rel = p - clip_pos;
+                    let along = rel.dot(ax);
+                    if along.abs() <= half_win + 1e-6 {
+                        let perp = (rel - ax * along).length();
+                        if perp < 24.0 {
+                            let env = perp + r_out + 0.14;
+                            max_wire_env = max_wire_env.max(env);
+                            max_emitted_sheath_env = max_emitted_sheath_env.max(env);
+                        }
+                    }
+                    along
+                };
+                for k in 0..=steps {
+                    let t = f64::from(k) * inv_steps;
+                    let along = consider(t);
+                    if has_prev {
+                        for bound in [-half_win, half_win] {
+                            let d0 = prev_along - bound;
+                            let d1 = along - bound;
+                            if (d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0) {
+                                let denom = along - prev_along;
+                                if denom.abs() > 1e-9 {
+                                    let frac = ((bound - prev_along) / denom).clamp(0.0, 1.0);
+                                    let t_cross = prev_t + (t - prev_t) * frac;
+                                    let _ = consider(t_cross);
+                                }
+                            }
+                        }
+                    }
+                    prev_t = t;
+                    prev_along = along;
+                    has_prev = true;
+                }
+            };
             for seg in &evaluated_segments {
                 if !seg_ids.iter().any(|cs| cs == &seg.id) {
                     continue;
                 }
-                let Some(&r_sheath_out) = seg_sheath_outer_radii.get(&seg.id) else { continue };
-                for piece in &seg.pieces {
-                    for k in 0..=16 {
-                        let p = eval_centerline_piece(piece, f64::from(k) / 16.0);
-                        let rel = p - clip_pos;
-                        let along = rel.dot(ax);
-                        if along.abs() > half_win {
-                            continue;
-                        }
-                        let perp = (rel - ax * along).length();
-                        if perp < 24.0 {
-                            max_wire_env = max_wire_env.max(perp + r_sheath_out + 0.14);
+                if let Some((sheath_pieces, r_sheath_out)) = emitted_sheath_spans.get(&seg.id) {
+                    for piece in sheath_pieces {
+                        scan_emitted_piece(piece, *r_sheath_out);
+                    }
+                }
+                if let Some(cuffs) = emitted_cuff_spans.get(&seg.id) {
+                    for (cuff_pieces, r_cuff_out) in cuffs {
+                        for piece in cuff_pieces {
+                            scan_emitted_piece(piece, *r_cuff_out);
                         }
                     }
                 }
             }
             if max_wire_env > entry.2 {
                 entry.2 = max_wire_env;
+            }
+            // Only expand host-scoped `clip_contact_zones` when an actual emitted sheath/cuff
+            // grew past `cur_r` on a clip whose owned segments all emitted cleanly (never on
+            // wire-only growth or failed sheaths).
+            let has_failed_owned_sheath = seg_ids.iter().any(|sid| failed_sheath_segments.contains(sid));
+            if max_emitted_sheath_env > cur_r && !has_failed_owned_sheath {
+                let len_eff = if entry.3 > 1.0 { entry.3.clamp(7.0, 14.0) } else { 11.5 };
+                clip_contact_zones.push((tag.clone(), entry.0, len_eff * 0.5 + max_emitted_sheath_env + 3.5));
             }
         }
     }
@@ -1875,9 +1958,11 @@ pub(crate) fn eval_harness_route(
             bodies: created_bodies,
             segment_bodies,
             sheath_bodies,
+            failed_sheath_segments,
             clip_mounts,
             hardware_bodies,
             contact_zones,
+            clip_contact_zones,
             anchor_bodies,
         },
     );
@@ -2620,6 +2705,583 @@ mod tests {
                         assert!(
                             vol < 0.05,
                             "own-clip radial bite {kind:?}{suffix} x {wid}: vol={vol:.3} mm³ (r_env={r_env:.2})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_zero_kernel_intersection(a: &Body, b: &Body, label: &str) {
+        let inter = kernel::boolean(a, b, kernel::BoolOp::Intersect)
+            .unwrap_or_else(|e| panic!("direct kernel boolean intersect failed (fail-closed) for {label}: {e}"));
+        if let Some(solid) = inter {
+            let mass = kernel::measure_mass(&solid)
+                .unwrap_or_else(|e| panic!("direct kernel measure_mass failed (fail-closed) for {label}: {e}"));
+            assert!(
+                mass.volume <= 1e-4,
+                "non-zero direct kernel intersection for {label}: vol={:.6} mm³",
+                mass.volume
+            );
+        }
+    }
+
+    fn eval_doc(doc: &Document) -> ModelState {
+        let mut model = crate::Model::new();
+        model.evaluate(doc);
+        assert!(model.param_errors.is_empty(), "doc param errors: {:?}", model.param_errors);
+        (*model.state()).clone()
+    }
+
+    fn make_deck_doc(name: &str, length: f64) -> Document {
+        use crate::{FeatureKind, Operation};
+        let mut doc = Document::new(name);
+        let fid = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: [Expr::new("0 mm"), Expr::new("-60 mm"), Expr::new("0 mm")],
+                    length: Expr::new(format!("{length} mm")),
+                    width: Expr::new("120 mm"),
+                    height: Expr::new("4 mm"),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Deck"),
+            )
+            .expect("add Deck box");
+        if let Some(f) = doc.features.iter_mut().find(|f| f.id == fid) {
+            f.body_names = vec!["Deck".into()];
+        }
+        doc
+    }
+
+    #[test]
+    fn emitted_sheath_and_cuff_accounting_and_short_peeled_sleeves() {
+        use solidcraft_feature_harness::drc::ClipKind;
+        use solidcraft_feature_harness::netlist::{LogicalCable, LogicalConnector, LogicalWire, NetConnection};
+        use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+        use crate::harness::{CoveringKind, CoveringSpec, RouteNodeSpec, RouteSegmentSpec};
+        use crate::FeatureKind;
+
+        const P_CLAMP_ENV_OFFSET: f64 = 3.27 + 4.5;
+
+        let make_cable = |id: &str, gauge: WireGauge, insulation: InsulationType, colors: &[&str]| -> LogicalCable {
+            LogicalCable {
+                id: id.into(),
+                gauge,
+                insulation,
+                declared_length_m: None,
+                wirecount: colors.len() as u32,
+                wires: colors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| LogicalWire {
+                        index: (i + 1) as u32,
+                        color: (*c).into(),
+                        gauge,
+                        insulation,
+                        od_override_mm: None,
+                        shielded: false,
+                    })
+                    .collect(),
+                shield: false,
+                cable_type: String::new(),
+                mpn: String::new(),
+                notes: String::new(),
+            }
+        };
+
+        let add_port = |doc: &mut Document, refdes: &str, p: Vec3, dir_x: f64, stub: &str| {
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: refdes.into(),
+                        anchor: GeoRef::Point { p },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(Vec3::new(dir_x, 0.0, 0.0))),
+                        flip_exit: false,
+                        stub_length: Expr::new(stub),
+                        internal_length: Expr::new("6 mm"),
+                        mating_clearance: None,
+                        connector_id: None,
+                        pad_normal: None,
+                        meta: ConnectorMeta::default(),
+                    }),
+                },
+                Some(refdes),
+            )
+            .expect("add port");
+        };
+
+        // (a) Retracted sheath > 20 mm outside ±half_win does NOT inflate branch clip.
+        {
+            let mut doc = make_deck_doc("retracted_sheath_branch_clip", 320.0);
+            for refdes in ["J_A", "J_B"] {
+                doc.harness_netlist.connectors.insert(
+                    refdes.into(),
+                    LogicalConnector {
+                        refdes: refdes.into(),
+                        meta: ConnectorMeta { connector_type: "Generic 2P".into(), pincount: 2, ..ConnectorMeta::default() },
+                    },
+                );
+            }
+            doc.harness_netlist.cables.insert("C_PWR".into(), make_cable("C_PWR", WireGauge::Awg(10), InsulationType::Silicone, &["RD", "BK"]));
+            for pin in 1..=2_u32 {
+                doc.harness_netlist.connections.push(NetConnection {
+                    from_refdes: "J_A".into(),
+                    from_pin: pin,
+                    to_refdes: "J_B".into(),
+                    to_pin: pin,
+                    cable_id: "C_PWR".into(),
+                    wire_index: pin,
+                });
+            }
+            add_port(&mut doc, "J_A", Vec3::new(20.0, 0.0, 22.0), 1.0, "8 mm");
+            add_port(&mut doc, "J_B", Vec3::new(300.0, 0.0, 22.0), -1.0, "8 mm");
+
+            doc.add_feature(
+                FeatureKind::HarnessClip {
+                    spec: Box::new(HarnessClipSpec {
+                        tag: "CL_BR".into(),
+                        anchor: GeoRef::Face { at: Vec3::new(220.0, 0.0, 4.0), name: None },
+                        body: Some("Deck".into()),
+                        occurrence_path: Vec::new(),
+                        axis: Some(Dir(Vec3::X)),
+                        pass_length: Expr::new("10 mm"),
+                        max_bundle_od: Expr::new("20 mm"),
+                        normal_offset: Expr::new("18 mm"),
+                        is_strain_relief: true,
+                        zone: None,
+                        clip_kind: ClipKind::PClamp,
+                        standoff_mm: None,
+                        catalog_c_mm: None,
+                        driver_radius_mm: None,
+                    }),
+                },
+                Some("CL_BR"),
+            )
+            .expect("add clip");
+
+            doc.add_feature(
+                FeatureKind::HarnessRoute {
+                    spec: Box::new(HarnessRouteSpec {
+                        name: "H_RET".into(),
+                        nodes: vec![
+                            RouteNodeSpec { id: "J_A".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_A".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "CL_BR".into(), kind: RouteNodeKind::Clip { feature: None, tag: "CL_BR".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "J_B".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_B".into(), occurrence_path: Vec::new() } },
+                        ],
+                        segments: vec![
+                            RouteSegmentSpec {
+                                id: "SEG_COV".into(),
+                                from: "J_A".into(),
+                                to: "CL_BR".into(),
+                                clips: Vec::new(),
+                                waypoints: Vec::new(),
+                                covering: Some(CoveringSpec { kind: CoveringKind::CorrugatedLoom, wall_mm: Some(2.0), color: None, mpn: None }),
+                                slack_percent: Expr::new("0"),
+                                extra_length: Expr::new("0 mm"),
+                                min_bend_factor: Expr::new("4"),
+                                min_bend_radius_floor: None,
+                                fallback_od: None,
+                                is_dynamic: false,
+                                lay_mode: None,
+                            },
+                            RouteSegmentSpec {
+                                id: "SEG_BARE".into(),
+                                from: "CL_BR".into(),
+                                to: "J_B".into(),
+                                clips: Vec::new(),
+                                waypoints: Vec::new(),
+                                covering: None,
+                                slack_percent: Expr::new("0"),
+                                extra_length: Expr::new("0 mm"),
+                                min_bend_factor: Expr::new("4"),
+                                min_bend_radius_floor: None,
+                                fallback_od: None,
+                                is_dynamic: false,
+                                lay_mode: None,
+                            },
+                        ],
+                        netlist_filter: None,
+                        packing_factor: None,
+                        wire_mode: Some(WireRenderMode::Individual),
+                        sheath_mode: Some(SheathDisplayMode::Peeled),
+                        sheath_peel_mm: Some(Expr::new("80 mm")),
+                    }),
+                },
+                Some("H_RET"),
+            )
+            .expect("add route");
+
+            let st = eval_doc(&doc);
+            let route = st.harness_routes.values().next().expect("route");
+            let sheath_body = st.bodies.iter().find(|b| b.name == "H_RET:sheath_SEG_COV").expect("sheath body");
+            let sheath_bb = kernel::measure_mass(&sheath_body.body).expect("sheath mass").bbox;
+            // Sheath ends > 20 mm outside CL_BR's ±half_win (`half_win = 10/2 + 2.5 = 7.5 mm`, clip at X=220).
+            assert!(
+                220.0 - 7.5 - sheath_bb.max.x > 20.0,
+                "expected retracted sheath end ({:.2}) > 20 mm outside CL_BR window [212.5..227.5]",
+                sheath_bb.max.x
+            );
+            let mount = route.clip_mounts.get("CL_BR").expect("CL_BR mount");
+            let swept_r = mount.min_bolt_offset_mm - P_CLAMP_ENV_OFFSET;
+            let nominal_r = mount.bolt_offset_mm.expect("nominal C") - 1.5 - P_CLAMP_ENV_OFFSET;
+            let sheath_r_outer = (sheath_bb.max.y - sheath_bb.min.y) * 0.5;
+            assert!(
+                (swept_r - nominal_r).abs() < 1e-3,
+                "retracted sheath > 20 mm outside ±half_win must NOT inflate branch clip: swept_r={swept_r:.3}, nominal_r={nominal_r:.3}, sheath_r_outer={sheath_r_outer:.3}"
+            );
+            assert!(
+                swept_r < sheath_r_outer + 0.14 - 0.1,
+                "expected swept_r ({swept_r:.3}) strictly below retracted sheath_r_outer+0.14 ({:.3})",
+                sheath_r_outer + 0.14
+            );
+        }
+
+        // (b) Emitted cuff crossing ±half_win increases collar to >= perp + r_cuff + 0.14
+        //     and has 0.0 mm³ direct kernel intersection between cuff and clamp/cushion.
+        {
+            let mut doc = make_deck_doc("cuff_crossing_clip", 240.0);
+            for refdes in ["J_A", "J_B"] {
+                doc.harness_netlist.connectors.insert(
+                    refdes.into(),
+                    LogicalConnector {
+                        refdes: refdes.into(),
+                        meta: ConnectorMeta { connector_type: "Generic 2P".into(), pincount: 2, ..ConnectorMeta::default() },
+                    },
+                );
+            }
+            doc.harness_netlist.cables.insert("C_PWR".into(), make_cable("C_PWR", WireGauge::Awg(10), InsulationType::Silicone, &["RD", "BK"]));
+            for pin in 1..=2_u32 {
+                doc.harness_netlist.connections.push(NetConnection {
+                    from_refdes: "J_A".into(),
+                    from_pin: pin,
+                    to_refdes: "J_B".into(),
+                    to_pin: pin,
+                    cable_id: "C_PWR".into(),
+                    wire_index: pin,
+                });
+            }
+            add_port(&mut doc, "J_A", Vec3::new(20.0, 0.0, 22.0), 1.0, "8 mm");
+            add_port(&mut doc, "J_B", Vec3::new(220.0, 0.0, 22.0), -1.0, "8 mm");
+
+            // With sheath_peel_mm = 30 mm on J_A(20) -> J_B(220), cuff A lies on X ∈ [50, 55]; place CL_CUFF at X = 53.
+            doc.add_feature(
+                FeatureKind::HarnessClip {
+                    spec: Box::new(HarnessClipSpec {
+                        tag: "CL_CUFF".into(),
+                        anchor: GeoRef::Face { at: Vec3::new(53.0, 0.0, 4.0), name: None },
+                        body: Some("Deck".into()),
+                        occurrence_path: Vec::new(),
+                        axis: Some(Dir(Vec3::X)),
+                        pass_length: Expr::new("11 mm"),
+                        max_bundle_od: Expr::new("22 mm"),
+                        normal_offset: Expr::new("18 mm"),
+                        is_strain_relief: true,
+                        zone: None,
+                        clip_kind: ClipKind::PClamp,
+                        standoff_mm: None,
+                        catalog_c_mm: None,
+                        driver_radius_mm: None,
+                    }),
+                },
+                Some("CL_CUFF"),
+            )
+            .expect("add clip");
+
+            doc.add_feature(
+                FeatureKind::HarnessRoute {
+                    spec: Box::new(HarnessRouteSpec {
+                        name: "H_CUFF".into(),
+                        nodes: vec![
+                            RouteNodeSpec { id: "J_A".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_A".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "J_B".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_B".into(), occurrence_path: Vec::new() } },
+                        ],
+                        segments: vec![RouteSegmentSpec {
+                            id: "SEG_1".into(),
+                            from: "J_A".into(),
+                            to: "J_B".into(),
+                            clips: vec!["CL_CUFF".into()],
+                            waypoints: Vec::new(),
+                            covering: Some(CoveringSpec { kind: CoveringKind::PvcSleeve, wall_mm: Some(1.0), color: None, mpn: None }),
+                            slack_percent: Expr::new("0"),
+                            extra_length: Expr::new("0 mm"),
+                            min_bend_factor: Expr::new("4"),
+                            min_bend_radius_floor: None,
+                            fallback_od: None,
+                            is_dynamic: false,
+                            lay_mode: None,
+                        }],
+                        netlist_filter: None,
+                        packing_factor: None,
+                        wire_mode: Some(WireRenderMode::Individual),
+                        sheath_mode: Some(SheathDisplayMode::Peeled),
+                        sheath_peel_mm: Some(Expr::new("30 mm")),
+                    }),
+                },
+                Some("H_CUFF"),
+            )
+            .expect("add route");
+
+            let st = eval_doc(&doc);
+            let route = st.harness_routes.values().next().expect("route");
+            let cuff_a = st.bodies.iter().find(|b| b.name == "H_CUFF:sheath_cuff_SEG_1_a").expect("cuff_a");
+            let cuff_bb = kernel::measure_mass(&cuff_a.body).expect("cuff mass").bbox;
+            let r_cuff = (cuff_bb.max.y - cuff_bb.min.y) * 0.5;
+            let mount = route.clip_mounts.get("CL_CUFF").expect("CL_CUFF mount");
+            let swept_r = mount.min_bolt_offset_mm - P_CLAMP_ENV_OFFSET;
+            assert!(
+                swept_r >= r_cuff + 0.14 - 1e-3,
+                "emitted cuff crossing ±half_win must increase collar to >= perp + r_cuff + 0.14: swept_r={swept_r:.3}, r_cuff={r_cuff:.3}"
+            );
+            let clip_bodies: Vec<&ModelBody> = st.bodies.iter().filter(|b| b.name.starts_with("H_CUFF:clip_CL_CUFF")).collect();
+            assert!(!clip_bodies.is_empty(), "expected CL_CUFF hardware bodies");
+            for cb in clip_bodies {
+                assert_zero_kernel_intersection(&cuff_a.body, &cb.body, &format!("cuff_a x {}", cb.name));
+            }
+        }
+
+        // (c) Short peeled sleeves (4.5, 5.0, 6.0 mm) emit cuffs with 0.0 mm³ direct kernel
+        //     cuff_a × cuff_b intersection and stay axially inside the emitted sleeve span.
+        for target_sleeve_len in [4.5_f64, 5.0, 6.0] {
+            // For peeled port-to-port segment with sheath_peel_mm >= 0.42*L, trim_start = trim_end = 0.42*L
+            // => emitted sleeve length = 0.16 * L = target_sleeve_len.
+            let seg_len = target_sleeve_len / 0.16;
+            let mut doc = Document::new(&format!("short_peel_{target_sleeve_len:.1}"));
+            for refdes in ["J_A", "J_B"] {
+                doc.harness_netlist.connectors.insert(
+                    refdes.into(),
+                    LogicalConnector {
+                        refdes: refdes.into(),
+                        meta: ConnectorMeta { connector_type: "Generic 1P".into(), pincount: 1, ..ConnectorMeta::default() },
+                    },
+                );
+            }
+            doc.harness_netlist.cables.insert("C_1".into(), make_cable("C_1", WireGauge::Awg(16), InsulationType::default(), &["RD"]));
+            doc.harness_netlist.connections.push(NetConnection {
+                from_refdes: "J_A".into(),
+                from_pin: 1,
+                to_refdes: "J_B".into(),
+                to_pin: 1,
+                cable_id: "C_1".into(),
+                wire_index: 1,
+            });
+            add_port(&mut doc, "J_A", Vec3::new(0.0, 0.0, 12.0), 1.0, "4 mm");
+            add_port(&mut doc, "J_B", Vec3::new(seg_len, 0.0, 12.0), -1.0, "4 mm");
+
+            doc.add_feature(
+                FeatureKind::HarnessRoute {
+                    spec: Box::new(HarnessRouteSpec {
+                        name: "H_SHORT".into(),
+                        nodes: vec![
+                            RouteNodeSpec { id: "J_A".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_A".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "J_B".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_B".into(), occurrence_path: Vec::new() } },
+                        ],
+                        segments: vec![RouteSegmentSpec {
+                            id: "SEG_1".into(),
+                            from: "J_A".into(),
+                            to: "J_B".into(),
+                            clips: Vec::new(),
+                            waypoints: Vec::new(),
+                            covering: Some(CoveringSpec { kind: CoveringKind::PvcSleeve, wall_mm: Some(0.8), color: None, mpn: None }),
+                            slack_percent: Expr::new("0"),
+                            extra_length: Expr::new("0 mm"),
+                            min_bend_factor: Expr::new("4"),
+                            min_bend_radius_floor: None,
+                            fallback_od: None,
+                            is_dynamic: false,
+                            lay_mode: None,
+                        }],
+                        netlist_filter: None,
+                        packing_factor: None,
+                        wire_mode: Some(WireRenderMode::Individual),
+                        sheath_mode: Some(SheathDisplayMode::Peeled),
+                        sheath_peel_mm: Some(Expr::new("25 mm")),
+                    }),
+                },
+                Some("H_SHORT"),
+            )
+            .expect("add route");
+
+            let st = eval_doc(&doc);
+            let sheath = st.bodies.iter().find(|b| b.name == "H_SHORT:sheath_SEG_1").expect("sheath body");
+            let cuff_a = st.bodies.iter().find(|b| b.name == "H_SHORT:sheath_cuff_SEG_1_a").expect("cuff_a");
+            let cuff_b = st.bodies.iter().find(|b| b.name == "H_SHORT:sheath_cuff_SEG_1_b").expect("cuff_b");
+            let s_bb = kernel::measure_mass(&sheath.body).expect("sheath bbox").bbox;
+            let a_bb = kernel::measure_mass(&cuff_a.body).expect("cuff_a bbox").bbox;
+            let b_bb = kernel::measure_mass(&cuff_b.body).expect("cuff_b bbox").bbox;
+            let actual_len = s_bb.max.x - s_bb.min.x;
+            assert!(
+                (actual_len - target_sleeve_len).abs() < 0.25,
+                "expected sleeve length ~{target_sleeve_len:.2} mm, got {actual_len:.2} mm"
+            );
+            assert!(
+                a_bb.min.x >= s_bb.min.x - 0.05 && a_bb.max.x <= s_bb.max.x + 0.05,
+                "cuff_a [{:.3}..{:.3}] must stay inside sleeve [{:.3}..{:.3}] (len={target_sleeve_len:.1})",
+                a_bb.min.x, a_bb.max.x, s_bb.min.x, s_bb.max.x
+            );
+            assert!(
+                b_bb.min.x >= s_bb.min.x - 0.05 && b_bb.max.x <= s_bb.max.x + 0.05,
+                "cuff_b [{:.3}..{:.3}] must stay inside sleeve [{:.3}..{:.3}] (len={target_sleeve_len:.1})",
+                b_bb.min.x, b_bb.max.x, s_bb.min.x, s_bb.max.x
+            );
+            assert!(
+                a_bb.max.x < b_bb.min.x,
+                "cuff_a max ({:.3}) must stay strictly below cuff_b min ({:.3}) for len={target_sleeve_len:.1}",
+                a_bb.max.x, b_bb.min.x
+            );
+            assert_zero_kernel_intersection(&cuff_a.body, &cuff_b.body, &format!("short_peel_{target_sleeve_len:.1} cuff_a x cuff_b"));
+        }
+
+        // (d) Curved short peeled sleeve (~8 mm arc, R ≈ 20 mm, r_cuff ≈ 4 mm):
+        //     swept cuffs along trimmed centerline subpaths have 0.0 mm³ direct kernel
+        //     cuff_a × cuff_b intersection and zero overshoot past the emitted curved sleeve.
+        {
+            let mut doc = Document::new("curved_short_peel_cuffs");
+            for refdes in ["J_A", "J_B"] {
+                doc.harness_netlist.connectors.insert(
+                    refdes.into(),
+                    LogicalConnector {
+                        refdes: refdes.into(),
+                        meta: ConnectorMeta { connector_type: "Generic 1P".into(), pincount: 1, ..ConnectorMeta::default() },
+                    },
+                );
+            }
+            doc.harness_netlist.cables.insert("C_12".into(), make_cable("C_12", WireGauge::Awg(12), InsulationType::Silicone, &["RD"]));
+            doc.harness_netlist.connections.push(NetConnection {
+                from_refdes: "J_A".into(),
+                from_pin: 1,
+                to_refdes: "J_B".into(),
+                to_pin: 1,
+                cable_id: "C_12".into(),
+                wire_index: 1,
+            });
+            // 90° bend with ~20 mm bend radius: total arc ~47.4 mm, 0.16 * L ≈ 7.6 mm curved peeled sleeve.
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: "J_A".into(),
+                        anchor: GeoRef::Point { p: Vec3::new(0.0, 0.0, 12.0) },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(Vec3::X)),
+                        flip_exit: false,
+                        stub_length: Expr::new("8 mm"),
+                        internal_length: Expr::new("4 mm"),
+                        mating_clearance: None,
+                        connector_id: None,
+                        pad_normal: None,
+                        meta: ConnectorMeta::default(),
+                    }),
+                },
+                Some("J_A"),
+            )
+            .expect("add J_A");
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: "J_B".into(),
+                        anchor: GeoRef::Point { p: Vec3::new(28.0, 28.0, 12.0) },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(Vec3::new(0.0, -1.0, 0.0))),
+                        flip_exit: false,
+                        stub_length: Expr::new("8 mm"),
+                        internal_length: Expr::new("4 mm"),
+                        mating_clearance: None,
+                        connector_id: None,
+                        pad_normal: None,
+                        meta: ConnectorMeta::default(),
+                    }),
+                },
+                Some("J_B"),
+            )
+            .expect("add J_B");
+            doc.add_feature(
+                FeatureKind::HarnessRoute {
+                    spec: Box::new(HarnessRouteSpec {
+                        name: "H_CURVE_PEEL".into(),
+                        nodes: vec![
+                            RouteNodeSpec { id: "J_A".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_A".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "J_B".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_B".into(), occurrence_path: Vec::new() } },
+                        ],
+                        segments: vec![RouteSegmentSpec {
+                            id: "SEG_1".into(),
+                            from: "J_A".into(),
+                            to: "J_B".into(),
+                            clips: Vec::new(),
+                            waypoints: Vec::new(),
+                            covering: Some(CoveringSpec { kind: CoveringKind::PvcSleeve, wall_mm: Some(0.8), color: None, mpn: None }),
+                            slack_percent: Expr::new("0"),
+                            extra_length: Expr::new("0 mm"),
+                            min_bend_factor: Expr::new("2"),
+                            min_bend_radius_floor: None,
+                            fallback_od: None,
+                            is_dynamic: false,
+                            lay_mode: None,
+                        }],
+                        netlist_filter: None,
+                        packing_factor: None,
+                        wire_mode: Some(WireRenderMode::Individual),
+                        sheath_mode: Some(SheathDisplayMode::Peeled),
+                        sheath_peel_mm: Some(Expr::new("25 mm")),
+                    }),
+                },
+                Some("H_CURVE_PEEL"),
+            )
+            .expect("add route");
+
+            let st = eval_doc(&doc);
+            let route = st.harness_routes.values().next().expect("curved route");
+            assert!(route.failed_sheath_segments.is_empty(), "curved peeled sleeve must emit cleanly");
+            let sheath = st.bodies.iter().find(|b| b.name == "H_CURVE_PEEL:sheath_SEG_1").expect("curved sheath");
+            let cuff_a = st.bodies.iter().find(|b| b.name == "H_CURVE_PEEL:sheath_cuff_SEG_1_a").expect("curved cuff_a");
+            let cuff_b = st.bodies.iter().find(|b| b.name == "H_CURVE_PEEL:sheath_cuff_SEG_1_b").expect("curved cuff_b");
+
+            // 0.0 mm³ direct kernel intersection between opposing curved cuffs.
+            assert_zero_kernel_intersection(&cuff_a.body, &cuff_b.body, "curved_short_peel cuff_a x cuff_b");
+
+            // Exact endpoint-plane geometric checks on every tessellated surface vertex of both cuffs:
+            // every point of `cuff_a` and `cuff_b` must lie on the interior side of the curved sleeve's
+            // start plane `(p - s_pt) · s_tan >= -1e-3` and end plane `(p - e_pt) · e_tan <= 1e-3`,
+            // with clean separation across the sleeve midpoint normal plane.
+            let seg = &route.segments[0];
+            let trim = (seg.arc_length_mm * 0.42).min(25.0);
+            let sheath_pieces = trim_centerline_by_arc_length(&seg.pieces, trim, trim);
+            let (s_pt, s_tan) = sheath_pieces.first().and_then(CenterlinePiece::start_point_and_tangent).expect("sleeve start");
+            let (e_pt, e_tan) = sheath_pieces.last().and_then(CenterlinePiece::end_point_and_tangent).expect("sleeve end");
+            let sheath_len: f64 = sheath_pieces.iter().map(CenterlinePiece::arc_length_mm).sum();
+            let mid_half = trim_centerline_by_arc_length(&sheath_pieces, 0.0, sheath_len * 0.5);
+            let (m_pt, m_tan) = mid_half.last().and_then(CenterlinePiece::end_point_and_tangent).expect("sleeve mid");
+
+            let _ = sheath;
+            for (cname, cbody, expect_before_mid) in [("cuff_a", &cuff_a.body, true), ("cuff_b", &cuff_b.body, false)] {
+                let mesh = cbody.mesh(&kernel::MeshTolerance::chord(0.05)).expect("cuff mesh");
+                assert!(!mesh.positions.is_empty(), "{cname} mesh must have vertices");
+                for &p in &mesh.positions {
+                    let d_start = (p - s_pt).dot(s_tan);
+                    let d_end = (p - e_pt).dot(e_tan);
+                    assert!(
+                        d_start >= -1e-3,
+                        "curved {cname} vertex {p:?} overshoots sleeve start plane: (p - s_pt)·s_tan = {d_start:.6}"
+                    );
+                    assert!(
+                        d_end <= 1e-3,
+                        "curved {cname} vertex {p:?} overshoots sleeve end plane: (p - e_pt)·e_tan = {d_end:.6}"
+                    );
+                    let d_mid = (p - m_pt).dot(m_tan);
+                    if expect_before_mid {
+                        assert!(
+                            d_mid < -1e-2,
+                            "curved {cname} vertex {p:?} crosses sleeve midpoint plane: (p - m_pt)·m_tan = {d_mid:.6}"
+                        );
+                    } else {
+                        assert!(
+                            d_mid > 1e-2,
+                            "curved {cname} vertex {p:?} crosses sleeve midpoint plane: (p - m_pt)·m_tan = {d_mid:.6}"
                         );
                     }
                 }
