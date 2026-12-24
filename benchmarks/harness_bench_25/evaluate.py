@@ -179,6 +179,7 @@ def inspect_sc_metadata(sc_path: Path) -> dict[str, Any]:
         "dynamic_segment_count": 0,
         "min_bend_factors": [],
         "route_names": [],
+        "expected_sheaths": {},
     }
     try:
         if zipfile.is_zipfile(sc_path):
@@ -225,6 +226,9 @@ def inspect_sc_metadata(sc_path: Path) -> dict[str, Any]:
             spec = spec or {}
             if spec.get("name"):
                 meta["route_names"].append(spec["name"])
+                # Individual-wire mode is the default for a connected harness.
+                covered = sum(seg.get("covering") is not None for seg in spec.get("segments") or [])
+                meta["expected_sheaths"][spec["name"]] = 0 if spec.get("wire_mode") == "bundle" else covered
             for seg in spec.get("segments", []) or []:
                 meta["segment_count"] += 1
                 if str(seg.get("lay_mode", "")).lower() == "twisted":
@@ -254,6 +258,37 @@ def build_check_params(spec: dict[str, Any], harness_name: str | None) -> dict[s
     if spec.get("sweep_joints"):
         cp["sweep_joints"] = spec["sweep_joints"]
     return cp
+
+
+def complete(check, clearance_mm=0.0, routes=None, expected_sheaths=None):
+    """Require each expected pass exactly once for every nominal and driven route."""
+    coverage = check.get("clearance_coverage") or {}
+    poses = check.get("poses_checked")
+    if (coverage.get("enabled") is not True or coverage.get("complete") is not True
+            or coverage.get("omitted_bodies") != [] or type(poses) is not int or poses < 1):
+        return False
+    groups = {}
+    for p in coverage.get("passes") or []:
+        if (p.get("complete") is not True or p.get("unchecked") != [] or p.get("sheaths_skipped") != []
+                or any(type(p.get(k)) is not int or p[k] < 0 for k in ("sheaths_checked", "raw_overlaps", "exempted_overlaps"))
+                or p["exempted_overlaps"] > p["raw_overlaps"]
+                or any(p.get(k) != 0 for k in ("truncated", "budget_exceeded", "skipped_pairs", "pairs_not_checked"))):
+            return False
+        if not p.get("route") or "pose" not in p or p.get("pass") not in ("chassis", "internal", "near"):
+            return False
+        if expected_sheaths is not None:
+            count = expected_sheaths.get(p["route"])
+            if count is None or p["sheaths_checked"] != (count if p["pass"] == "internal" else 0):
+                return False
+        group = groups.setdefault(p["route"], {}).setdefault(p["pose"], [])
+        group.append(p.get("pass"))
+    required = ["chassis", "internal"] + (["near"] if clearance_mm > 1e-6 else [])
+    if not groups or (routes is not None and set(groups) != set(routes)):
+        return False
+    expected = set(next(iter(groups.values())))
+    return (None in expected and len(expected) == poses and all(
+        set(by_pose) == expected and all(sorted(names) == required for names in by_pose.values())
+        for by_pose in groups.values()))
 
 
 def evaluate_case(case_dir: Path, target: str, cli_path: str) -> dict[str, Any]:
@@ -425,8 +460,7 @@ def evaluate_case(case_dir: Path, target: str, cli_path: str) -> dict[str, Any]:
         result["drc_total_violations"] = total_v
         result["poses_checked"] = int(chk.get("poses_checked", 1))
 
-        coverage = chk.get("clearance_coverage") or {}
-        if coverage.get("enabled") is not True or coverage.get("complete") is not True or not coverage.get("passes"):
+        if not complete(chk, check_params["clearance_mm"], sc_meta["route_names"], sc_meta["expected_sheaths"]):
             result["p0_failures"].append("clearance_coverage_incomplete")
         raw_all_pairs = chk.get("all_pairs_brep_collisions")
         all_pairs_brep = (

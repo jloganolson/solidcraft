@@ -87,7 +87,9 @@ fn resolve_anchor(
     let ctx = Ctx { doc, vals, st, depth: 0, component };
     match anchor {
         GeoRef::Face { at, name } => {
-            if let Ok((mb, fi)) = construct::face_pick(st, anchor) {
+            if let Ok((mb, fi)) = construct::face_pick(st, anchor)
+                && explicit_body.is_none_or(|body| mb.name == body)
+            {
                 let (pt, normal) = face_point_and_normal(&mb.body, fi, *at);
                 return Ok((pt, normal, Some(mb.name.clone())));
             }
@@ -258,12 +260,25 @@ pub(crate) fn eval_harness_clip(
 
     let offset_vec = default_dir.or(local_axis).unwrap_or(Vec3::Z) * normal_offset;
     let shifted_local = local_origin + offset_vec;
+    if spec.catalog_c_mm.is_some_and(|c| !c.is_finite() || c < 5.0)
+        || spec.driver_radius_mm.is_some_and(|r| !r.is_finite() || r <= 0.0)
+    {
+        return Err(DocError::Invalid("Invalid P-clamp offset or driver radius".into()));
+    }
 
     let xform = path_world_transform(doc, &spec.occurrence_path, f.component);
     let world_origin = apply_point(&xform, shifted_local);
     let world_axis = local_axis.and_then(|a| unit_dir(apply_vector(&xform, a)));
     let world_surface_normal = default_dir.and_then(|n| unit_dir(apply_vector(&xform, n)));
     let world_surface_point = Some(apply_point(&xform, local_origin));
+    let owner_body = owner_body.map(|name| {
+        if let Some(last) = spec.occurrence_path.last()
+            && let Some(occ) = doc.occurrences.iter().find(|o| o.id == *last)
+        {
+            return doc.world_body_name(st, &name, occ.component, &spec.occurrence_path);
+        }
+        name
+    });
 
     st.harness_clips.insert(
         f.id,
@@ -282,6 +297,8 @@ pub(crate) fn eval_harness_clip(
             clip_kind: spec.clip_kind,
             normal_offset_mm: normal_offset,
             standoff_mm: spec.standoff_mm,
+            driver_radius_mm: spec.driver_radius_mm,
+            catalog_c_mm: spec.catalog_c_mm,
             world_surface_normal,
             world_surface_point,
         },
@@ -1070,6 +1087,9 @@ pub(crate) fn eval_harness_route(
         }
     }
 
+    // Freeze nominal packing before sheath trimming and local chord sagitta
+    // enlarge the modeled collar. These adjustments may invalidate a hole only.
+    let nominal_radii: BTreeMap<_, _> = clip_collar_specs.iter().map(|(tag, spec)| (tag.clone(), spec.2)).collect();
     let mut seg_sheath_outer_radii: BTreeMap<String, f64> = BTreeMap::new();
     // 5b. In `Individual` mode: sweep EVERY SINGLE PHYSICAL WIRE at exact wire OD + IEC insulation color,
     //     plus separate smooth hollow peelable/translucent sheathing over covered trunk spans!
@@ -1441,12 +1461,19 @@ pub(crate) fn eval_harness_route(
             existing_harness_names.insert(b.clone());
         }
     }
-    let frame_refs: Vec<(String, Body)> = st
+    // The clip axis and seat are already in world coordinates. An occurrence's
+    // definition-space solid cannot answer a backing probe after a joint drive.
+    let placed = if doc.occurrences.is_empty() || clip_collar_specs.is_empty() { None } else { Some(crate::world_state(doc, st)?) };
+    let frame_refs: Vec<(String, Body)> = placed
+        .as_ref()
+        .unwrap_or(st)
         .bodies
         .iter()
         .filter(|mb| !existing_harness_names.contains(&mb.name) && !mb.name.starts_with(&format!("{}:", spec.name)) && !mb.body.is_mesh())
         .map(|mb| (mb.name.clone(), mb.body.clone()))
         .collect();
+
+    drop(placed);
 
     // Compute actual attached conductor radii per port refdes so RingLug barrels & sleeves scale
     // accurately for both single-wire and stacked multi-wire terminals (never inflated by PET sheathing!).
@@ -1749,9 +1776,13 @@ pub(crate) fn eval_harness_route(
             pos,
             axis,
             eff_r,
+            nominal_radii.get(&tag).copied().unwrap_or(fallback_r),
+            eval_clip.and_then(|c| c.catalog_c_mm),
+            eval_clip.and_then(|c| c.driver_radius_mm),
             clip_kind,
             anchor_sp,
             anchor_sn,
+            pass_len,
         );
 
         let geom_input = crate::harness_clip_geom::ClipGeomInput {
@@ -1762,6 +1793,7 @@ pub(crate) fn eval_harness_route(
             surface_normal: mount.as_ref().map(|m| m.surface_normal),
             bolt_side_dir: mount.as_ref().and_then(|m| m.bolt_side_dir),
             bolt_offset_mm: mount.as_ref().and_then(|m| m.bolt_offset_mm),
+            driver_radius_mm: eval_clip.and_then(|c| c.driver_radius_mm),
             bundle_radius_mm: eff_r,
             pass_length_mm: pass_len,
             standoff_mm,
@@ -2572,7 +2604,8 @@ mod tests {
                 surface_point: Some(Vec3::new(clip_pos.x, clip_pos.y, 0.0)),
                 surface_normal: Some(Vec3::Z),
                 bolt_side_dir: Some(Vec3::new(-clip_axis.y, clip_axis.x, 0.0)),
-                bolt_offset_mm: Some((r_env + 4.5).clamp(7.0, 13.0)),
+                bolt_offset_mm: None,
+                driver_radius_mm: None,
                 bundle_radius_mm: r_env,
                 pass_length_mm: 11.0,
                 standoff_mm: None,

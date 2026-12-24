@@ -1780,6 +1780,20 @@ impl ModelState {
                 .map(f64::to_bits)
                 .hash(&mut h);
                 c.is_strain_relief.hash(&mut h);
+                // A route cache hit restores the previous clip state and hardware too.
+                // The bundle center can stay fixed while its mounting envelope changes.
+                c.component.hash(&mut h);
+                c.occurrence_path.hash(&mut h);
+                c.zone.hash(&mut h);
+                c.owner_body.hash(&mut h);
+                c.clip_kind.as_str().hash(&mut h);
+                c.normal_offset_mm.to_bits().hash(&mut h);
+                c.standoff_mm.map(f64::to_bits).hash(&mut h);
+                c.catalog_c_mm.map(f64::to_bits).hash(&mut h);
+                c.driver_radius_mm.map(f64::to_bits).hash(&mut h);
+                for v in [c.world_surface_point, c.world_surface_normal] {
+                    v.map(|p| [p.x, p.y, p.z].map(f64::to_bits)).hash(&mut h);
+                }
             }
         }
         h.finish()

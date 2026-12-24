@@ -174,6 +174,12 @@ pub struct HarnessClipSpec {
     /// Optional explicit standoff height from mounting surface to clamp ear / base (mm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standoff_mm: Option<f64>,
+    /// Optional P-clamp center to hole distance in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_c_mm: Option<f64>,
+    /// Optional driver radius in mm, subject to the washer minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_radius_mm: Option<f64>,
 }
 
 impl Walk for HarnessClipSpec {
@@ -641,6 +647,10 @@ pub struct EvaluatedHarnessClip {
     pub normal_offset_mm: f64,
     /// Optional explicit standoff height from mounting surface to clamp ear / base (mm).
     pub standoff_mm: Option<f64>,
+    /// Optional P-clamp center to hole distance in mm.
+    pub catalog_c_mm: Option<f64>,
+    /// Optional driver radius in mm, subject to the washer minimum.
+    pub driver_radius_mm: Option<f64>,
     /// Optional resolved anchor face outward unit normal in world frame.
     pub world_surface_normal: Option<Vec3>,
     /// Optional resolved anchor face contact point in world frame (mm).

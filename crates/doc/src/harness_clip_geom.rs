@@ -31,6 +31,7 @@ pub(crate) struct ClipGeomInput {
     pub bolt_side_dir: Option<Vec3>,
     /// Optional lateral distance from `surface_point` to the verified M4 bolt hole center (mm).
     pub bolt_offset_mm: Option<f64>,
+    pub driver_radius_mm: Option<f64>,
     /// Actual outer radius of the wire bundle + sheathing passing through the clip (mm).
     pub bundle_radius_mm: f64,
     /// Nominal pass-through length along `axis` (mm).
@@ -47,6 +48,12 @@ pub(crate) struct ClipGeomInput {
 pub struct ClipMountContext {
     /// None for a display-only fallback without a resolved solid.
     pub frame_body: Option<String>,
+    pub axis: Vec3,
+    pub base_half_w_mm: f64,
+    pub base_half_len_mm: f64,
+    pub groove_od_mm: f64,
+    /// Minimum C for the swept bundle, modeled band, cushion lips and driver.
+    pub min_bolt_offset_mm: f64,
     pub surface_point: Vec3,
     pub surface_normal: Vec3,
     pub bolt_side_dir: Option<Vec3>,
@@ -108,15 +115,21 @@ pub(crate) fn resolve_clip_mount_context(
     clip_pos: Vec3,
     clip_axis: Vec3,
     bundle_radius_mm: f64,
+    nominal_radius_mm: f64,
+    catalog_c_mm: Option<f64>,
+    driver_radius_mm: Option<f64>,
     clip_kind: ClipKind,
     anchor_surface_point: Option<Vec3>,
     anchor_surface_normal: Option<Vec3>,
+    pass_length_mm: f64,
 ) -> Option<ClipMountContext> {
     let axis_u = unit_dir(clip_axis).unwrap_or(Vec3::X);
+    let (base_half_w_mm, base_half_len_mm) =
+        if clip_kind == ClipKind::PrintedSaddle { saddle_base(bundle_radius_mm, pass_length_mm) } else { (0.0, 0.0) };
+    let groove_od_mm = if clip_kind == ClipKind::Grommet { grommet_diameters(bundle_radius_mm).1 } else { 0.0 };
     let reach = (bundle_radius_mm + 16.0).max(18.0);
-    let actual_od = (bundle_radius_mm * 2.0).max(2.0);
-    let primary_offset = (actual_od * 0.5 + 4.5).clamp(7.0, 13.0);
-    let compact_offset = (actual_od * 0.5 + 3.2).clamp(6.0, 10.5);
+    let primary_offset = catalog_c_mm.unwrap_or_else(|| nominal_clamp_offset(nominal_radius_mm, driver_radius_mm));
+    let min_bolt_offset_mm = clamp_envelope(bundle_radius_mm, driver_radius_mm);
 
     // Collect candidate faces from chassis bodies within reach (preferring owner_body when anchored).
     let mut candidates: Vec<(usize, f64, Vec3, Vec3)> = Vec::new();
@@ -188,6 +201,11 @@ pub(crate) fn resolve_clip_mount_context(
             let n_panel = if in_pos && !in_neg { n * -1.0 } else { n };
             let thick = probe_panel_thickness(fb, sp, n_panel, 2.5);
             return Some(ClipMountContext {
+                axis: axis_u,
+                base_half_w_mm,
+                base_half_len_mm,
+                groove_od_mm,
+                min_bolt_offset_mm,
                 frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                 surface_point: sp,
                 surface_normal: n_panel,
@@ -207,34 +225,32 @@ pub(crate) fn resolve_clip_mount_context(
             continue;
         }
         let lateral_hint = n.cross(axis_u).normalized();
-        let (u, v) = plane_basis(n, lateral_hint);
+        let (u, _) = plane_basis(n, lateral_hint);
 
         if clip_kind == ClipKind::PClamp {
-            let min_margin = 3.5;
-            let mut chosen_ok: Option<(Vec3, f64)> = None;
-            let mut chosen_any: Option<(Vec3, f64)> = None;
-            for &off in &[primary_offset, compact_offset] {
-                for &side in &[u, u * -1.0, v, v * -1.0] {
-                    let q = sp + side * off;
-                    if !point_backed_by_body(fb, q, n) {
-                        continue;
-                    }
-                    let (mu, mv) = plane_basis(n, Some(side));
-                    let margin_ok = [mu, mu * -1.0, mv, mv * -1.0].iter().all(|&d| point_backed_by_body(fb, q + d * min_margin, n));
-                    if margin_ok {
-                        chosen_ok = Some((side, off));
-                        break;
-                    }
-                    if chosen_any.is_none() {
-                        chosen_any = Some((side, off));
-                    }
+            // The ear can flip laterally. Neither the catalog distance nor the
+            // nominal one can be shortened or rotated under the cable to fit.
+            let mut chosen_ok = None;
+            let mut chosen_any = None;
+            for side in [u, u * -1.0] {
+                let q = sp + side * primary_offset;
+                if !point_backed_by_body(fb, q, n) {
+                    continue;
                 }
-                if chosen_ok.is_some() {
+                let (mu, mv) = plane_basis(n, Some(side));
+                if [mu, mu * -1.0, mv, mv * -1.0].iter().all(|&d| point_backed_by_body(fb, q + d * 3.5, n)) {
+                    chosen_ok = Some((side, primary_offset));
                     break;
                 }
+                chosen_any.get_or_insert((side, primary_offset));
             }
             if let Some((side, off)) = chosen_ok {
                 return Some(ClipMountContext {
+                    axis: axis_u,
+                    base_half_w_mm,
+                    base_half_len_mm,
+                    groove_od_mm,
+                    min_bolt_offset_mm,
                     frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                     surface_point: sp,
                     surface_normal: n,
@@ -246,6 +262,11 @@ pub(crate) fn resolve_clip_mount_context(
             if best_fallback.is_none() {
                 let (side, off) = chosen_any.unwrap_or((u, primary_offset));
                 best_fallback = Some(ClipMountContext {
+                    axis: axis_u,
+                    base_half_w_mm,
+                    base_half_len_mm,
+                    groove_od_mm,
+                    min_bolt_offset_mm,
                     frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                     surface_point: sp,
                     surface_normal: n,
@@ -256,6 +277,11 @@ pub(crate) fn resolve_clip_mount_context(
             }
         } else {
             return Some(ClipMountContext {
+                axis: axis_u,
+                base_half_w_mm,
+                base_half_len_mm,
+                groove_od_mm,
+                min_bolt_offset_mm,
                 frame_body: frame_refs.get(idx).map(|(name, _)| name.clone()),
                 surface_point: sp,
                 surface_normal: n,
@@ -280,6 +306,11 @@ pub(crate) fn resolve_clip_mount_context(
         let lateral_hint = n.cross(axis_u).normalized();
         let (u, _) = plane_basis(n, lateral_hint);
         return Some(ClipMountContext {
+            axis: axis_u,
+            base_half_w_mm,
+            base_half_len_mm,
+            groove_od_mm,
+            min_bolt_offset_mm,
             frame_body: None,
             surface_point: sp,
             surface_normal: n,
@@ -397,6 +428,13 @@ fn cut_solid(base: Body, tool: &Body) -> Body {
 /// - extrusion axis `z = u_side × v_normal` aligns with `±axis`.
 fn surface_clip_frame(input: &ClipGeomInput, fallback_clearance_mm: f64) -> Option<(Vec3, Vec3, Vec3, Vec3, f64)> {
     let axis_u = unit_dir(input.axis)?;
+    // Keep the bolt exactly normal to its seat, including on slightly tilted runs.
+    if input.clip_kind == ClipKind::PClamp
+        && let (Some(sp), Some(n), Some(side)) = (input.surface_point, input.surface_normal, input.bolt_side_dir)
+    {
+        let h = (input.bundle_center - sp).dot(n);
+        return Some((sp, side, n, side.cross(n).normalized()?, h));
+    }
     let v_raw = input
         .surface_normal
         .and_then(unit_dir)
@@ -461,11 +499,31 @@ pub(crate) fn build_clip_geometry(input: &ClipGeomInput) -> Vec<(String, Body)> 
 // 1. PClamp — Cushioned Adel / McMaster 3225T Loop Clamp + Integral Standoff
 // ---------------------------------------------------------------------------
 
+const WRAP_GAP: f64 = 0.26;
+const MAX_CUSHION: f64 = 1.45;
+const BAND: f64 = 1.4;
+const LIP: f64 = 0.16;
+const WASHER_RADIUS: f64 = 4.5;
+const NECK_MARGIN: f64 = 1.5;
+
+fn driver_radius(driver: Option<f64>) -> f64 {
+    driver.unwrap_or(WASHER_RADIUS).max(WASHER_RADIUS)
+}
+
+// Upper bound even when the wall thins on a tight mounting plane.
+fn clamp_envelope(radius: f64, driver: Option<f64>) -> f64 {
+    radius.max(0.75) + WRAP_GAP + MAX_CUSHION + BAND + LIP + driver_radius(driver)
+}
+
+fn nominal_clamp_offset(radius: f64, driver: Option<f64>) -> f64 {
+    clamp_envelope(radius, driver) + NECK_MARGIN
+}
+
 fn build_p_clamp(input: &ClipGeomInput) -> Vec<(String, Body)> {
     let r_b = input.bundle_radius_mm.clamp(0.75, 22.0);
-    let wrap_clr = 0.26_f64;
-    let t_cush_nom = (0.12 * r_b + 0.85).clamp(0.9, 1.45);
-    let t_band_nom = 1.4_f64;
+    let wrap_clr = WRAP_GAP;
+    let t_cush_nom = (0.12 * r_b + 0.85).clamp(0.9, MAX_CUSHION);
+    let t_band_nom = BAND;
 
     let Some((sp_on_plane, u, v, w_eff, h_c_raw)) = surface_clip_frame(input, wrap_clr + t_cush_nom + t_band_nom) else {
         return Vec::new();
@@ -474,7 +532,7 @@ fn build_p_clamp(input: &ClipGeomInput) -> Vec<(String, Body)> {
 
     // Adapt radial wall slightly when `normal_offset` is very tight so the band + rubber lip never poke below `y = 0`,
     // while strictly preserving `cush_inner >= r_b + wrap_clr` outside any cable sheath.
-    let lip_pad = 0.16_f64;
+    let lip_pad = LIP;
     let avail_below = (h_c - (r_b + wrap_clr) - lip_pad).max(0.9);
     let t_cush = if avail_below < t_cush_nom + t_band_nom {
         (avail_below * 0.46).clamp(0.45, t_cush_nom)
@@ -500,7 +558,7 @@ fn build_p_clamp(input: &ClipGeomInput) -> Vec<(String, Body)> {
     let bolt_off = input
         .bolt_offset_mm
         .filter(|x| x.is_finite() && *x >= 5.0)
-        .unwrap_or_else(|| (r_b + 4.5).clamp(7.0, 13.0));
+        .unwrap_or_else(|| nominal_clamp_offset(r_b, input.driver_radius_mm));
 
     // Determine whether the clamp ear sits flush at `y = 0.02` or rides atop an integral standoff boss.
     let seat_y = 0.02_f64;
@@ -530,7 +588,7 @@ fn build_p_clamp(input: &ClipGeomInput) -> Vec<(String, Body)> {
     }
 
     // 1b. Smooth tangent P-clamp neck bridging the circular band to the flat double-folded ear.
-    let x_neck_end = (bolt_off - hole_r - 0.15).max(r_mid * 0.65);
+    let x_neck_end = (bolt_off - driver_radius(input.driver_radius_mm) - 0.15).max(1.2);
     let y_bot_ring = (h_c - r_mid).clamp(ear_y0 + 0.1, h_c - 0.2);
     let sh_theta = -0.18_f64;
     let mut sh_x = r_out * sh_theta.cos();
@@ -641,6 +699,13 @@ fn build_p_clamp(input: &ClipGeomInput) -> Vec<(String, Body)> {
 // 2. PrintedSaddle — Integral ASA/PETG-CF U-Cradle + Zip-Tie Bridge Tunnels
 // ---------------------------------------------------------------------------
 
+fn saddle_base(radius: f64, length: f64) -> (f64, f64) {
+    let r = radius.clamp(0.75, 22.0);
+    let shoulder = (3.8 + 0.10 * r).clamp(3.8, 5.4);
+    let axial = if length > 1.0 { length.clamp(9.5, 16.0) } else { 11.2 };
+    (r + 0.25 + shoulder + 1.0, axial * 0.5)
+}
+
 fn build_printed_saddle(input: &ClipGeomInput) -> Vec<(String, Body)> {
     let r_b = input.bundle_radius_mm.clamp(0.75, 22.0);
     let cradle_r = r_b + 0.25;
@@ -648,10 +713,8 @@ fn build_printed_saddle(input: &ClipGeomInput) -> Vec<(String, Body)> {
         return Vec::new();
     };
     let h_c = h_c_raw.max(cradle_r + 1.2);
-    let saddle_w = if input.pass_length_mm > 1.0 { input.pass_length_mm.clamp(9.5, 16.0) } else { 11.2 };
-    let half_w = saddle_w * 0.5;
-    let shoulder_w = (3.8 + 0.10 * r_b).clamp(3.8, 5.4);
-    let x_out = cradle_r + shoulder_w;
+    let (base_half, half_w) = saddle_base(r_b, input.pass_length_mm);
+    let x_out = base_half - 1.0;
     let y_top = (h_c + r_b * 0.20).max(3.6);
     let floor_h = h_c - cradle_r;
 
@@ -1061,17 +1124,17 @@ fn build_zip_tie_bridge(input: &ClipGeomInput) -> Vec<(String, Body)> {
 // 5. Grommet — Heyco / EPDM Snap-In Bulkhead Passthrough Bushing
 // ---------------------------------------------------------------------------
 
+fn grommet_diameters(radius: f64) -> (f64, f64) {
+    let bundle = 2.0 * radius.clamp(0.75, 22.0);
+    let id = (bundle + 1.5).ceil().max(bundle + 1.0);
+    (id, (bundle + 3.0).ceil().max(id + 2.4))
+}
+
 fn build_grommet(input: &ClipGeomInput) -> Vec<(String, Body)> {
     let Some(axis_u) = unit_dir(input.axis) else {
         return Vec::new();
     };
-    let r_b = input.bundle_radius_mm.clamp(0.75, 22.0);
-    let bundle_od = r_b * 2.0;
-
-    // Exact Heyco / EPDM snap-in sizing:
-    //   ID = ceil(bundle_od + 1.5), groove_od = ceil(bundle_od + 3.0), rounded lips +3.0 mm radial overlap.
-    let id_mm = (bundle_od + 1.5).ceil().max(bundle_od + 1.0);
-    let groove_od_mm = (bundle_od + 3.0).ceil().max(id_mm + 2.4);
+    let (id_mm, groove_od_mm) = grommet_diameters(input.bundle_radius_mm);
     let r_in = id_mm * 0.5;
     let r_groove = groove_od_mm * 0.5;
     let r_flange = r_groove + 3.0;
@@ -1174,11 +1237,36 @@ mod tests {
             surface_point: Some(if is_grommet { Vec3::new(0.0, 0.0, 2.5) } else { Vec3::ZERO }),
             surface_normal: Some(Vec3::Z),
             bolt_side_dir: Some(Vec3::Y),
-            bolt_offset_mm: Some((bundle_r + 4.5).clamp(7.0, 13.0)),
+            bolt_offset_mm: Some(nominal_clamp_offset(bundle_r, None)),
+            driver_radius_mm: None,
             bundle_radius_mm: bundle_r,
             pass_length_mm: 12.0,
             standoff_mm: None,
             panel_thickness_mm: 2.5,
+        }
+    }
+
+    #[test]
+    fn nominal_clamp_keeps_driver_column_free_above_ear() {
+        for (r, driver) in [(2.0, 4.5), (14.0, 6.0)] {
+            let mut input = sample_input(ClipKind::PClamp, r, r + 3.5);
+            let offset = nominal_clamp_offset(r, Some(driver));
+            input.bolt_offset_mm = Some(offset);
+            input.driver_radius_mm = Some(driver);
+            let parts = build_clip_geometry(&input);
+            assert_eq!(parts.len(), 2);
+            assert!(offset > r + driver + 3.0);
+            assert!(parts[0].1.contains(Vec3::new(0.0, offset + 3.0, 1.2)));
+            for (_, solid) in parts {
+                assert!(!solid.contains(Vec3::new(0.0, offset, 1.2)));
+                for z in 0..40 {
+                    for spoke in 0..16 {
+                        let a = f64::from(spoke) * std::f64::consts::PI / 8.0;
+                        let point = Vec3::new(driver * a.sin(), offset + driver * a.cos(), 2.5 + f64::from(z));
+                        assert!(!solid.contains(point), "driver clash at {point:?}");
+                    }
+                }
+            }
         }
     }
 

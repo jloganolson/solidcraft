@@ -221,6 +221,12 @@ pub struct HarnessClipCreateParams {
     /// Optional explicit standoff height from mounting surface to clamp ear / base in mm.
     #[serde(default)]
     pub standoff_mm: Option<f64>,
+    /// P-clamp catalog center distance in mm. Null restores nominal sizing on edit.
+    #[serde(default)]
+    pub catalog_c_mm: Option<f64>,
+    /// Driver radius in mm. Null restores the washer minimum on edit.
+    #[serde(default)]
+    pub driver_radius_mm: Option<f64>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -259,6 +265,12 @@ pub struct HarnessClipEditParams {
     /// Optional explicit standoff height from mounting surface to clamp ear / base in mm.
     #[serde(default)]
     pub standoff_mm: Option<f64>,
+    /// P-clamp catalog center distance in mm. Null restores nominal sizing on edit.
+    #[serde(default)]
+    pub catalog_c_mm: Option<f64>,
+    /// Driver radius in mm. Null restores the washer minimum on edit.
+    #[serde(default)]
+    pub driver_radius_mm: Option<f64>,
 }
 
 /// Parameters for `harness.clip.delete`.
@@ -284,6 +296,12 @@ pub struct HarnessClipResult {
     pub clip_kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub standoff_mm: Option<f64>,
+    /// P-clamp catalog center distance in mm. Null restores nominal sizing on edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_c_mm: Option<f64>,
+    /// Driver radius in mm. Null restores the washer minimum on edit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_radius_mm: Option<f64>,
 }
 
 /// Parameters for `harness.route.create`.
@@ -770,6 +788,12 @@ pub struct HarnessClearancePass {
     pub route: String,
     pub pose: Option<String>,
     pub pass: String,
+    /// No pair exists for this pass (for example, a single wire in free space).
+    pub vacuous: bool,
+    pub raw_overlaps: usize,
+    pub exempted_overlaps: usize,
+    pub sheaths_checked: usize,
+    pub sheaths_skipped: Vec<String>,
     pub complete: bool,
     pub truncated: bool,
     pub skipped_pairs: usize,
@@ -790,6 +814,8 @@ pub struct HarnessClearanceCoverage {
     pub enabled: bool,
     pub complete: bool,
     pub omitted_bodies: Vec<String>,
+    /// Meshes proved clear of the harness for clearance only. No tool or service access claim.
+    pub disjoint_mesh_bodies: Vec<String>,
     pub passes: Vec<HarnessClearancePass>,
 }
 
@@ -806,6 +832,7 @@ pub struct HarnessCheckResult {
     pub over_stretch_violations: Vec<Value>,
     pub clearance_hits: Vec<Value>,
     pub clearance_coverage: HarnessClearanceCoverage,
+    pub timings_ms: std::collections::BTreeMap<String, f64>,
     pub all_pairs_brep_collisions: usize,
     pub brep_collision_counts: std::collections::BTreeMap<String, usize>,
     pub port_exit_violations: Vec<Value>,
@@ -853,6 +880,8 @@ pub struct HarnessBomParams {
 /// Result of `harness.bom`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HarnessBomResult {
+    /// Exact segment order used for each connection, including cyclic graphs.
+    pub routed_wires: Vec<Value>,
     pub harness_name: String,
     pub wires: Vec<Value>,
     pub wire_spools: Vec<Value>,

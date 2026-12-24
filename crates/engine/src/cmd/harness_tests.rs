@@ -205,7 +205,15 @@ fn harness_parametric_rebuild_sync_nailboard_and_build_guide() {
     assert!(route["bodies"].as_array().unwrap().len() >= 3);
     let len_before = route["total_bundle_length_mm"].as_f64().unwrap();
 
-    // 4. Clean DRC pass + verified frame mounting holes on SpineRail!
+    // 4. The high clip on the slack trunk needs a longer ear than the default.
+    // Reject the undersized clamp before verifying both SpineRail holes.
+    let short = run(&mut s, "harness.check", json!({"harness": "H_UMB", "check_clearance": false}));
+    assert_eq!(short["ok"], false);
+    assert!(short["clip_anchor_violations"].as_array().unwrap().iter().any(|v| {
+        v["clip_tag"] == "CLIP_HIGH" && v["kind"] == "fastener_envelope"
+    }));
+    assert_eq!(short["mounting_holes"].as_array().unwrap().len(), 1);
+    run(&mut s, "harness.clip.edit", json!({"tag": "CLIP_HIGH", "catalog_c_mm": 17.0}));
     let check = run(&mut s, "harness.check", json!({"harness": "H_UMB", "clearance_mm": 1.0}));
     assert_eq!(check["ok"], true, "expected clean DRC: {check}");
     assert_eq!(check["mounting_holes"].as_array().unwrap().len(), 2, "expected 2 verified SpineRail M4 holes: {check}");
