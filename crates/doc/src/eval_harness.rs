@@ -1320,7 +1320,7 @@ pub(crate) fn eval_harness_route(
                 }
             }
 
-            let mut seg_sheath_plan: BTreeMap<String, (f64, f64, f64, f64)> = BTreeMap::new();
+            let mut seg_sheath_plan = BTreeMap::new();
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
                 let Some(pk) = segment_packings.get(&seg.id) else { continue };
@@ -1330,10 +1330,30 @@ pub(crate) fn eval_harness_route(
                 let raw_trim_start = seg_end_trim(seg, pk, &seg.from_node, true);
                 let raw_trim_end = seg_end_trim(seg, pk, &seg.to_node, false);
                 let wall_t = cov.effective_wall_mm().clamp(0.65, 2.0);
-                let (trim_start, trim_end, r_inner) =
-                    compute_bore_safe_sheath_trim_and_radius(seg, pk, &wire_samples, raw_trim_start, raw_trim_end, wall_t);
-                let r_outer = r_inner + wall_t;
-                seg_sheath_plan.insert(seg.id.clone(), (trim_start, trim_end, r_inner, r_outer));
+                // Protect the physical band and both rolled cushion lips. Endpoint clips
+                // retain their requested peel/branch cut but allow no additional retreat.
+                let mut protected = Vec::new();
+                for station in &seg.clip_stations {
+                    let pass = clip_collar_specs.get(&station.tag).map_or(0.0, |entry| entry.3);
+                    let kind = st.harness_clips.values().find(|c| c.tag == station.tag).map(|c| c.clip_kind);
+                    let half = match kind {
+                        Some(crate::harness::ClipKind::PrintedSaddle) => crate::harness_clip_geom::saddle_half_width(pass),
+                        _ => {
+                            let band = if pass > 1.0 { pass.clamp(9.5, 14.0) } else { 11.5 };
+                            0.5 * band + 1.20
+                        }
+                    };
+                    protected.push((station.arc_length_mm - half, station.arc_length_mm + half));
+                }
+                for (node, station) in [(&seg.from_node, raw_trim_start), (&seg.to_node, seg.arc_length_mm - raw_trim_end)] {
+                    if matches!(resolved_nodes.get(node).map(|n| &n.kind), Some(ResolvedNodeKind::Clip { .. })) {
+                        protected.push((station, station));
+                    }
+                }
+                let plans = compute_bore_safe_sheath_trim_and_radius(seg, pk, &wire_samples, raw_trim_start, raw_trim_end, wall_t, &protected);
+                let Some(plan) = plans.first() else { continue };
+                let r_outer = plan.inner + wall_t;
+                seg_sheath_plan.insert(seg.id.clone(), plans);
                 let rgb = cov
                     .color
                     .as_deref()
@@ -1346,44 +1366,58 @@ pub(crate) fn eval_harness_route(
 
             for seg in &evaluated_segments {
                 let Some(cov) = seg.covering.as_ref() else { continue };
-                let Some(&(trim_start, trim_end, r_inner, r_outer)) = seg_sheath_plan.get(&seg.id) else { continue };
-                if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 || trim_start + trim_end + 4.0 >= seg.arc_length_mm {
-                    continue;
-                }
-                let mut sheath_pieces = trim_centerline_by_arc_length(&seg.pieces, trim_start, trim_end);
-                if sheath_pieces.is_empty() {
-                    continue;
-                }
-                // In `Solid`/`Translucent` mode, slightly lap collinear degree-2 covered trunk joints
-                // (`+0.4 mm`, strictly inside the 4 mm node contact zone) so straight sleeves never show a seam.
-                if sheath_mode != SheathDisplayMode::Peeled {
-                    if trim_start <= 1e-4
-                        && covered_node_radii.get(&seg.from_node).is_some_and(|v| v.len() == 2)
-                        && node_incident_segs.get(&seg.from_node).is_some_and(|v| v.len() == 2)
-                        && let Some((s_pt, s_tan)) = sheath_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
-                    {
-                        let p_ext = s_pt - s_tan * 0.4;
-                        sheath_pieces.insert(0, CenterlinePiece::Line { a: [p_ext.x, p_ext.y, p_ext.z], b: [s_pt.x, s_pt.y, s_pt.z] });
+                let Some(plans) = seg_sheath_plan.get(&seg.id) else { continue };
+                let wall = cov.effective_wall_mm().clamp(0.65, 2.0);
+                let sweep = plans.iter().find_map(|&SheathPlan { start: trim_start, end: trim_end, inner: r_inner }| {
+                    let r_outer = r_inner + wall;
+                    if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= r_outer * 1.05 || trim_start + trim_end + 4.0 >= seg.arc_length_mm {
+                        return None;
                     }
-                    if trim_end <= 1e-4
-                        && covered_node_radii.get(&seg.to_node).is_some_and(|v| v.len() == 2)
-                        && node_incident_segs.get(&seg.to_node).is_some_and(|v| v.len() == 2)
-                        && let Some((e_pt, e_tan)) = sheath_pieces.last().and_then(CenterlinePiece::end_point_and_tangent)
-                    {
-                        let p_ext = e_pt + e_tan * 0.4;
-                        sheath_pieces.push(CenterlinePiece::Line { a: [e_pt.x, e_pt.y, e_pt.z], b: [p_ext.x, p_ext.y, p_ext.z] });
+                    let mut sheath_pieces = trim_centerline_by_arc_length(&seg.pieces, trim_start, trim_end);
+                    if sheath_pieces.is_empty() {
+                        return None;
                     }
-                }
-                let Some((s_pt, s_tan)) = sheath_pieces.first().and_then(CenterlinePiece::start_point_and_tangent) else {
-                    continue;
-                };
-                let Some(plane) = Plane::from_normal(s_pt, s_tan) else {
-                    continue;
-                };
-                let Ok(sheath_path) = centerline_to_point_path(&sheath_pieces) else {
-                    continue;
-                };
-                if let Ok(swept) = kernel::sweep_point_path_with(&plane, &annulus_region(r_outer, r_inner), &sheath_path, &SweepControl::default()) {
+                    // In `Solid`/`Translucent` mode, slightly lap collinear degree-2 covered trunk joints
+                    // (`+0.4 mm`, strictly inside the 4 mm node contact zone) so straight sleeves never show a seam.
+                    if sheath_mode != SheathDisplayMode::Peeled {
+                        if trim_start <= 1e-4
+                            && covered_node_radii.get(&seg.from_node).is_some_and(|v| v.len() == 2)
+                            && node_incident_segs.get(&seg.from_node).is_some_and(|v| v.len() == 2)
+                            && let Some((s_pt, s_tan)) = sheath_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
+                        {
+                            let p_ext = s_pt - s_tan * 0.4;
+                            sheath_pieces.insert(0, CenterlinePiece::Line { a: [p_ext.x, p_ext.y, p_ext.z], b: [s_pt.x, s_pt.y, s_pt.z] });
+                        }
+                        if trim_end <= 1e-4
+                            && covered_node_radii.get(&seg.to_node).is_some_and(|v| v.len() == 2)
+                            && node_incident_segs.get(&seg.to_node).is_some_and(|v| v.len() == 2)
+                            && let Some((e_pt, e_tan)) = sheath_pieces.last().and_then(CenterlinePiece::end_point_and_tangent)
+                        {
+                            let p_ext = e_pt + e_tan * 0.4;
+                            sheath_pieces.push(CenterlinePiece::Line { a: [e_pt.x, e_pt.y, e_pt.z], b: [p_ext.x, p_ext.y, p_ext.z] });
+                        }
+                    }
+                    let swept = checked_sheath_sweep(&sheath_pieces, r_inner, r_outer)?;
+                    Some((swept, sheath_pieces, trim_start, trim_end, r_inner, r_outer))
+                });
+                if let Some((swept, sheath_pieces, trim_start, trim_end, r_inner, r_outer)) = sweep {
+                    if let Some(first) = plans.first()
+                        && (r_outer - (first.inner + wall)).abs() > 1e-9
+                    {
+                        for (nid, tan) in [(&seg.from_node, seg.start_tangent), (&seg.to_node, seg.end_tangent)] {
+                            if let Some(entries) = covered_node_radii.get_mut(nid) {
+                                for entry in entries.iter_mut() {
+                                    if (entry.0 - (first.inner + wall)).abs() <= 1e-9
+                                        && (entry.1.x - tan.x).abs() <= 1e-9
+                                        && (entry.1.y - tan.y).abs() <= 1e-9
+                                        && (entry.1.z - tan.z).abs() <= 1e-9
+                                    {
+                                        entry.0 = r_outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let styled = match sheath_mode {
                         SheathDisplayMode::Translucent => swept.with_color(Some([0.16, 0.18, 0.21])).with_paint(Some(kernel::Paint {
                             opacity: 0.28,
@@ -1432,16 +1466,7 @@ pub(crate) fn eval_harness_route(
                                 let trim_rem = (sheath_len - cuff_len).max(0.0);
                                 if emit_a {
                                     let cuff_a_pieces = trim_centerline_by_arc_length(&sheath_pieces, 0.0, trim_rem);
-                                    if let Some((ca_pt, ca_tan)) = cuff_a_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
-                                        && let Some(ca_plane) = Plane::from_normal(ca_pt, ca_tan)
-                                        && let Ok(ca_path) = centerline_to_point_path(&cuff_a_pieces)
-                                        && let Ok(cuff) = kernel::sweep_point_path_with(
-                                            &ca_plane,
-                                            &annulus_region(r_cuff_outer, r_inner + 0.02),
-                                            &ca_path,
-                                            &SweepControl::default(),
-                                        )
-                                    {
+                                    if let Some(cuff) = checked_sheath_sweep(&cuff_a_pieces, r_inner + 0.02, r_cuff_outer) {
                                         let cname = format!("{}:sheath_cuff_{}_a", spec.name, seg.id);
                                         let mut mb = ModelBody::new(cname.clone(), cuff.with_color(Some([0.10, 0.11, 0.13])), f.id);
                                         mb.component = f.component;
@@ -1455,16 +1480,7 @@ pub(crate) fn eval_harness_route(
                                 }
                                 if emit_b {
                                     let cuff_b_pieces = trim_centerline_by_arc_length(&sheath_pieces, trim_rem, 0.0);
-                                    if let Some((cb_pt, cb_tan)) = cuff_b_pieces.first().and_then(CenterlinePiece::start_point_and_tangent)
-                                        && let Some(cb_plane) = Plane::from_normal(cb_pt, cb_tan)
-                                        && let Ok(cb_path) = centerline_to_point_path(&cuff_b_pieces)
-                                        && let Ok(cuff) = kernel::sweep_point_path_with(
-                                            &cb_plane,
-                                            &annulus_region(r_cuff_outer, r_inner + 0.02),
-                                            &cb_path,
-                                            &SweepControl::default(),
-                                        )
-                                    {
+                                    if let Some(cuff) = checked_sheath_sweep(&cuff_b_pieces, r_inner + 0.02, r_cuff_outer) {
                                         let cname = format!("{}:sheath_cuff_{}_b", spec.name, seg.id);
                                         let mut mb = ModelBody::new(cname.clone(), cuff.with_color(Some([0.10, 0.11, 0.13])), f.id);
                                         mb.component = f.component;
@@ -1769,45 +1785,10 @@ pub(crate) fn eval_harness_route(
             // long curved pieces never miss a radial maximum inside the axial window!
             let mut max_emitted_sheath_env = cur_r;
             let mut scan_emitted_piece = |piece: &CenterlinePiece, r_out: f64| {
-                let steps = (piece.arc_length_mm() / 1.5).ceil().clamp(16.0, 128.0) as u32;
-                let inv_steps = 1.0 / f64::from(steps);
-                let mut prev_t = 0.0_f64;
-                let mut prev_along = 0.0_f64;
-                let mut has_prev = false;
-                let mut consider = |t: f64| {
-                    let p = eval_centerline_piece(piece, t);
-                    let rel = p - clip_pos;
-                    let along = rel.dot(ax);
-                    if along.abs() <= half_win + 1e-6 {
-                        let perp = (rel - ax * along).length();
-                        if perp < 24.0 {
-                            let env = perp + r_out + 0.14;
-                            max_wire_env = max_wire_env.max(env);
-                            max_emitted_sheath_env = max_emitted_sheath_env.max(env);
-                        }
-                    }
-                    along
-                };
-                for k in 0..=steps {
-                    let t = f64::from(k) * inv_steps;
-                    let along = consider(t);
-                    if has_prev {
-                        for bound in [-half_win, half_win] {
-                            let d0 = prev_along - bound;
-                            let d1 = along - bound;
-                            if (d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0) {
-                                let denom = along - prev_along;
-                                if denom.abs() > 1e-9 {
-                                    let frac = ((bound - prev_along) / denom).clamp(0.0, 1.0);
-                                    let t_cross = prev_t + (t - prev_t) * frac;
-                                    let _ = consider(t_cross);
-                                }
-                            }
-                        }
-                    }
-                    prev_t = t;
-                    prev_along = along;
-                    has_prev = true;
+                if let Some(perp) = max_window_radius(piece, clip_pos, ax, half_win) {
+                    let env = perp + r_out + 0.14;
+                    max_wire_env = max_wire_env.max(env);
+                    max_emitted_sheath_env = max_emitted_sheath_env.max(env);
                 }
             };
             for seg in &evaluated_segments {
@@ -1958,6 +1939,15 @@ pub(crate) fn eval_harness_route(
             bodies: created_bodies,
             segment_bodies,
             sheath_bodies,
+            sheath_probes: emitted_sheath_spans
+                .into_iter()
+                .filter_map(|(id, (pieces, radius_mm))| {
+                    let half = pieces.iter().map(CenterlinePiece::arc_length_mm).sum::<f64>() * 0.5;
+                    let tail = trim_centerline_by_arc_length(&pieces, half, 0.0);
+                    let (center, tangent) = tail.first()?.start_point_and_tangent()?;
+                    Some((id, crate::harness::SheathProbe { center, tangent, radius_mm }))
+                })
+                .collect(),
             failed_sheath_segments,
             clip_mounts,
             hardware_bodies,
@@ -1967,6 +1957,79 @@ pub(crate) fn eval_harness_route(
         },
     );
     Ok(())
+}
+
+/// Split at every axial turning point so even a grazing double crossing has
+/// monotone brackets. Bound radial chord error by max |P''| Δt² / 8.
+fn max_window_radius(piece: &CenterlinePiece, origin: Vec3, axis: Vec3, half: f64) -> Option<f64> {
+    let along = |t| (eval_centerline_piece(piece, t) - origin).dot(axis);
+    let mut cuts = vec![0.0, 1.0];
+    let mut steps = (piece.arc_length_mm() / 1.5).ceil().clamp(16.0, 128.0);
+    if let CenterlinePiece::CubicBezier { ctrl } = piece {
+        let [p, q, r, s] = ctrl.map(|[x, y, z]| Vec3::new(x, y, z));
+        let d0 = r - q * 2.0 + p;
+        let d1 = s - r * 2.0 + q;
+        steps = steps.max((6.0 * d0.length().max(d1.length()) / 0.008).sqrt().ceil()).min(4096.0);
+        // Axial derivative / 3 = a t² + b t + c.
+        let a = (d1 - d0).dot(axis);
+        let b = 2.0 * d0.dot(axis);
+        let c = (q - p).dot(axis);
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let h = -0.5 * (b + disc.sqrt().copysign(b));
+            if a != 0.0 {
+                cuts.push(h / a);
+            }
+            if h != 0.0 {
+                cuts.push(c / h);
+            }
+        }
+    }
+    cuts.retain(|t| (0.0..=1.0).contains(t));
+    cuts.sort_by(f64::total_cmp);
+    let mut best: Option<f64> = None;
+    let mut consider = |t| {
+        let rel = eval_centerline_piece(piece, t) - origin;
+        let axial = rel.dot(axis);
+        let radial = (rel - axis * axial).length();
+        if axial.abs() <= half + 1e-6 && radial < 24.0 {
+            best = Some(best.map_or(radial, |r| r.max(radial)));
+        }
+    };
+    for pair in cuts.windows(2) {
+        let [start, end] = [pair[0], pair[1]];
+        let n = ((end - start) * steps).ceil().max(1.0) as u32;
+        let mut prev = start;
+        let mut x = along(start);
+        consider(start);
+        for k in 1..=n {
+            let t = start + (end - start) * f64::from(k) / f64::from(n);
+            let y = along(t);
+            consider(t);
+            for bound in [-half, half] {
+                if x.min(y) < bound && bound < x.max(y) {
+                    if matches!(piece, CenterlinePiece::Line { .. }) {
+                        consider(prev + (t - prev) * ((bound - x) / (y - x)));
+                        continue;
+                    }
+                    let (mut lo, mut hi) = (prev, t);
+                    for _ in 0..10 {
+                        let mid = (lo + hi) * 0.5;
+                        if (along(mid) < bound) == (x < bound) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    // Select the bracket end on the inside of this window face.
+                    consider(if (x < y) == (bound > 0.0) { lo } else { hi });
+                }
+            }
+            prev = t;
+            x = y;
+        }
+    }
+    best
 }
 
 /// Evaluate a [`CenterlinePiece`] at parameter `t ∈ [0, 1]`.
@@ -2019,15 +2082,38 @@ fn min_dist_to_polyline(p: Vec3, pts: &[Vec3]) -> f64 {
     best_sq.sqrt()
 }
 
-/// Compute bore-safe `(trim_start_mm, trim_end_mm, r_inner_mm)` for a hollow swept sheath tube so
-/// that EVERY owned wire stays strictly inside the bore (`0.0 mm³` wall intersection) without ever
-/// ballooning the sleeve past `max_allowed_sheath_radius_mm`:
-/// 1. Projects dense wire samples onto the segment spine to get exact perpendicular cross-sectional
-///    radial profiles `r_need(s)` (zero `cos(θ)` slant underestimation and full wire-radius mouth margin).
-/// 2. Walks inward from both ends past wide connector fan-outs (e.g. `2×6` `BMI_12P`) and `CornerFillet`
-///    bend cuts, stopping once clean bore is reached so mid-span sleeves stay full-length.
-/// 3. Scans the ENTIRE resulting trimmed span `[trim_start .. L - trim_end]` and sizes `r_inner` to
-///    `max(r_base, max_wire_outer_r + 0.35 mm)` strictly below `max_allowed_sheath_radius_mm - wall_t - 0.35 mm`.
+/// Validate before publication: deferred feature validation would otherwise
+/// reject every wire and clip along with a single defective swept surface.
+fn checked_sheath_sweep(pieces: &[CenterlinePiece], inner: f64, outer: f64) -> Option<Body> {
+    let (origin, tangent) = pieces.first()?.start_point_and_tangent()?;
+    let plane = Plane::from_normal(origin, tangent)?;
+    let path = centerline_to_point_path(pieces).ok()?;
+    let sweep = |region| {
+        let body = kernel::sweep_point_path_with(&plane, &region, &path, &SweepControl::default()).ok()?;
+        kernel::check_kept(&body).ok()?;
+        Some(body)
+    };
+    sweep(annulus_region(outer, inner)).or_else(|| {
+        // A wide semicircular profile can produce a folded spline control
+        // net on a bend. Split the same exact circles into shorter arcs
+        // before changing any coverage, bore or wall dimensions.
+        let circle = |radius, sweep: f64| Loop2 {
+            segs: (0..8).map(|i| Seg2::Arc { center: Vec2::ZERO, radius, start: f64::from(i) * sweep, sweep }).collect(),
+        };
+        let angle = std::f64::consts::FRAC_PI_4;
+        sweep(Region2 { outer: circle(outer, angle), holes: vec![circle(inner, -angle)] })
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SheathPlan {
+    start: f64,
+    end: f64,
+    inner: f64,
+}
+
+/// Retreat past fan-outs where coverage permits, then size the bore to all retained
+/// wire samples. Inflation limits guide retreat but never clip the required bore.
 fn compute_bore_safe_sheath_trim_and_radius(
     seg: &crate::harness::EvaluatedSegment,
     pk: &crate::harness::PackedCrossSection,
@@ -2035,17 +2121,18 @@ fn compute_bore_safe_sheath_trim_and_radius(
     raw_trim_start_mm: f64,
     raw_trim_end_mm: f64,
     wall_t_mm: f64,
-) -> (f64, f64, f64) {
+    protected: &[(f64, f64)],
+) -> Vec<SheathPlan> {
     let r_base = pk.enclosing_radius_mm.max(0.6) + solidcraft_feature_harness::drc::SHEATH_INNER_CLEARANCE_MM;
     let max_r_inner_allowed = (solidcraft_feature_harness::drc::max_allowed_sheath_radius_mm(seg) - wall_t_mm - 0.35).max(r_base);
-    let r_tight_cap = (r_base + 1.65).min(max_r_inner_allowed);
+    let r_tight_cap = (r_base + 0.50).min(max_r_inner_allowed);
 
     let mut pts_with_s: Vec<(f64, Vec3, Vec3)> = Vec::new();
     let mut cum_s = 0.0_f64;
     let mut prev: Option<Vec3> = None;
     for piece in &seg.pieces {
         let plen = piece.arc_length_mm().max(1e-6);
-        let steps = ((plen / 1.5).ceil() as usize).clamp(4, 32);
+        let steps = ((plen / 1.5).ceil() as usize).clamp(4, 512);
         for k in 0..=steps {
             if k == 0 && prev.is_some() {
                 continue;
@@ -2060,7 +2147,7 @@ fn compute_bore_safe_sheath_trim_and_radius(
     }
     let n_pts = pts_with_s.len();
     if n_pts < 2 || cum_s <= 1e-4 {
-        return (raw_trim_start_mm, raw_trim_end_mm, r_base);
+        return Vec::new();
     }
     for i in 0..n_pts {
         let lo = i.saturating_sub(1);
@@ -2139,14 +2226,25 @@ fn compute_bore_safe_sheath_trim_and_radius(
         }
     }
 
-    let mut trim_start = raw_trim_start_mm.clamp(0.0, cum_s);
-    let mut trim_end = raw_trim_end_mm.clamp(0.0, cum_s);
+    let budget = (cum_s.min(seg.arc_length_mm) - 4.001).max(0.0);
+    if raw_trim_start_mm + raw_trim_end_mm > budget {
+        return Vec::new();
+    }
+    let (start_limit, end_limit) = protected.iter().fold((budget, budget), |(start, end), &(lo, hi)| {
+        (start.min(lo.max(0.0)), end.min((cum_s - hi).max(0.0)))
+    });
+    let mut trim_start = raw_trim_start_mm.clamp(0.0, start_limit);
+    let mut trim_end = raw_trim_end_mm.clamp(0.0, end_limit.min((budget - trim_start).max(0.0)));
+    let original = (trim_start, trim_end);
+    let retreat_limit = |limit: f64, opposite: f64, fraction: f64| {
+        limit.min(budget - opposite).min(cum_s * fraction).min(56.0)
+    };
 
     // 1. Advance start/end sheath mouths past wide connector fan-outs or sharp CornerFillet cuts.
     //    Stop once `>= 8.0 mm` of consecutive clean bore-safe trunk is observed so a mid-span wire
     //    deviation never causes the mouth to eat the whole segment.
     let pull_mouths = |t_start: &mut f64, t_end: &mut f64, limit_r: f64, hard_cap_frac: f64| {
-        let max_s_trim = (cum_s - *t_end - 5.0).max(*t_start).min(cum_s * hard_cap_frac).min(56.0);
+        let max_s_trim = retreat_limit(start_limit, *t_end, hard_cap_frac);
         let mut clean_run = 0.0_f64;
         let mut prev_s = *t_start;
         for (i, &(s, _, _)) in pts_with_s.iter().enumerate() {
@@ -2167,7 +2265,7 @@ fn compute_bore_safe_sheath_trim_and_radius(
             }
             prev_s = s;
         }
-        let max_e_trim = (cum_s - *t_start - 5.0).max(*t_end).min(cum_s * hard_cap_frac).min(56.0);
+        let max_e_trim = retreat_limit(end_limit, *t_start, hard_cap_frac);
         let mut clean_run = 0.0_f64;
         let mut prev_d = *t_end;
         for (i, &(s, _, _)) in pts_with_s.iter().enumerate().rev() {
@@ -2207,12 +2305,11 @@ fn compute_bore_safe_sheath_trim_and_radius(
         m
     };
 
-    let mut r_req = span_max_req(trim_start, trim_end);
-    if r_req > max_r_inner_allowed {
+    if span_max_req(trim_start, trim_end) > max_r_inner_allowed {
         // Pull back aggressively past any stations exceeding the hard DRC sheath-inflation ceiling.
         pull_mouths(&mut trim_start, &mut trim_end, max_r_inner_allowed, 0.98);
         // If even after asymmetric retreat the first/last stations exceed `max_r_inner_allowed`,
-        // walk past them directly (if < 4 mm remains, caller cleanly skips the impossible sliver).
+        // advance only while the protected span and joint sweep floor permit it.
         let lo_margin = max_wr + 1.0;
         while trim_start + trim_end + 4.0 < cum_s {
             let start_bad = pts_with_s
@@ -2226,20 +2323,32 @@ fn compute_bore_safe_sheath_trim_and_radius(
                     let d_end = cum_s - s;
                     d_end >= trim_end && d_end <= trim_end + lo_margin && r_req_at[i] > max_r_inner_allowed
                 });
-            if !start_bad && !end_bad {
-                break;
-            }
+            let before = (trim_start, trim_end);
             if start_bad {
-                trim_start += 2.0;
+                trim_start = trim_start.max((trim_start + 2.0).min(retreat_limit(start_limit, trim_end, 0.98)));
             }
             if end_bad {
-                trim_end += 2.0;
+                trim_end = trim_end.max((trim_end + 2.0).min(retreat_limit(end_limit, trim_start, 0.98)));
+            }
+            if before == (trim_start, trim_end) {
+                break;
             }
         }
-        r_req = span_max_req(trim_start, trim_end).min(max_r_inner_allowed);
     }
 
-    (trim_start, trim_end, r_req.min(max_r_inner_allowed))
+    // A cut near a curved span boundary can leave an ill-conditioned
+    // sweep. Restore coverage in stages, remeasuring the entire bore each
+    // time. Every alternative lies between the protected initial and final cuts.
+    let mut plans = Vec::new();
+    for fraction in [1.0, 0.5, 0.0] {
+        let start = original.0 + (trim_start - original.0) * fraction;
+        let end = original.1 + (trim_end - original.1) * fraction;
+        let plan = SheathPlan { start, end, inner: span_max_req(start, end) };
+        if plans.last() != Some(&plan) {
+            plans.push(plan);
+        }
+    }
+    plans
 }
 
 /// Compute the inner bore radius of a hollow swept sheath strictly over its trimmed trunk interior
@@ -2335,6 +2444,61 @@ mod tests {
         ConnectorMeta, HarnessNetlist, LogicalCable, LogicalConnector, LogicalWire, NetConnection,
     };
     use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+
+    #[test]
+    fn short_curved_mouth_is_checked_before_the_route_keeps_it() {
+        // Reduced deck breakout: a shallow bend, a 10 mm straight pass,
+        // then a descending cubic. The wide bore stresses the control net on the descent.
+        let path = [
+            CenterlinePiece::Line { a: [46.0, -45.5, 296.0], b: [46.0, -41.2, 296.0] },
+            CenterlinePiece::CubicBezier { ctrl: [
+                [46.0, -41.2, 296.0], [46.0, -35.46046846665843, 296.0],
+                [46.0, -29.73953153334157, 296.8], [46.0, -24.0, 296.8],
+            ] },
+            CenterlinePiece::Line { a: [46.0, -24.0, 296.8], b: [46.0, -14.0, 296.8] },
+            CenterlinePiece::CubicBezier { ctrl: [
+                [46.0, -14.0, 296.8], [46.0, 2.4730082255792034, 296.8],
+                [25.101838413204423, 16.88808951837969, 278.0818882521095], [38.0, 18.0, 260.0],
+            ] },
+        ];
+        let inner = 10.43916297428727;
+        let station = 26.522311799890027;
+        let start = station - crate::harness_clip_geom::saddle_half_width(10.0);
+        let pieces = trim_centerline_by_arc_length(&path, start, 18.403317257169732);
+        assert!(matches!(pieces.first(), Some(CenterlinePiece::Line { .. })));
+        let (accepted, _) = kernel::validating(kernel::Validation::EachFeature, || {
+            checked_sheath_sweep(&pieces, inner, inner + 0.65)
+        });
+        let body = accepted.expect("must find a valid sweep");
+        kernel::check_kept(&body).unwrap();
+        let mid = Vec3::new(46.0, -19.0, 296.8);
+        assert!(!body.contains(mid + Vec3::X * (inner - 0.1)));
+        assert!(body.contains(mid + Vec3::X * (inner + 0.3)));
+    }
+
+    #[test]
+    fn curved_collar_window_resolves_crossings_and_interior_extrema() {
+        // x = 16t², y = 12t. The upper face x = 5 cuts at y = 3√5.
+        let curve = CenterlinePiece::CubicBezier {
+            ctrl: [[0.0; 3], [0.0, 4.0, 0.0], [16.0 / 3.0, 8.0, 0.0], [16.0, 12.0, 0.0]],
+        };
+        let radius = max_window_radius(&curve, Vec3::ZERO, Vec3::X, 5.0).unwrap();
+        assert!((radius - 3.0 * 5.0_f64.sqrt()).abs() < 0.001);
+        // A radial maximum at t = 0.413 between samples, entirely inside the window.
+        let crest = CenterlinePiece::CubicBezier {
+            ctrl: [[0.0, 5.0, 0.0], [0.0, 5.826, 0.0], [0.0, 5.652, 0.0], [0.0, 4.478, 0.0]],
+        };
+        let radius = max_window_radius(&crest, Vec3::ZERO, Vec3::X, 5.0).unwrap();
+        assert!((radius - (5.0 + 3.0 * 0.413_f64.powi(2))).abs() < 0.001);
+        // A narrow excursion into the lower face between regular samples.
+        let x = |t: f64| -5.0 + 1e-7 - (t - 0.413).powi(2);
+        let grazing = CenterlinePiece::CubicBezier {
+            ctrl: [[x(0.0), 0.0, 0.0], [x(0.0) + 0.826 / 3.0, 4.0, 0.0],
+                   [x(1.0) + 1.174 / 3.0, 8.0, 0.0], [x(1.0), 12.0, 0.0]],
+        };
+        let radius = max_window_radius(&grazing, Vec3::ZERO, Vec3::X, 5.0).unwrap();
+        assert!((radius - 12.0 * (0.413 + 1e-7_f64.sqrt())).abs() < 0.001);
+    }
 
     #[test]
     fn sheath_radius_ignores_wide_port_pin_fanout() {

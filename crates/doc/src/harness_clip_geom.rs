@@ -699,11 +699,14 @@ fn build_p_clamp(input: &ClipGeomInput) -> Vec<(String, Body)> {
 // 2. PrintedSaddle — Integral ASA/PETG-CF U-Cradle + Zip-Tie Bridge Tunnels
 // ---------------------------------------------------------------------------
 
+pub(crate) fn saddle_half_width(length: f64) -> f64 {
+    if length > 1.0 { length.clamp(9.5, 16.0) * 0.5 } else { 5.6 }
+}
+
 fn saddle_base(radius: f64, length: f64) -> (f64, f64) {
     let r = radius.clamp(0.75, 22.0);
     let shoulder = (3.8 + 0.10 * r).clamp(3.8, 5.4);
-    let axial = if length > 1.0 { length.clamp(9.5, 16.0) } else { 11.2 };
-    (r + 0.25 + shoulder + 1.0, axial * 0.5)
+    (r + 0.25 + shoulder + 1.0, saddle_half_width(length))
 }
 
 fn build_printed_saddle(input: &ClipGeomInput) -> Vec<(String, Body)> {

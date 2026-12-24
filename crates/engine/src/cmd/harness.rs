@@ -3678,15 +3678,19 @@ fn check_route_clearance(
                 return Ok(Err("too few samples"));
             }
             let scan_max = (max_allowed_sheath_radius_mm(seg) + 12.0).clamp(18.0, 40.0);
+            let probe = route.sheath_probes.get(seg_id);
+            let seed = probe.map_or_else(|| effective_covered_radius_mm(seg), |p| p.radius_mm);
             let mut r_outer_actual = 0.0_f64;
             let n_samp = samples.len();
             let probe_indices = [n_samp / 2, n_samp / 3, (2 * n_samp) / 3, n_samp / 4, (3 * n_samp) / 4];
-            for &pi in &probe_indices {
-                let (mid_pt, mid_tan, _) = samples[pi.min(n_samp - 1)];
+            // An asymmetric cut can leave the entire sleeve outside the five
+            // nominal stations. Keep those stations as a fallback.
+            let nominal = probe_indices.iter().filter_map(|&i| samples.get(i).map(|&(p, t, _)| (p, t)));
+            for (mid_pt, mid_tan) in probe.iter().map(|p| (p.center, p.tangent)).chain(nominal) {
                 let Some(mid_t) = unit_dir(mid_tan) else { continue };
                 let (mu, mv) = plane_basis(mid_t, None);
                 for dir in [mu, mu * -1.0, mv, mv * -1.0] {
-                    if let Some(radius) = outer_wall(effective_covered_radius_mm(seg), scan_max, |r| sheath_body.contains(mid_pt + dir * r)) {
+                    if let Some(radius) = outer_wall(seed, scan_max, |r| sheath_body.contains(mid_pt + dir * r)) {
                         r_outer_actual = r_outer_actual.max(radius);
                     }
                 }
@@ -3699,7 +3703,7 @@ fn check_route_clearance(
             }
             let r_probe = (r_outer_actual - 0.30).max(0.25);
             // Keep strictly interior centerline stations actually enclosed by the trimmed sheath solid.
-            let interior_stations: Vec<(Vec3, Vec3)> = samples
+            let mut stations: Vec<_> = samples
                 .iter()
                 .filter_map(|&(sp, st, s_mm)| {
                     if s_mm < 2.0 || s_mm > seg.arc_length_mm - 2.0 {
@@ -3707,15 +3711,26 @@ fn check_route_clearance(
                     }
                     let tu = unit_dir(st)?;
                     let (su, sv) = plane_basis(tu, None);
-                    if sheath_body.contains(sp + su * r_probe)
-                        || sheath_body.contains(sp - su * r_probe)
-                        || sheath_body.contains(sp + sv * r_probe)
-                        || sheath_body.contains(sp - sv * r_probe)
-                    {
-                        Some((sp, tu))
-                    } else {
-                        None
-                    }
+                    Some((sp, tu, su * r_probe, sv * r_probe))
+                })
+                .collect();
+            if let Some(p) = probe {
+                let (u, v) = plane_basis(p.tangent, None);
+                stations.push((p.center, p.tangent, u * r_probe, v * r_probe));
+            }
+            // Batch the first ray through one classifier. On a batch error use
+            // the original scalar probe, including all three alternate rays.
+            let points: Vec<_> = stations.iter().map(|&(sp, _, u, _)| sp + u).collect();
+            let classes = sheath_body.classify_points(&points).ok();
+            let interior_stations: Vec<_> = stations
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(sp, tu, u, v))| {
+                    let hit = classes
+                        .as_ref()
+                        .and_then(|cs| cs.get(i))
+                        .map_or_else(|| sheath_body.contains(sp + u), |class| !matches!(class, solidcraft_kernel::PointClass::Outside));
+                    (hit || sheath_body.contains(sp - u) || sheath_body.contains(sp + v) || sheath_body.contains(sp - v)).then_some((sp, tu))
                 })
                 .collect();
             if interior_stations.is_empty() {
@@ -4044,6 +4059,30 @@ fn check_clip_anchoring_and_holes(
         let mut verified_seated_no_hole: Option<(String, f64, [f64; 3])> = None;
         let mut first_failure: Option<ClipAnchorViolation> = None;
 
+        let mut check_standoff = |frame: &str, dist: f64, bolt: [f64; 3]| {
+            // Verify surface-mounted restraints stand off far enough from their mounting face
+            // so the swept wire/sheath outer radius cannot sink into the structural wall!
+            let min_standoff_mm = min_clip_standoff_mm(clip_kind, actual_od);
+            if clip_kind != ClipKind::Grommet && dist + 1e-6 < min_standoff_mm {
+                violations.push(ClipAnchorViolation {
+                    clip_tag: tag.clone(),
+                    kind: "standoff_too_small".into(),
+                    distance_to_frame_mm: dist,
+                    max_reach_mm: min_standoff_mm,
+                    nearest_body: Some(frame.to_string()),
+                    clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
+                    bolt_point: Some(bolt),
+                    message: format!(
+                        "clip `{tag}` standoff from `{}` is {:.1} mm < required {:.1} mm (effective covered OD={:.1} mm) — increase clip `normal_offset` so bundle/sheath does not sink into mounting wall",
+                        frame,
+                        dist,
+                        min_standoff_mm,
+                        actual_od
+                    ),
+                });
+            }
+        };
+
         for (frame_name, frame_body, dist, seat) in candidates {
             let surface_pt = seat.surface_point;
             let normal = seat.surface_normal;
@@ -4295,6 +4334,9 @@ fn check_clip_anchoring_and_holes(
             let fallback_bolt = offset.map_or(surface_pt, |(side, off)| surface_pt + side * off);
             let actual_c = seat.bolt_offset_mm.unwrap_or_default();
             if actual_c <= seat.min_bolt_offset_mm {
+                // Insufficient ear reach must not mask a second, independent
+                // standoff violation on this same seat. Neither grants a hole.
+                check_standoff(frame_name, dist, [fallback_bolt.x, fallback_bolt.y, fallback_bolt.z]);
                 first_failure = Some(ClipAnchorViolation {
                     clip_tag: tag.clone(),
                     kind: "fastener_envelope".into(),
@@ -4368,27 +4410,7 @@ fn check_clip_anchoring_and_holes(
         }
 
         if let Some(hole) = verified_hole {
-            // Verify surface-mounted restraints stand off far enough from their mounting face
-            // so the swept wire/sheath outer radius cannot sink into the structural wall!
-            let min_standoff_mm = min_clip_standoff_mm(hole.clip_kind, actual_od);
-            if hole.clip_kind != ClipKind::Grommet && hole.clip_offset_mm + 1e-6 < min_standoff_mm {
-                violations.push(ClipAnchorViolation {
-                    clip_tag: tag.clone(),
-                    kind: "standoff_too_small".into(),
-                    distance_to_frame_mm: hole.clip_offset_mm,
-                    max_reach_mm: min_standoff_mm,
-                    nearest_body: Some(hole.frame_body.clone()),
-                    clip_point: [clip_pos.x, clip_pos.y, clip_pos.z],
-                    bolt_point: Some(hole.hole_xyz_mm),
-                    message: format!(
-                        "clip `{tag}` standoff from `{}` is {:.1} mm < required {:.1} mm (effective covered OD={:.1} mm) — increase clip `normal_offset` so bundle/sheath does not sink into mounting wall",
-                        hole.frame_body,
-                        hole.clip_offset_mm,
-                        min_standoff_mm,
-                        actual_od
-                    ),
-                });
-            }
+            check_standoff(&hole.frame_body, hole.clip_offset_mm, hole.hole_xyz_mm);
             clip_host_bodies.insert(tag.clone(), hole.frame_body.clone());
             holes.push(hole);
         } else if let Some((frame_body, dist, sp_arr)) = verified_seated_no_hole {
@@ -4444,22 +4466,26 @@ fn check_sheath_inflation(s: &mut Session, route: &EvaluatedHarnessRoute) -> Res
         let expected_r = effective_covered_radius_mm(seg);
         let max_allowed = max_allowed_sheath_radius_mm(seg);
 
-        // Sample segment centerline at interior midpoint (immune to trimmed port/branch ends).
+        // Probe the actual swept midpoint, falling back to the authored centerline.
         let samples = sample_segment_polyline(seg, 8.0);
         if samples.is_empty() {
             return violations;
         }
         let mid_idx = samples.len() / 2;
-        let (mid_pt, mid_tan, _) = samples[mid_idx];
+        let probe = route.sheath_probes.get(seg_id);
+        let (mid_pt, mid_tan) = probe.map_or((samples[mid_idx].0, samples[mid_idx].1), |p| (p.center, p.tangent));
         let Some(tan_u) = unit_dir(mid_tan) else { return violations };
         let (u, v) = plane_basis(tan_u, None);
 
         // Probe outward radially from centerline along 4 orthogonal rays to measure the exact
         // outer wall radius of the swept hollow sheath tube (immune to tube curvature & AABB bloat).
         let scan_max = (max_allowed + 18.0).clamp(25.0, 45.0);
+        // The sweep plan is a search hint only. Measure all four rays on the actual
+        // solid and keep the independent nominal radius for the inflation check.
+        let seed = probe.map_or(expected_r, |p| p.radius_mm);
         let measured_r = [u, u * -1.0, v, v * -1.0]
             .into_iter()
-            .filter_map(|dir| outer_wall(expected_r, scan_max, |r| mb.body.contains(mid_pt + dir * r)))
+            .filter_map(|dir| outer_wall(seed, scan_max, |r| mb.body.contains(mid_pt + dir * r)))
             .fold(0.0_f64, f64::max);
 
         if measured_r > max_allowed + 1e-6 {
@@ -7622,6 +7648,154 @@ mod clip_dfm_tests {
             bad["brep_collision_counts"]["chassis_x_port"].as_u64().unwrap_or(0) >= 1,
             "expected chassis_x_port on P1S_ForeignRail: {bad}"
         );
+    }
+
+    fn reference_session(case: &str) -> Session {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/harness_bench_25/cases").join(case).join("reference_solution.sc");
+        Session::new(solidcraft_io::read_design(&std::fs::read(path).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn opposed_fans_on_a_raceway_and_a_merging_power_pair_respect_bend_limits() {
+        for (case, id) in [("11_manhattan_cabinet_raceway", "W_RLY_COIL:1"), ("12_tight_battery_controller_bay", "W_DRV_PWR:2")] {
+            let s = reference_session(case);
+            let ws = s.world_state().unwrap();
+            let route = ws.harness_routes.values().next().unwrap();
+            let wire = route.wires.iter().find(|w| w.wire_id == id).unwrap();
+            assert!(wire.bend_cert.min_radius_mm >= wire.required_bend_radius_mm, "{id}: {:?}", wire.bend_cert);
+            assert!(super::check_individual_wire_bends(&route.wires, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn asymmetric_sleeves_have_a_real_interior_wall_probe() {
+        for (case, id) in [
+            ("12_tight_battery_controller_bay", "seg_hub_drv"),
+            ("14_inline_fuse_service_slack", "seg_tap_a"),
+            ("23_avionics_gimbal_bay_15cable", "s03_fc_pwr"),
+        ] {
+            let s = reference_session(case);
+            let ws = s.world_state().unwrap();
+            let route = ws.harness_routes.values().next().unwrap();
+            let p = route.sheath_probes[id];
+            let name = format!("{}:sheath_{id}", route.name);
+            let body = &ws.bodies.iter().find(|b| b.name == name).unwrap().body;
+            let (u, v) = super::plane_basis(p.tangent, None);
+            for dir in [u, u * -1.0, v, v * -1.0] {
+                let wall = super::outer_wall(p.radius_mm, 40.0, |r| body.contains(p.center + dir * r));
+                assert!(wall.is_some_and(|r| r > 0.4), "{name}: {dir:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn planned_wall_seed_reduces_probes_without_losing_the_fallback() {
+        let probe = |seed| {
+            let calls = std::cell::Cell::new(0);
+            let radius = super::outer_wall(seed, 25.0, |r| {
+                calls.set(calls.get() + 1);
+                (8.1..8.75).contains(&r)
+            })
+            .unwrap();
+            assert!((radius - 8.75).abs() < 0.008);
+            calls.get()
+        };
+        assert!(probe(8.75) < probe(6.0));
+    }
+
+    #[test]
+    fn protected_mouths_long_power_trunk() {
+        check_protected_trunk("08_flush_pclamp_rules", "seg_trunk", Trunk::Straight(380.0), &["CL_RAIL_1", "CL_RAIL_2", "CL_RAIL_3"]);
+    }
+
+    #[test]
+    fn protected_mouths_close_power_clips() {
+        check_protected_trunk("09_power_signal_emi", "seg_pwr_north", Trunk::Straight(200.0), &["CL_PWR_W", "CL_PWR_E"]);
+    }
+
+    #[test]
+    fn protected_mouths_short_breakout() {
+        check_protected_trunk("13_mixed_pcb_breakout", "seg_pwr_trunk", Trunk::Breakout, &["CL_PWR"]);
+    }
+
+    #[test]
+    fn protected_mouths_stacked_ring_lug() {
+        check_protected_trunk("22_rover_power_control_12cable", "s_batt_brn", Trunk::StackedLug, &["CL_NEG_W", "CL_NEG_M"]);
+    }
+
+    enum Trunk {
+        Straight(f64),
+        Breakout,
+        StackedLug,
+    }
+
+    fn check_protected_trunk(case: &str, id: &str, trunk: Trunk, tags: &[&str]) {
+        let mut s = reference_session(case);
+        let ws = s.world_state().unwrap();
+        let route = ws.harness_routes.values().next().unwrap();
+        let seg = route.segments.iter().find(|seg| seg.id == id).unwrap();
+        let body = |suffix: &str| {
+            let name = format!("{}:{suffix}", route.name);
+            &ws.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("missing {name}")).body
+        };
+        let sheath = body(&format!("sheath_{id}"));
+        assert!(!route.failed_sheath_segments.contains(id));
+        let bounds = sheath.exact_bounds().unwrap();
+        let radius = route.sheath_probes[id].radius_mm;
+        let wires: Vec<_> = route.wires.iter().filter(|w| w.segment_ids.iter().any(|sid| sid == id)).collect();
+        assert_eq!(wires.len(), 2);
+        let index = super::PoseBodyIndex::new(&ws, 0.0).unwrap();
+        let (violations, _, _, _) = super::check_clip_anchoring_and_holes(&mut s, &index, route, 12.0, 3.5).unwrap();
+        for &tag in tags {
+            let _mount = &route.clip_mounts[tag];
+        }
+        let wire_bodies: Vec<_> = wires
+            .iter()
+            .map(|w| body(&format!("wire_{}", w.sanitized_id())))
+            .collect();
+        for wire in &wire_bodies {
+            assert_no_overlap(wire, sheath, "wire × sheath");
+        }
+        if let Trunk::Straight(length) = trunk {
+            assert!((seg.arc_length_mm - length).abs() < 1e-6);
+            assert!(bounds.max.x - bounds.min.x > 4.0);
+            assert_no_overlap(wire_bodies[0], wire_bodies[1], "wire × wire");
+            for &tag in tags {
+                let cushion = body(&format!("clip_{tag}_cushion"));
+                assert_no_overlap(sheath, cushion, "sheath × cushion");
+                for wire in &wire_bodies {
+                    assert_no_overlap(wire, cushion, "wire × cushion");
+                }
+                let mount = &route.clip_mounts[tag];
+                assert!((mount.bolt_offset_mm.unwrap() - 16.19).abs() < 1e-6);
+                assert!(mount.bolt_offset_mm.unwrap() > mount.min_bolt_offset_mm);
+                let clip = ws.harness_clips.values().find(|clip| clip.tag == tag).unwrap();
+                let center = clip.world_origin;
+                for k in -14..=14 {
+                    let p = center + super::Vec3::X * (6.95 * f64::from(k) / 14.0) + super::Vec3::Y * (radius - 0.3);
+                    assert!(sheath.contains(p), "missing sleeve under {tag} at {p:?}");
+                }
+            }
+            assert!(super::check_individual_wire_bends(&route.wires, None).is_empty());
+            assert!(seg.bend_cert.min_radius_mm >= seg.required_bend_radius_mm);
+            assert!(!violations.iter().any(|v| v.kind == "fastener_envelope"));
+        } else {
+            for &tag in tags {
+                assert!(violations.iter().any(|v| v.kind == "fastener_envelope" && v.clip_tag == tag), "{tag}: {violations:?}");
+            }
+            if matches!(trunk, Trunk::Breakout) {
+                assert!((seg.arc_length_mm - 32.0).abs() < 1e-6);
+                assert!(bounds.max.x - bounds.min.x > 4.0);
+                assert!(bounds.max.x > 52.0 - 6.95, "lost contact with the endpoint cushion");
+            }
+        }
+    }
+
+    fn assert_no_overlap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, label: &str) {
+        let overlap = solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Intersect).unwrap();
+        let volume = overlap.map_or(0.0, |solid| solidcraft_kernel::measure_mass(&solid).unwrap().volume);
+        assert_eq!(volume, 0.0, "{label}");
     }
 
     fn assert_zero_kernel_intersection(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, label: &str) {

@@ -1479,13 +1479,23 @@ fn eval_slot_at_s(
     }
 }
 
-/// Interpolate lateral cross-section offset `(u0, v0) -> (u1, v1)` smoothly at `w ∈ [0, 1]`.
-/// When `polar_arch` is `Some((perp_u, perp_v, r_arch))` (computed once per port end for opposing
-/// pin-to-slot swaps `cos(Δθ) < -0.70`), sweeps a singularity-free semicircular perimeter arch
-/// `p0 * (1+cos(πw))/2 + p1 * (1-cos(πw))/2 + perp * r_arch * sin(πw)` so opposing wire pairs
-/// maintain exact `2r` separation around the bundle perimeter with ZERO `atan2` discontinuities!
-fn interp_uv_non_crossing(u0: f64, v0: f64, u1: f64, v1: f64, w: f64, polar_arch: Option<(f64, f64, f64)>) -> (f64, f64) {
-    if let Some((pu, pv, r_arch)) = polar_arch {
+#[derive(Clone, Copy)]
+enum FanArch {
+    OpposedPair,
+    Perimeter(f64, f64, f64),
+}
+
+/// Rotate both antipodal partners clockwise, shrinking the pin circle to the slot
+/// circle throughout the turn. Other swaps retain their chord-normal arch.
+fn interp_uv_non_crossing(u0: f64, v0: f64, u1: f64, v1: f64, w: f64, polar_arch: Option<FanArch>) -> (f64, f64) {
+    if let Some(FanArch::OpposedPair) = polar_arch {
+        let r = (1.0 - w) * u0.hypot(v0) + w * u1.hypot(v1);
+        // Allow the transported slot to move during the fan without a branch cut at π.
+        let correction = (v0 * u1 - u0 * v1).atan2(-u0 * u1 - v0 * v1);
+        let (sin, cos) = (v0.atan2(u0) + (correction - PI) * w).sin_cos();
+        return (r * cos, r * sin);
+    }
+    if let Some(FanArch::Perimeter(pu, pv, r_arch)) = polar_arch {
         let ang = PI * w;
         let (sa, ca) = ang.sin_cos();
         let c0 = 0.5 * (1.0 + ca);
@@ -2137,7 +2147,17 @@ pub fn solve_individual_wire_paths(
             let fg = if at_start { f0 } else { f_end };
             Some((sv.dot(fg.n), sv.dot(fg.b)))
         };
-        let compute_polar_arch = |u0: f64, v0: f64, seg_idx: usize, at_start: bool| -> Option<(f64, f64, f64)> {
+        let available_mid = (total_spine_len - eff_start_stub - eff_end_stub).max(0.0);
+        // Minimum fan length for a smooth 180° perimeter arch at bend radius `R_req`:
+        // `κ_max ≈ 32 * r / L^2 <= 1 / R_req` => `L >= sqrt(38 * r * R_req)`.
+        let start_polar_req = (38.0 * start_pin_off.max(first_pack_r).max(1.0) * required_bend_radius_mm).sqrt();
+        let end_polar_req = (38.0 * end_pin_off.max(last_pack_r).max(1.0) * required_bend_radius_mm).sqrt();
+        let delta_start = (start_pin_off + first_pack_r).max(1.5);
+        let delta_end = (end_pin_off + last_pack_r).max(1.5);
+        let fan_start_base = (6.0 * delta_start * required_bend_radius_mm * 1.45).sqrt().clamp(14.0, 58.0);
+        let fan_end_base = (6.0 * delta_end * required_bend_radius_mm * 1.45).sqrt().clamp(14.0, 58.0);
+        let arch_length = |base: f64, req: f64| base.max(req * 1.15).min(available_mid * 0.48);
+        let compute_polar_arch = |u0: f64, v0: f64, seg_idx: usize, at_start: bool| -> Option<FanArch> {
             let (u1, v1) = first_seg_slot_uv(seg_idx, at_start)?;
             let r0 = u0.hypot(v0);
             let r1 = u1.hypot(v1);
@@ -2179,32 +2199,42 @@ pub fn solve_individual_wire_paths(
                         if blocked {
                             return None;
                         }
+                        // The half-turn length estimate assumes a straight spine and a
+                        // fixed two-slot target. A bend adds spine curvature, and a
+                        // junction can rotate or collapse the target under the fan.
+                        // Retain the chord-normal arch when either assumption fails.
+                        let reach = if at_start {
+                            eff_start_stub + arch_length(fan_start_base, start_polar_req)
+                        } else {
+                            eff_end_stub + arch_length(fan_end_base, end_polar_req)
+                        };
+                        let straight_run = reach <= table.total_len && table.samples.iter().all(|sample| {
+                            let distance = if s_raw == 0.0 { sample.s_mm } else { table.total_len - sample.s_mm };
+                            distance > reach || sample.t.dot(fr.t) >= 1.0 - 1e-9
+                        });
+                        if straight_run && pk.slots.len() == 2
+                            && pk.slots.iter().all(|slot| (slot.radius_mm - wire_r).abs() < 1e-6)
+                            && (u0 * v1 - v0 * u1).abs() <= 1e-6 * r0 * r1
+                        {
+                            return Some(FanArch::OpposedPair);
+                        }
                     }
-                    return Some((pu, pv, r_arch));
+                    return Some(FanArch::Perimeter(pu, pv, r_arch));
                 }
             }
             None
         };
         let start_arch_cand = compute_polar_arch(start_pin_u, start_pin_v, 0, true);
         let end_arch_cand = compute_polar_arch(end_pin_u, end_pin_v, oriented_segs.len().saturating_sub(1), false);
-        let available_mid = (total_spine_len - eff_start_stub - eff_end_stub).max(0.0);
-        // Minimum fan length for a smooth 180° perimeter arch at bend radius `R_req`:
-        // `κ_max ≈ 32 * r / L^2 <= 1 / R_req` => `L >= sqrt(38 * r * R_req)`.
-        let start_polar_req = (38.0 * start_pin_off.max(first_pack_r).max(1.0) * required_bend_radius_mm).sqrt();
-        let end_polar_req = (38.0 * end_pin_off.max(last_pack_r).max(1.0) * required_bend_radius_mm).sqrt();
         let polar_arch_start = start_arch_cand.filter(|_| available_mid * 0.48 >= start_polar_req);
         let polar_arch_end = end_arch_cand.filter(|_| available_mid * 0.48 >= end_polar_req);
-        let delta_start = (start_pin_off + first_pack_r).max(1.5);
-        let delta_end = (end_pin_off + last_pack_r).max(1.5);
-        let fan_start_base = (6.0 * delta_start * required_bend_radius_mm * 1.45).sqrt().clamp(14.0, 58.0);
-        let fan_end_base = (6.0 * delta_end * required_bend_radius_mm * 1.45).sqrt().clamp(14.0, 58.0);
         let fan_start_mm = if polar_arch_start.is_some() {
-            fan_start_base.max(start_polar_req * 1.15).min(available_mid * 0.48)
+            arch_length(fan_start_base, start_polar_req)
         } else {
             fan_start_base.min(available_mid * 0.48)
         };
         let fan_end_mm = if polar_arch_end.is_some() {
-            fan_end_base.max(end_polar_req * 1.15).min(available_mid * 0.48)
+            arch_length(fan_end_base, end_polar_req)
         } else {
             fan_end_base.min(available_mid * 0.48)
         };

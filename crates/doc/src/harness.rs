@@ -657,6 +657,17 @@ pub struct EvaluatedHarnessClip {
     pub world_surface_point: Option<Vec3>,
 }
 
+/// Interior station of a successfully swept covering. The radius is a probe hint only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheathProbe {
+    /// Center of the emitted path at half its arc length.
+    pub center: Vec3,
+    /// Unit direction of the path at the probe.
+    pub tangent: Vec3,
+    /// Planned outer radius, in millimeters.
+    pub radius_mm: f64,
+}
+
 /// Evaluated 3D harness route stored on [`crate::ModelState`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvaluatedHarnessRoute {
@@ -682,6 +693,8 @@ pub struct EvaluatedHarnessRoute {
     pub segment_bodies: Vec<String>,
     /// Swept outer sheathing sleeve bodies (`<harness>:sheath_<seg_id>`).
     pub sheath_bodies: Vec<String>,
+    /// Interior station by segment, after retreat and joint laps.
+    pub sheath_probes: BTreeMap<String, SheathProbe>,
     /// Covered segment IDs whose outer sheath solid failed to emit in individual-wire mode.
     pub failed_sheath_segments: BTreeSet<String>,
     /// Visual harness hardware bodies (P-clamp rings, grommet collars, connector & breakout boots).
