@@ -255,12 +255,15 @@ pub fn pin_cavity_local_offset_mm(connector_id: Option<&str>, meta: &ConnectorMe
 
 /// Compute the local `(row_u, col_v)` orthonormal frame on a port face orthogonal to `exit_dir`.
 ///
-/// Matches `pin_cavity_world_pos` so connector housing solids and pin-cavity wire exits always share
-/// the exact same orientation (e.g. rotated vertical PCB headers when `pad_normal` is orthogonal to `exit_dir`).
-pub fn port_local_frame(exit_dir: Vec3, pad_normal: Option<Vec3>) -> Option<(Vec3, Vec3)> {
+/// Honors explicit `row_dir` (projected orthogonal to `exit_dir`) first so rotated `FixedAxial`
+/// connectors keep `pad_normal == exit_dir` while aligning pin rows and housing solids together.
+pub fn port_local_frame(exit_dir: Vec3, pad_normal: Option<Vec3>, row_dir: Option<Vec3>) -> Option<(Vec3, Vec3)> {
     let e_dir = unit_dir(exit_dir)?;
     // Align row axis horizontally when possible (e.g. KF301 along +X when exiting ±Y, or Micro-Fit rows along X/Y).
-    let (row_u, col_v) = if let Some(pn) = pad_normal.and_then(unit_dir)
+    let (row_u, col_v) = if let Some(rd) = row_dir.and_then(|v| (v - e_dir * v.dot(e_dir)).normalized()) {
+        let v = e_dir.cross(rd).normalized().unwrap_or_else(|| canonical_normal_frame(e_dir).1);
+        (rd, v)
+    } else if let Some(pn) = pad_normal.and_then(unit_dir)
         && pn.dot(e_dir).abs() < 0.85
     {
         let u = pn.cross(e_dir).normalized().unwrap_or_else(|| canonical_normal_frame(e_dir).0);
@@ -282,14 +285,14 @@ pub fn port_local_frame(exit_dir: Vec3, pad_normal: Option<Vec3>) -> Option<(Vec
 
 /// Compute exact 3D world position of pin cavity `(port_node, pin)`.
 pub fn pin_cavity_world_pos(port_node: &ResolvedNode, meta: &ConnectorMeta, pin: u32) -> Vec3 {
-    let ResolvedNodeKind::Port { exit_dir, connector_id, pad_normal, .. } = &port_node.kind else {
+    let ResolvedNodeKind::Port { exit_dir, connector_id, pad_normal, row_dir, .. } = &port_node.kind else {
         return port_node.position;
     };
     let (ox, oy) = pin_cavity_local_offset_mm(connector_id.as_deref(), meta, pin);
     if ox.abs() < 1e-9 && oy.abs() < 1e-9 {
         return port_node.position;
     }
-    let Some((row_u, col_v)) = port_local_frame(*exit_dir, *pad_normal) else {
+    let Some((row_u, col_v)) = port_local_frame(*exit_dir, *pad_normal, *row_dir) else {
         return port_node.position;
     };
     port_node.position + row_u * ox + col_v * oy
@@ -2999,6 +3002,7 @@ mod tests {
                     internal_length_mm: 8.0,
                     connector_id: Some("jst_gh".into()),
                     pad_normal: Some(Vec3::X),
+                    row_dir: None,
                 },
             },
         );
@@ -3014,6 +3018,7 @@ mod tests {
                     internal_length_mm: 8.0,
                     connector_id: Some("jst_gh".into()),
                     pad_normal: Some(Vec3::new(-1.0, 0.0, 0.0)),
+                    row_dir: None,
                 },
             },
         );
@@ -3101,6 +3106,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3120,6 +3126,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3262,6 +3269,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: Some("molex_minifit_bmi_12p".into()),
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3287,6 +3295,7 @@ mod tests {
                         internal_length_mm: 0.0,
                         connector_id: Some("kf301_2p_5mm".into()),
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -3303,6 +3312,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: Some("molex_microfit_3_0_8p".into()),
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3448,6 +3458,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: Some("molex_minifit_bmi_12p".into()),
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3463,6 +3474,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: Some("molex_minifit_bmi_12p".into()),
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3618,6 +3630,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: Some("molex_minifit_bmi_12p".into()),
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3639,6 +3652,7 @@ mod tests {
                         internal_length_mm: 0.0,
                         connector_id: Some("kf301_2p_5mm".into()),
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -3655,6 +3669,7 @@ mod tests {
                     internal_length_mm: 0.0,
                     connector_id: Some("ring_lug_m5".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -3846,6 +3861,7 @@ mod tests {
                     internal_length_mm: 6.0,
                     connector_id: Some("bullet_4mm".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -3861,6 +3877,7 @@ mod tests {
                     internal_length_mm: 6.0,
                     connector_id: Some("bullet_4mm".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -3998,6 +4015,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: Some("ring_lug_m5".into()),
                         pad_normal: Some(Vec3::Z),
+                        row_dir: None,
                     },
                 },
             );
@@ -4013,6 +4031,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: Some("ring_lug_m5".into()),
                         pad_normal: Some(Vec3::Z),
+                        row_dir: None,
                     },
                 },
             );
@@ -4028,6 +4047,7 @@ mod tests {
                         internal_length_mm: 4.0,
                         connector_id: Some("ring_lug_m4".into()),
                         pad_normal: Some(Vec3::Z),
+                        row_dir: None,
                     },
                 },
             );
@@ -4138,6 +4158,7 @@ mod tests {
                         internal_length_mm: 3.0,
                         connector_id: Some("molex_microfit_3_0_rcpt".into()),
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -4153,6 +4174,7 @@ mod tests {
                         internal_length_mm: 4.0,
                         connector_id: Some("molex_minifit_bmi_rcpt".into()),
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -4354,6 +4376,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -4369,6 +4392,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -4443,6 +4467,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -4461,6 +4486,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );

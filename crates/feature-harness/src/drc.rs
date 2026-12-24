@@ -2984,6 +2984,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -2999,6 +3000,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3056,6 +3058,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3075,6 +3078,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3156,6 +3160,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: Some("ring_lug_m5".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -3172,6 +3177,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: Some("ring_lug_m5".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -3188,6 +3194,7 @@ mod tests {
                     internal_length_mm: 8.0,
                     connector_id: Some("molex_microfit_3_0_rcpt".into()),
                     pad_normal: Some(Vec3::Y),
+                    row_dir: None,
                 },
             },
         );
@@ -3204,6 +3211,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: Some("ring_lug_3_8".into()),
                     pad_normal: Some(Vec3::Y),
+                    row_dir: None,
                 },
             },
         );
@@ -3344,6 +3352,7 @@ mod tests {
                         internal_length_mm: 8.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -3515,6 +3524,7 @@ mod tests {
                         internal_length_mm: 5.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -3651,6 +3661,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3666,6 +3677,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3816,6 +3828,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3835,6 +3848,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3861,6 +3875,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3881,6 +3896,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3947,6 +3963,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -3966,6 +3983,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4056,6 +4074,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4071,6 +4090,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4086,6 +4106,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4207,6 +4228,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4222,6 +4244,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4307,6 +4330,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4322,6 +4346,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -4337,6 +4362,7 @@ mod tests {
                     internal_length_mm: 5.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );

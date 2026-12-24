@@ -194,6 +194,13 @@ pub(crate) fn eval_harness_port(
         }
         None => None,
     };
+    let world_row_dir = match &spec.row_dir {
+        Some(rd) => {
+            let local_rd = eval_dir(vals, rd)?;
+            unit_dir(apply_vector(&xform, local_rd))
+        }
+        None => None,
+    };
 
     let mut meta = spec.meta.clone();
     if let Some(net_conn) = doc.harness_netlist.connectors.get(&spec.refdes) {
@@ -234,6 +241,7 @@ pub(crate) fn eval_harness_port(
             mating_clearance_mm,
             connector_id: spec.connector_id.clone(),
             world_pad_normal,
+            world_row_dir,
             owner_body,
             meta,
         },
@@ -735,7 +743,7 @@ pub(crate) fn eval_harness_route(
                     .and_then(|fid| st.harness_ports.get(&fid.0))
                     .or_else(|| st.harness_ports.values().find(|p| p.refdes == *refdes))
                     .ok_or_else(|| DocError::Unknown(format!("harness port `{refdes}` (create it earlier in the timeline)")))?;
-                let (pos, exit_dir, pad_normal) = if !occurrence_path.is_empty() && *occurrence_path != port.occurrence_path {
+                let (pos, exit_dir, pad_normal, row_dir) = if !occurrence_path.is_empty() && *occurrence_path != port.occurrence_path {
                     // Re-apply explicit occurrence override relative to port's own occurrence.
                     let m = path_world_transform(doc, occurrence_path, port.component);
                     let base = if port.occurrence_path.is_empty() && port.component == 0 {
@@ -757,13 +765,18 @@ pub(crate) fn eval_harness_route(
                         Some(b) => crate::mat_inverse(b).and_then(|inv| unit_dir(apply_vector(&inv, pn))).unwrap_or(pn),
                         None => pn,
                     });
+                    let rd0 = port.world_row_dir.map(|rd| match &base {
+                        Some(b) => crate::mat_inverse(b).and_then(|inv| unit_dir(apply_vector(&inv, rd))).unwrap_or(rd),
+                        None => rd,
+                    });
                     (
                         apply_point(&m, p0),
                         unit_dir_or(apply_vector(&m, d0), port.world_exit_dir),
                         pn0.and_then(|v| unit_dir(apply_vector(&m, v))),
+                        rd0.and_then(|v| unit_dir(apply_vector(&m, v))),
                     )
                 } else {
-                    (port.world_origin, port.world_exit_dir, port.world_pad_normal)
+                    (port.world_origin, port.world_exit_dir, port.world_pad_normal, port.world_row_dir)
                 };
                 if let Some(ref b) = port.owner_body
                     && !anchor_bodies.contains(b)
@@ -783,6 +796,7 @@ pub(crate) fn eval_harness_route(
                             internal_length_mm: port.internal_length_mm,
                             connector_id: port.connector_id.clone(),
                             pad_normal,
+                            row_dir,
                         },
                     },
                 );
@@ -1594,7 +1608,7 @@ pub(crate) fn eval_harness_route(
     // or strain-relief collar) at every routed Port node and register each port's localized contact zone.
     for (nid, max_r) in port_max_radius {
         if let Some(node) = resolved_nodes.get(&nid)
-            && let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, connector_id, pad_normal, .. } = &node.kind
+            && let ResolvedNodeKind::Port { refdes, exit_dir, stub_length_mm, connector_id, pad_normal, row_dir, .. } = &node.kind
         {
             contact_zones.push((node.position, stub_length_mm.max(6.0) + max_r + 3.0));
             let meta = st
@@ -1702,7 +1716,7 @@ pub(crate) fn eval_harness_route(
 
             let raw_stub = port_raw_stub_mm.get(refdes).copied().unwrap_or(*stub_length_mm);
             let h_rgb = port_housing_rgb(connector_id.as_deref(), &meta);
-            let solid_opt = if let Some(plane) = solidcraft_feature_harness::wire_packing::port_local_frame(*exit_dir, *pad_normal)
+            let solid_opt = if let Some(plane) = solidcraft_feature_harness::wire_packing::port_local_frame(*exit_dir, *pad_normal, *row_dir)
                 .and_then(|(u, v)| Plane::new(node.position, u, v))
                 .or_else(|| Plane::from_normal(node.position, *exit_dir))
             {
@@ -2584,6 +2598,7 @@ mod tests {
                     internal_length_mm: 12.0,
                     connector_id: Some("molex_minifit_bmi_rcpt".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -2599,6 +2614,7 @@ mod tests {
                     internal_length_mm: 6.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -2760,6 +2776,7 @@ mod tests {
                     internal_length_mm: 6.0,
                     connector_id: Some("bullet_4mm".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -2775,6 +2792,7 @@ mod tests {
                     internal_length_mm: 6.0,
                     connector_id: Some("bullet_4mm".into()),
                     pad_normal: Some(Vec3::Z),
+                    row_dir: None,
                 },
             },
         );
@@ -3038,6 +3056,7 @@ mod tests {
                         mating_clearance: None,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                         meta: ConnectorMeta::default(),
                     }),
                 },
@@ -3405,6 +3424,7 @@ mod tests {
                         mating_clearance: None,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                         meta: ConnectorMeta::default(),
                     }),
                 },
@@ -3425,6 +3445,7 @@ mod tests {
                         mating_clearance: None,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                         meta: ConnectorMeta::default(),
                     }),
                 },
@@ -3553,7 +3574,7 @@ mod tests {
             }
         };
 
-        for (pad_normal, expect_y_major) in [(Vec3::X, true), (Vec3::Z, false)] {
+        for (row_dir, expect_y_major) in [(Some(Vec3::Y), true), (None, false)] {
             let mut doc = Document::new("vert_rect_port_orientation");
             let meta = ConnectorMeta {
                 connector_type: "Molex Micro-Fit 3.0 8P".into(),
@@ -3593,7 +3614,8 @@ mod tests {
                         internal_length: Expr::new("10 mm"),
                         mating_clearance: None,
                         connector_id: Some("molex_microfit_3_0_rcpt".into()),
-                        pad_normal: Some(Dir(pad_normal)),
+                        pad_normal: Some(Dir(Vec3::Z)),
+                        row_dir: row_dir.map(Dir),
                         meta: meta.clone(),
                     }),
                 },
@@ -3614,6 +3636,7 @@ mod tests {
                         mating_clearance: None,
                         connector_id: Some("molex_microfit_3_0_rcpt".into()),
                         pad_normal: None,
+                        row_dir: None,
                         meta: meta.clone(),
                     }),
                 },
@@ -3672,7 +3695,8 @@ mod tests {
                     stub_length_mm: 6.0,
                     internal_length_mm: 10.0,
                     connector_id: Some("molex_microfit_3_0_rcpt".into()),
-                    pad_normal: Some(pad_normal),
+                    pad_normal: Some(Vec3::Z),
+                    row_dir,
                 },
             };
             let pins: Vec<Vec3> = (1..=8)

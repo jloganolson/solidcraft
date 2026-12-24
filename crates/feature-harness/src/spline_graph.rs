@@ -118,6 +118,8 @@ pub enum ResolvedNodeKind {
         connector_id: Option<String>,
         /// Optional unit mounting/mating pad normal in world coordinates (for `FixedAxial`/`TangentToPad` DRC).
         pad_normal: Option<Vec3>,
+        /// Optional unit pin-row direction orthogonal to `exit_dir` (for rotated `FixedAxial` headers).
+        row_dir: Option<Vec3>,
     },
     /// Routing clip / grommet / clamp R-Point.
     Clip {
@@ -862,6 +864,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -877,6 +880,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -917,6 +921,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -932,6 +937,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -975,6 +981,7 @@ mod tests {
                         internal_length_mm: 10.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -994,6 +1001,7 @@ mod tests {
                         internal_length_mm: 10.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );
@@ -1009,6 +1017,7 @@ mod tests {
                         internal_length_mm: 10.0,
                         connector_id: None,
                         pad_normal: None,
+                        row_dir: None,
                     },
                 },
             );

@@ -787,6 +787,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -806,6 +807,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );
@@ -821,6 +823,7 @@ mod tests {
                     internal_length_mm: 10.0,
                     connector_id: None,
                     pad_normal: None,
+                    row_dir: None,
                 },
             },
         );

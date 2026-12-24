@@ -1753,6 +1753,7 @@ impl ModelState {
                 p.connector_id.hash(&mut h);
                 p.owner_body.hash(&mut h);
                 p.world_pad_normal.map(|v| [v.x, v.y, v.z].map(f64::to_bits)).hash(&mut h);
+                p.world_row_dir.map(|v| [v.x, v.y, v.z].map(f64::to_bits)).hash(&mut h);
                 serde_json::to_string(&p.meta).unwrap_or_default().hash(&mut h);
                 [
                     p.world_origin.x,

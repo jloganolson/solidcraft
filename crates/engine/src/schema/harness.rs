@@ -81,6 +81,9 @@ pub struct HarnessPortCreateParams {
     /// Optional mounting/mating pad unit normal (`"Z"`, `"-Y"`, or `[nx, ny, nz]`).
     #[serde(default)]
     pub pad_normal: Option<Value>,
+    /// Optional pin-row unit direction orthogonal to `exit_dir` (for rotated `FixedAxial` headers).
+    #[serde(default)]
+    pub row_dir: Option<Value>,
     /// Connector catalog and electrical metadata.
     #[serde(default)]
     pub meta: Option<ConnectorMetaParam>,
@@ -131,6 +134,9 @@ pub struct HarnessPortEditParams {
     /// Updated mounting/mating pad normal (pass `null` to clear).
     #[serde(default)]
     pub pad_normal: Option<Value>,
+    /// Updated pin-row unit direction orthogonal to `exit_dir` (pass `null` to clear).
+    #[serde(default)]
+    pub row_dir: Option<Value>,
     /// Updated connector metadata.
     #[serde(default)]
     pub meta: Option<ConnectorMetaParam>,
@@ -171,6 +177,8 @@ pub struct HarnessPortResult {
     pub connector_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_pad_normal: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_row_dir: Option<[f64; 3]>,
     pub bound_wires: usize,
 }
 

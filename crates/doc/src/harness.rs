@@ -84,6 +84,9 @@ pub struct HarnessPortSpec {
     /// Optional mounting/mating pad unit normal (for `FixedAxial`/`TangentToPad` DRC & lug orientation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_normal: Option<Dir>,
+    /// Optional pin-row unit direction orthogonal to `exit_dir` (for rotated `FixedAxial` headers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_dir: Option<Dir>,
     /// Electrical and catalog metadata synced with WireViz.
     #[serde(default)]
     pub meta: ConnectorMeta,
@@ -102,6 +105,9 @@ impl Walk for HarnessPortSpec {
         if let Some(pn) = &self.pad_normal {
             pn.walk_exprs(f);
         }
+        if let Some(rd) = &self.row_dir {
+            rd.walk_exprs(f);
+        }
         self.anchor.walk_exprs(f);
     }
 
@@ -116,6 +122,9 @@ impl Walk for HarnessPortSpec {
         }
         if let Some(pn) = &mut self.pad_normal {
             pn.walk_exprs_mut(f);
+        }
+        if let Some(rd) = &mut self.row_dir {
+            rd.walk_exprs_mut(f);
         }
         self.anchor.walk_exprs_mut(f);
     }
@@ -610,6 +619,8 @@ pub struct EvaluatedHarnessPort {
     pub connector_id: Option<String>,
     /// Optional world-frame mounting/mating pad unit normal.
     pub world_pad_normal: Option<Vec3>,
+    /// Optional world-frame pin-row unit direction orthogonal to `world_exit_dir`.
+    pub world_row_dir: Option<Vec3>,
     /// Optional owning body name (ignored during clearance checks near port).
     pub owner_body: Option<String>,
     /// Connector metadata.

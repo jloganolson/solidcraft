@@ -96,12 +96,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("joint")
         .contract(&PORT_CREATE_CONTRACT)
         .output(output_schema_for::<HarnessPortResult>)
-        .params("refdes: string; anchor: {point:[x,y,z]}|{face:[x,y,z],body?}|[x,y,z]; exit_dir?: X|Y|Z|[dx,dy,dz]; flip_exit?: bool; connector_id?: string; pad_normal?: X|Y|Z|[nx,ny,nz]; stub_length?: expr; internal_length?: expr; mating_clearance?: expr; occurrence?: id|name; occurrence_path?: [id]; meta?: {connector_type, subtype, manufacturer, mpn, terminal_mpn, pincount, pinlabels, color, plating, notes} → {feature_id, refdes, occurrence_path, world_origin, world_exit_dir, stub_length_mm, internal_length_mm, connector_id?, world_pad_normal?, bound_wires}"),
+        .params("refdes: string; anchor: {point:[x,y,z]}|{face:[x,y,z],body?}|[x,y,z]; exit_dir?: X|Y|Z|[dx,dy,dz]; flip_exit?: bool; connector_id?: string; pad_normal?: X|Y|Z|[nx,ny,nz]; row_dir?: X|Y|Z|[rx,ry,rz]; stub_length?: expr; internal_length?: expr; mating_clearance?: expr; occurrence?: id|name; occurrence_path?: [id]; meta?: {connector_type, subtype, manufacturer, mpn, terminal_mpn, pincount, pinlabels, color, plating, notes} → {feature_id, refdes, occurrence_path, world_origin, world_exit_dir, stub_length_mm, internal_length_mm, connector_id?, world_pad_normal?, world_row_dir?, bound_wires}"),
     CommandSpec::new("harness.port.edit", "Edit Harness Port", crate::checked!("harness.port.edit", port_edit))
         .icon("edit")
         .contract(&PORT_EDIT_CONTRACT)
         .output(output_schema_for::<HarnessPortResult>)
-        .params("refdes?: string; feature?: id; anchor?; exit_dir?; flip_exit?; connector_id?; pad_normal?; stub_length?; internal_length?; mating_clearance?; meta? → updated port"),
+        .params("refdes?: string; feature?: id; anchor?; exit_dir?; flip_exit?; connector_id?; pad_normal?; row_dir?; stub_length?; internal_length?; mating_clearance?; meta? → updated port"),
     CommandSpec::new("harness.port.delete", "Delete Harness Port", crate::checked!("harness.port.delete", port_delete))
         .icon("delete")
         .contract(&PORT_DELETE_CONTRACT)
@@ -718,6 +718,10 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_dir_val(cmd, "pad_normal", v)?),
     };
+    let row_dir = match &req.row_dir {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_dir_val(cmd, "row_dir", v)?),
+    };
 
     let connector_id = match req.connector_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(cid) => {
@@ -772,6 +776,7 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         mating_clearance,
         connector_id,
         pad_normal,
+        row_dir,
         meta: meta.clone(),
     };
 
@@ -813,6 +818,7 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
         internal_length_mm: eval.internal_length_mm,
         connector_id: eval.connector_id.clone(),
         world_pad_normal: eval.world_pad_normal.map(|n| [n.x, n.y, n.z]),
+        world_row_dir: eval.world_row_dir.map(|r| [r.x, r.y, r.z]),
         bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
@@ -890,6 +896,9 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(ref pv) = req.pad_normal {
             spec.pad_normal = if pv.is_null() { None } else { Some(parse_dir_val(cmd, "pad_normal", pv)?) };
         }
+        if let Some(ref rv) = req.row_dir {
+            spec.row_dir = if rv.is_null() { None } else { Some(parse_dir_val(cmd, "row_dir", rv)?) };
+        }
         if let Some(flip) = req.flip_exit {
             spec.flip_exit = flip;
         }
@@ -960,6 +969,7 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
         internal_length_mm: eval.internal_length_mm,
         connector_id: eval.connector_id.clone(),
         world_pad_normal: eval.world_pad_normal.map(|n| [n.x, n.y, n.z]),
+        world_row_dir: eval.world_row_dir.map(|r| [r.x, r.y, r.z]),
         bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
     };
     serde_json::to_value(res).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
@@ -1010,6 +1020,7 @@ fn port_list(s: &mut Session, p: &Value) -> Result<Value> {
             internal_length_mm: eval.internal_length_mm,
             connector_id: eval.connector_id.clone(),
             world_pad_normal: eval.world_pad_normal.map(|n| [n.x, n.y, n.z]),
+            world_row_dir: eval.world_row_dir.map(|r| [r.x, r.y, r.z]),
             bound_wires: s.doc.harness_netlist.bound_wire_count(&eval.refdes),
         })
         .collect();
@@ -8956,5 +8967,93 @@ mod clip_dfm_tests {
             let sf = chk["sheath_failures"].as_array().expect("sheath_failures array");
             assert!(sf.is_empty(), "clean control must have empty sheath_failures: {sf:?}");
         }
+    }
+
+    #[test]
+    fn rotated_fixed_axial_port_row_dir_keeps_zero_port_exit_violations() {
+        use solidcraft_kernel::MeshTolerance;
+
+        let build_case = |pad_normal: [f64; 3], row_dir: Option<[f64; 3]>| {
+            let mut s = Session::new(solidcraft_doc::Document::new("row_dir_fixed_axial"));
+            run(
+                &mut s,
+                "harness.netlist.set",
+                json!({
+                    "connectors": [
+                        {"refdes": "J_PCB", "connector_type": "Molex Micro-Fit 3.0 8P", "pincount": 8},
+                        {"refdes": "J_FAR", "connector_type": "Molex Micro-Fit 3.0 8P", "pincount": 8}
+                    ],
+                    "cables": [{"id": "C_SIG", "gauge": "22 AWG", "insulation": "ptfe", "wirecount": 8, "colors": ["RD", "BK", "OG", "GN", "BU", "WH", "VT", "YE"]}],
+                    "connections": (1..=8).map(|p| json!({"from": format!("J_PCB:{p}"), "cable": format!("C_SIG:{p}"), "to": format!("J_FAR:{p}")})).collect::<Vec<_>>()
+                }),
+            );
+            let mut port_params = json!({
+                "refdes": "J_PCB",
+                "connector_id": "molex_microfit_3_0_rcpt",
+                "anchor": {"point": [10.0, 20.0, 0.0]},
+                "exit_dir": [0.0, 0.0, 1.0],
+                "pad_normal": pad_normal,
+                "stub_length": "6 mm",
+                "meta": {"pincount": 8}
+            });
+            if let Some(rd) = row_dir {
+                port_params["row_dir"] = json!(rd);
+            }
+            let created = run(&mut s, "harness.port.create", port_params);
+            assert_eq!(created["world_row_dir"].is_null(), row_dir.is_none());
+            run(
+                &mut s,
+                "harness.port.create",
+                json!({
+                    "refdes": "J_FAR",
+                    "connector_id": "molex_microfit_3_0_rcpt",
+                    "anchor": {"point": [10.0, 20.0, 80.0]},
+                    "exit_dir": [0.0, 0.0, -1.0],
+                    "pad_normal": [0.0, 0.0, -1.0],
+                    "stub_length": "6 mm",
+                    "meta": {"pincount": 8}
+                }),
+            );
+            run(
+                &mut s,
+                "harness.route.create",
+                json!({
+                    "name": "H_ROW_DIR",
+                    "wire_mode": "individual",
+                    "nodes": [
+                        {"id": "J_PCB", "kind": "port", "refdes": "J_PCB"},
+                        {"id": "J_FAR", "kind": "port", "refdes": "J_FAR"}
+                    ],
+                    "segments": [{"id": "SEG_1", "from": "J_PCB", "to": "J_FAR"}]
+                }),
+            );
+            let ws = s.world_state().expect("world state");
+            let hbody = ws.bodies.iter().find(|b| b.name == "H_ROW_DIR:port_J_PCB").expect("J_PCB housing");
+            let mesh = hbody.body.mesh(&MeshTolerance::chord(0.05)).expect("housing mesh");
+            let x_span = mesh.positions.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max)
+                - mesh.positions.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let y_span = mesh.positions.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max)
+                - mesh.positions.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let chk = run(
+                &mut s,
+                "harness.check",
+                json!({"harness": "H_ROW_DIR", "check_clearance": false, "check_port_exit": true, "check_floating_wires": false}),
+            );
+            (x_span, y_span, chk)
+        };
+
+        // Positive case: rotated via explicit `row_dir=[0,1,0]` with axial `pad_normal=[0,0,1]` -> Y-major housing AND 0 port_exit_violations.
+        let (rx, ry, rchk) = build_case([0.0, 0.0, 1.0], Some([0.0, 1.0, 0.0]));
+        assert!(ry > rx + 4.0, "expected rotated housing Y_span ({ry:.2}) > X_span ({rx:.2})");
+        let rviols = rchk["port_exit_violations"].as_array().expect("port_exit_violations");
+        assert!(rviols.is_empty(), "expected 0 port_exit_violations with row_dir, got {rviols:?}");
+
+        // Negative guard: orthogonal `pad_normal=[1,0,0]` on FixedAxial connector must still fail `port_non_axial_exit`.
+        let (_nx, _ny, nchk) = build_case([1.0, 0.0, 0.0], None);
+        let nviols = nchk["port_exit_violations"].as_array().expect("port_exit_violations");
+        assert!(
+            nviols.iter().any(|v| v["kind"] == "port_non_axial_exit"),
+            "expected FixedAxial port_non_axial_exit when pad_normal is orthogonal: {nviols:?}"
+        );
     }
 }
