@@ -8977,6 +8977,16 @@ mod clip_dfm_tests {
             let mut s = Session::new(solidcraft_doc::Document::new("row_dir_fixed_axial"));
             run(
                 &mut s,
+                "solid.box",
+                json!({"name": "HostHdr", "body_name": "HostHdr", "corner": [2.0, 12.0, -10.0], "length": 16.0, "width": 16.0, "height": 10.0}),
+            );
+            run(
+                &mut s,
+                "solid.box",
+                json!({"name": "FarHdr", "body_name": "FarHdr", "corner": [2.0, 12.0, 80.0], "length": 16.0, "width": 16.0, "height": 10.0}),
+            );
+            run(
+                &mut s,
                 "harness.netlist.set",
                 json!({
                     "connectors": [
@@ -9029,6 +9039,20 @@ mod clip_dfm_tests {
             );
             let ws = s.world_state().expect("world state");
             let hbody = ws.bodies.iter().find(|b| b.name == "H_ROW_DIR:port_J_PCB").expect("J_PCB housing");
+            let host = ws.bodies.iter().find(|b| b.name == "HostHdr").expect("HostHdr");
+            assert_zero_kernel_intersection(&hbody.body, &host.body, "port_J_PCB x HostHdr");
+            let route = ws.harness_routes.values().next().expect("route");
+            let mut pin_starts = Vec::new();
+            for p in 1..=8_u32 {
+                let wid = format!("C_SIG:{p}");
+                let wire = route.wires.iter().find(|w| w.wire_id == wid).expect("wire");
+                let first = wire.pieces.first().expect("first piece");
+                let start = match first {
+                    solidcraft_feature_harness::spline_graph::CenterlinePiece::Line { a, .. } => *a,
+                    solidcraft_feature_harness::spline_graph::CenterlinePiece::CubicBezier { ctrl } => ctrl[0],
+                };
+                pin_starts.push((p, start));
+            }
             let mesh = hbody.body.mesh(&MeshTolerance::chord(0.05)).expect("housing mesh");
             let x_span = mesh.positions.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max)
                 - mesh.positions.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
@@ -9039,17 +9063,27 @@ mod clip_dfm_tests {
                 "harness.check",
                 json!({"harness": "H_ROW_DIR", "check_clearance": false, "check_port_exit": true, "check_floating_wires": false}),
             );
-            (x_span, y_span, chk)
+            (x_span, y_span, pin_starts, chk)
         };
 
-        // Positive case: rotated via explicit `row_dir=[0,1,0]` with axial `pad_normal=[0,0,1]` -> Y-major housing AND 0 port_exit_violations.
-        let (rx, ry, rchk) = build_case([0.0, 0.0, 1.0], Some([0.0, 1.0, 0.0]));
+        // Positive case: rotated via explicit `row_dir=[0,1,0]` with axial `pad_normal=[0,0,1]` ->
+        // Y-major housing, top-view dual-row pin order (1..4 on -X row, 5..8 on +X row, ascending +Y),
+        // 0.0 mm³ intersection with flush host ending at Z=0, and 0 port_exit_violations.
+        let (rx, ry, pin_starts, rchk) = build_case([0.0, 0.0, 1.0], Some([0.0, 1.0, 0.0]));
         assert!(ry > rx + 4.0, "expected rotated housing Y_span ({ry:.2}) > X_span ({rx:.2})");
+        for (p, pt) in pin_starts {
+            let want_x = if p <= 4 { 8.5 } else { 11.5 };
+            let want_y = 15.5 + 3.0 * f64::from((p - 1) % 4);
+            assert!(
+                (pt[0] - want_x).abs() < 1e-4 && (pt[1] - want_y).abs() < 1e-4 && pt[2].abs() < 1e-4,
+                "pin {p} start mismatch: got {pt:?}, want ({want_x}, {want_y}, 0.0)"
+            );
+        }
         let rviols = rchk["port_exit_violations"].as_array().expect("port_exit_violations");
         assert!(rviols.is_empty(), "expected 0 port_exit_violations with row_dir, got {rviols:?}");
 
         // Negative guard: orthogonal `pad_normal=[1,0,0]` on FixedAxial connector must still fail `port_non_axial_exit`.
-        let (_nx, _ny, nchk) = build_case([1.0, 0.0, 0.0], None);
+        let (_nx, _ny, _npins, nchk) = build_case([1.0, 0.0, 0.0], None);
         let nviols = nchk["port_exit_violations"].as_array().expect("port_exit_violations");
         assert!(
             nviols.iter().any(|v| v["kind"] == "port_non_axial_exit"),

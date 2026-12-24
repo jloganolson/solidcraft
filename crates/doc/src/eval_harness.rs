@@ -1778,7 +1778,7 @@ pub(crate) fn eval_harness_route(
                     let w = (f64::from(cols) * pitch + 2.6).max(max_r * 2.1).min(34.0);
                     let h = (f64::from(rows) * pitch + 2.4).max(max_r * 1.9).min(14.0);
                     let depth = (raw_stub * 0.55).clamp(6.0, 11.0).min((*stub_length_mm - 0.5).max(3.0) / 0.55);
-                    kernel::extrude(&plane, &[rect_region(w, h)], -depth * 0.45, depth * 0.55)
+                    kernel::extrude(&plane, &[rect_region(w, h)], 0.05, depth * 0.55)
                         .ok()
                         .and_then(|mut v| v.pop())
                         .map(|b| b.with_color(Some(h_rgb)))

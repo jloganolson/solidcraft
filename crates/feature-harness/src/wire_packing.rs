@@ -190,11 +190,24 @@ pub fn pin_cavity_local_offset_mm(connector_id: Option<&str>, meta: &ConnectorMe
         let y = (f64::from(row) - 0.5) * pitch_y;
         (x, y)
     };
+    // Molex SD-43045 / SD-42474 / KiCad top-view reading order (looking along `-exit_dir`):
+    // Row 0 (circuits 1..=cols) sits along `+col_v`, Row 1 (cols+1..=2*cols) along `-col_v`.
+    let dual_row_molex = |count: u32, pitch_x: f64, pitch_y: f64| -> (f64, f64) {
+        if count <= 2 {
+            return linear(count, pitch_x);
+        }
+        let cols = count.div_ceil(2);
+        let row = (idx / cols).min(1);
+        let col = (idx % cols).min(cols - 1);
+        let x = (f64::from(col) - 0.5 * f64::from(cols - 1)) * pitch_x;
+        let y = (0.5 - f64::from(row)) * pitch_y;
+        (x, y)
+    };
 
     match cid {
         Some("kf301_5mm") => linear(pincount.max(2), 5.0),
-        Some("molex_microfit_3_0_rcpt" | "molex_microfit_3_0_plug" | "molex_microfit_3_0_hdr") => dual_row(pincount, 3.0, 3.0),
-        Some("molex_minifit_bmi_rcpt" | "molex_minifit_bmi_plug") => dual_row(pincount, 4.2, 4.2),
+        Some("molex_microfit_3_0_rcpt" | "molex_microfit_3_0_plug" | "molex_microfit_3_0_hdr") => dual_row_molex(pincount, 3.0, 3.0),
+        Some("molex_minifit_bmi_rcpt" | "molex_minifit_bmi_plug") => dual_row_molex(pincount, 4.2, 4.2),
         Some("jst_gh") => linear(pincount, 1.25),
         Some("jst_ph") => linear(pincount, 2.0),
         Some("jst_eh") => linear(pincount, 2.5),
@@ -243,7 +256,7 @@ pub fn pin_cavity_local_offset_mm(connector_id: Option<&str>, meta: &ConnectorMe
             if is_ring_lug_connector(meta) || pincount <= 1 {
                 (0.0, 0.0)
             } else if low.contains("mini-fit") || low.contains("minifit") {
-                dual_row(pincount, 4.2, 4.2)
+                dual_row_molex(pincount, 4.2, 4.2)
             } else if pincount >= 6 {
                 dual_row(pincount, 3.0, 3.0)
             } else {
@@ -2979,12 +2992,53 @@ mod tests {
         let (mx2, my2) = pin_cavity_local_offset_mm(Some("molex_microfit_3_0_rcpt"), &mf_meta, 2);
         let (mx5, my5) = pin_cavity_local_offset_mm(Some("molex_microfit_3_0_rcpt"), &mf_meta, 5);
         assert!(((mx2 - mx1) - 3.0).abs() < 1e-9 && (my2 - my1).abs() < 1e-9);
-        assert!((mx5 - mx1).abs() < 1e-9 && ((my5 - my1) - 3.0).abs() < 1e-9);
+        assert!((mx5 - mx1).abs() < 1e-9 && ((my1 - my5) - 3.0).abs() < 1e-9);
 
         let jst_meta = ConnectorMeta { connector_type: "JST-GH 3P".into(), pincount: 3, ..Default::default() };
         let (gx1, _) = pin_cavity_local_offset_mm(Some("jst_gh"), &jst_meta, 1);
         let (gx3, _) = pin_cavity_local_offset_mm(Some("jst_gh"), &jst_meta, 3);
         assert!(((gx3 - gx1) - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn kicad_j19_j20_and_bmi14_pin_world_positions_match_physical_pads() {
+        let mk_port = |id: &str, pos: Vec3, exit: Vec3, row_dir: Option<Vec3>, cid: &str| ResolvedNode {
+            id: id.into(),
+            position: pos,
+            kind: ResolvedNodeKind::Port {
+                refdes: id.into(),
+                exit_dir: exit,
+                stub_length_mm: 6.0,
+                internal_length_mm: 10.0,
+                connector_id: Some(cid.into()),
+                pad_normal: Some(exit),
+                row_dir,
+            },
+        };
+        let assert_pos = |got: Vec3, want: Vec3, label: &str| {
+            assert!(got.distance(want) < 1e-6, "{label}: got {got:?}, want {want:?}");
+        };
+
+        let mf8 = ConnectorMeta { connector_type: "Molex Micro-Fit 3.0 8P".into(), pincount: 8, ..Default::default() };
+        let j19 = mk_port("PDB_J19", Vec3::new(194.75, 111.75, 64.04), Vec3::Z, None, "molex_microfit_3_0_rcpt");
+        assert_pos(pin_cavity_world_pos(&j19, &mf8, 1), Vec3::new(190.25, 113.25, 64.04), "J19:1");
+        assert_pos(pin_cavity_world_pos(&j19, &mf8, 4), Vec3::new(199.25, 113.25, 64.04), "J19:4");
+        assert_pos(pin_cavity_world_pos(&j19, &mf8, 5), Vec3::new(190.25, 110.25, 64.04), "J19:5");
+        assert_pos(pin_cavity_world_pos(&j19, &mf8, 8), Vec3::new(199.25, 110.25, 64.04), "J19:8");
+
+        let j20 = mk_port("PDB_J20", Vec3::new(270.50, 115.25, 64.04), Vec3::Z, Some(Vec3::Y), "molex_microfit_3_0_rcpt");
+        assert_pos(pin_cavity_world_pos(&j20, &mf8, 1), Vec3::new(269.00, 110.75, 64.04), "J20:1");
+        assert_pos(pin_cavity_world_pos(&j20, &mf8, 4), Vec3::new(269.00, 119.75, 64.04), "J20:4");
+        assert_pos(pin_cavity_world_pos(&j20, &mf8, 5), Vec3::new(272.00, 110.75, 64.04), "J20:5");
+        assert_pos(pin_cavity_world_pos(&j20, &mf8, 8), Vec3::new(272.00, 119.75, 64.04), "J20:8");
+
+        let bmi14 = ConnectorMeta { connector_type: "Molex Mini-Fit BMI 14P".into(), pincount: 14, ..Default::default() };
+        let bmi = mk_port("BMI_12P", Vec3::new(37.0, -74.5, 296.0), Vec3::new(-1.0, 0.0, 0.0), Some(Vec3::Y), "molex_minifit_bmi_rcpt");
+        assert_pos(pin_cavity_world_pos(&bmi, &bmi14, 1), Vec3::new(37.0, -87.1, 293.9), "BMI:1");
+        assert_pos(pin_cavity_world_pos(&bmi, &bmi14, 7), Vec3::new(37.0, -61.9, 293.9), "BMI:7");
+        assert_pos(pin_cavity_world_pos(&bmi, &bmi14, 8), Vec3::new(37.0, -87.1, 298.1), "BMI:8");
+        assert_pos(pin_cavity_world_pos(&bmi, &bmi14, 12), Vec3::new(37.0, -70.3, 298.1), "BMI:12");
+        assert_pos(pin_cavity_world_pos(&bmi, &bmi14, 14), Vec3::new(37.0, -61.9, 298.1), "BMI:14");
     }
 
     #[test]
