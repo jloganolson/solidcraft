@@ -253,16 +253,12 @@ pub fn pin_cavity_local_offset_mm(connector_id: Option<&str>, meta: &ConnectorMe
     }
 }
 
-/// Compute exact 3D world position of pin cavity `(port_node, pin)`.
-pub fn pin_cavity_world_pos(port_node: &ResolvedNode, meta: &ConnectorMeta, pin: u32) -> Vec3 {
-    let ResolvedNodeKind::Port { exit_dir, connector_id, pad_normal, .. } = &port_node.kind else {
-        return port_node.position;
-    };
-    let (ox, oy) = pin_cavity_local_offset_mm(connector_id.as_deref(), meta, pin);
-    if ox.abs() < 1e-9 && oy.abs() < 1e-9 {
-        return port_node.position;
-    }
-    let Some(e_dir) = unit_dir(*exit_dir) else { return port_node.position };
+/// Compute the local `(row_u, col_v)` orthonormal frame on a port face orthogonal to `exit_dir`.
+///
+/// Matches `pin_cavity_world_pos` so connector housing solids and pin-cavity wire exits always share
+/// the exact same orientation (e.g. rotated vertical PCB headers when `pad_normal` is orthogonal to `exit_dir`).
+pub fn port_local_frame(exit_dir: Vec3, pad_normal: Option<Vec3>) -> Option<(Vec3, Vec3)> {
+    let e_dir = unit_dir(exit_dir)?;
     // Align row axis horizontally when possible (e.g. KF301 along +X when exiting ±Y, or Micro-Fit rows along X/Y).
     let (row_u, col_v) = if let Some(pn) = pad_normal.and_then(unit_dir)
         && pn.dot(e_dir).abs() < 0.85
@@ -280,6 +276,21 @@ pub fn pin_cavity_world_pos(port_node: &ResolvedNode, meta: &ConnectorMeta, pin:
         let u = Vec3::Z.cross(e_dir).normalized().unwrap_or(Vec3::X);
         let v = e_dir.cross(u).normalized().unwrap_or(Vec3::Z);
         (u, v)
+    };
+    Some((row_u, col_v))
+}
+
+/// Compute exact 3D world position of pin cavity `(port_node, pin)`.
+pub fn pin_cavity_world_pos(port_node: &ResolvedNode, meta: &ConnectorMeta, pin: u32) -> Vec3 {
+    let ResolvedNodeKind::Port { exit_dir, connector_id, pad_normal, .. } = &port_node.kind else {
+        return port_node.position;
+    };
+    let (ox, oy) = pin_cavity_local_offset_mm(connector_id.as_deref(), meta, pin);
+    if ox.abs() < 1e-9 && oy.abs() < 1e-9 {
+        return port_node.position;
+    }
+    let Some((row_u, col_v)) = port_local_frame(*exit_dir, *pad_normal) else {
+        return port_node.position;
     };
     port_node.position + row_u * ox + col_v * oy
 }

@@ -1702,7 +1702,10 @@ pub(crate) fn eval_harness_route(
 
             let raw_stub = port_raw_stub_mm.get(refdes).copied().unwrap_or(*stub_length_mm);
             let h_rgb = port_housing_rgb(connector_id.as_deref(), &meta);
-            let solid_opt = if let Some(plane) = Plane::from_normal(node.position, *exit_dir) {
+            let solid_opt = if let Some(plane) = solidcraft_feature_harness::wire_packing::port_local_frame(*exit_dir, *pad_normal)
+                .and_then(|(u, v)| Plane::new(node.position, u, v))
+                .or_else(|| Plane::from_normal(node.position, *exit_dir))
+            {
                 if is_usb {
                     // Realistic rectangular overmolded USB-C / USB-A plug + tapered strain-relief boot + metallic shell tip.
                     let is_usba = low.contains("usb_a") || low.contains("usb-a") || low.contains("usb3");
@@ -3513,6 +3516,177 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_rect_port_housing_aligns_with_pad_normal_pin_frame() {
+        use crate::FeatureKind;
+        use crate::harness::{RouteNodeSpec, RouteSegmentSpec};
+        use solidcraft_feature_harness::netlist::{LogicalCable, LogicalConnector, LogicalWire, NetConnection};
+        use solidcraft_feature_harness::wire_table::{InsulationType, WireGauge};
+
+        let make_cable = |id: &str, gauge: WireGauge, insulation: InsulationType, colors: &[&str]| -> LogicalCable {
+            LogicalCable {
+                id: id.into(),
+                gauge,
+                insulation,
+                declared_length_m: None,
+                wirecount: colors.len() as u32,
+                wires: colors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| LogicalWire {
+                        index: (i + 1) as u32,
+                        color: (*c).into(),
+                        gauge,
+                        insulation,
+                        od_override_mm: None,
+                        shielded: false,
+                    })
+                    .collect(),
+                shield: false,
+                cable_type: String::new(),
+                mpn: String::new(),
+                notes: String::new(),
+            }
+        };
+
+        for (pad_normal, expect_y_major) in [(Vec3::X, true), (Vec3::Z, false)] {
+            let mut doc = Document::new("vert_rect_port_orientation");
+            let meta = ConnectorMeta {
+                connector_type: "Molex Micro-Fit 3.0 8P".into(),
+                pincount: 8,
+                ..ConnectorMeta::default()
+            };
+            for refdes in ["J_PCB", "J_FAR"] {
+                doc.harness_netlist.connectors.insert(
+                    refdes.into(),
+                    LogicalConnector { refdes: refdes.into(), meta: meta.clone() },
+                );
+            }
+            doc.harness_netlist.cables.insert(
+                "C_SIG".into(),
+                make_cable("C_SIG", WireGauge::Awg(22), InsulationType::Ptfe, &["RD", "BK", "OG", "GN", "BU", "WH", "VT", "YE"]),
+            );
+            for pin in 1..=8_u32 {
+                doc.harness_netlist.connections.push(NetConnection {
+                    from_refdes: "J_PCB".into(),
+                    from_pin: pin,
+                    to_refdes: "J_FAR".into(),
+                    to_pin: pin,
+                    cable_id: "C_SIG".into(),
+                    wire_index: pin,
+                });
+            }
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: "J_PCB".into(),
+                        anchor: GeoRef::Point { p: Vec3::new(10.0, 20.0, 0.0) },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(Vec3::Z)),
+                        flip_exit: false,
+                        stub_length: Expr::new("6 mm"),
+                        internal_length: Expr::new("10 mm"),
+                        mating_clearance: None,
+                        connector_id: Some("molex_microfit_3_0_rcpt".into()),
+                        pad_normal: Some(Dir(pad_normal)),
+                        meta: meta.clone(),
+                    }),
+                },
+                Some("J_PCB"),
+            )
+            .expect("add J_PCB");
+            doc.add_feature(
+                FeatureKind::HarnessPort {
+                    spec: Box::new(HarnessPortSpec {
+                        refdes: "J_FAR".into(),
+                        anchor: GeoRef::Point { p: Vec3::new(10.0, 20.0, 80.0) },
+                        body: None,
+                        occurrence_path: Vec::new(),
+                        exit_dir: Some(Dir(Vec3::new(0.0, 0.0, -1.0))),
+                        flip_exit: false,
+                        stub_length: Expr::new("6 mm"),
+                        internal_length: Expr::new("10 mm"),
+                        mating_clearance: None,
+                        connector_id: Some("molex_microfit_3_0_rcpt".into()),
+                        pad_normal: None,
+                        meta: meta.clone(),
+                    }),
+                },
+                Some("J_FAR"),
+            )
+            .expect("add J_FAR");
+            doc.add_feature(
+                FeatureKind::HarnessRoute {
+                    spec: Box::new(HarnessRouteSpec {
+                        name: "H_ORIENT".into(),
+                        nodes: vec![
+                            RouteNodeSpec { id: "J_PCB".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_PCB".into(), occurrence_path: Vec::new() } },
+                            RouteNodeSpec { id: "J_FAR".into(), kind: RouteNodeKind::Port { feature: None, refdes: "J_FAR".into(), occurrence_path: Vec::new() } },
+                        ],
+                        segments: vec![RouteSegmentSpec {
+                            id: "SEG_1".into(),
+                            from: "J_PCB".into(),
+                            to: "J_FAR".into(),
+                            clips: Vec::new(),
+                            waypoints: Vec::new(),
+                            covering: None,
+                            slack_percent: Expr::new("0"),
+                            extra_length: Expr::new("0 mm"),
+                            min_bend_factor: Expr::new("4"),
+                            min_bend_radius_floor: None,
+                            fallback_od: None,
+                            is_dynamic: false,
+                            lay_mode: None,
+                        }],
+                        netlist_filter: None,
+                        packing_factor: None,
+                        wire_mode: Some(WireRenderMode::Individual),
+                        sheath_mode: None,
+                        sheath_peel_mm: None,
+                    }),
+                },
+                Some("H_ORIENT"),
+            )
+            .expect("add route");
+
+            let st = eval_doc(&doc);
+            let housing = st.bodies.iter().find(|b| b.name == "H_ORIENT:port_J_PCB").expect("J_PCB housing");
+            let mesh = housing.body.mesh(&kernel::MeshTolerance::chord(0.05)).expect("housing mesh");
+            assert!(!mesh.positions.is_empty(), "housing mesh must be non-empty");
+            let x_span = mesh.positions.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max)
+                - mesh.positions.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let y_span = mesh.positions.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max)
+                - mesh.positions.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+
+            let pnode = ResolvedNode {
+                id: "J_PCB".into(),
+                position: Vec3::new(10.0, 20.0, 0.0),
+                kind: ResolvedNodeKind::Port {
+                    refdes: "J_PCB".into(),
+                    exit_dir: Vec3::Z,
+                    stub_length_mm: 6.0,
+                    internal_length_mm: 10.0,
+                    connector_id: Some("molex_microfit_3_0_rcpt".into()),
+                    pad_normal: Some(pad_normal),
+                },
+            };
+            let pins: Vec<Vec3> = (1..=8)
+                .map(|pin| solidcraft_feature_harness::wire_packing::pin_cavity_world_pos(&pnode, &meta, pin))
+                .collect();
+            let pin_x_span = pins.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) - pins.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let pin_y_span = pins.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) - pins.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+
+            if expect_y_major {
+                assert!(y_span > x_span + 4.0, "expected rotated J_PCB housing Y_span ({y_span:.2}) > X_span ({x_span:.2})");
+                assert!(pin_y_span > pin_x_span + 4.0, "expected rotated J_PCB pins Y_span ({pin_y_span:.2}) > X_span ({pin_x_span:.2})");
+            } else {
+                assert!(x_span > y_span + 4.0, "expected unrotated J_PCB housing X_span ({x_span:.2}) > Y_span ({y_span:.2})");
+                assert!(pin_x_span > pin_y_span + 4.0, "expected unrotated J_PCB pins X_span ({pin_x_span:.2}) > Y_span ({pin_y_span:.2})");
             }
         }
     }
