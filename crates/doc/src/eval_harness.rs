@@ -21,7 +21,7 @@ use solidcraft_feature_harness::wire_packing::{
 use solidcraft_feature_harness::wire_table::color_info;
 use solidcraft_geom::{PlaneGeom, Vec3Geom};
 use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::{self as kernel, Body, FaceSurface, PathPiece, PathSeg, PointPath, SpaceBezier, SweepControl};
+use solidcraft_kernel::{self as kernel, Body, FaceSurface, PathSeg, PointPath, PointPiece, SpaceBezier, SweepOptions};
 
 use crate::construct::{self, Ctx, GeoRef};
 use crate::eval::{ModelBody, ModelState};
@@ -86,7 +86,7 @@ fn resolve_anchor(
 ) -> Result<(Vec3, Option<Vec3>, Option<String>)> {
     let ctx = Ctx { doc, vals, st, depth: 0, component };
     match anchor {
-        GeoRef::Face { at, name } => {
+        GeoRef::Face { at, name, .. } => {
             if let Ok((mb, fi)) = construct::face_pick(st, anchor)
                 && explicit_body.is_none_or(|body| mb.name == body)
             {
@@ -699,7 +699,7 @@ fn annulus_region(r_outer: f64, r_inner: f64) -> Region2 {
     }
 }
 
-/// Convert `CenterlinePiece`s to a kernel `PointPath` (`PathPiece::Segs(Vec<PathSeg>)`).
+/// Convert `CenterlinePiece`s to a kernel `PointPath` (`PointPiece::Spans(Vec<PathSeg>)`).
 fn centerline_to_point_path(pieces: &[CenterlinePiece]) -> Result<PointPath> {
     let mut segs = Vec::with_capacity(pieces.len());
     for piece in pieces {
@@ -719,7 +719,7 @@ fn centerline_to_point_path(pieces: &[CenterlinePiece]) -> Result<PointPath> {
             }
         }
     }
-    Ok(PointPath { pieces: vec![PathPiece::Segs(segs)] })
+    Ok(PointPath { pieces: vec![PointPiece::Spans(segs)] })
 }
 
 /// Evaluate `FeatureKind::HarnessRoute`: resolves nodes & clips, assigns netlist wires, solves
@@ -1089,7 +1089,7 @@ pub(crate) fn eval_harness_route(
             let swept_opt = if seg.bend_cert.has_cusp || seg.bend_cert.min_radius_mm <= bundle_radius * 1.05 {
                 None
             } else {
-                kernel::sweep_point_path_with(&plane, &circle_region(bundle_radius), &point_path, &SweepControl::default()).ok()
+                kernel::sweep_point_path_with(&plane, &circle_region(bundle_radius), &point_path, &SweepOptions::default()).ok()
             };
             let body_name = format!("{}:{}", spec.name, seg.id);
             if let Some(swept) = swept_opt {
@@ -2233,7 +2233,7 @@ fn checked_wire_sweep(pieces: &[CenterlinePiece], radius: f64) -> Option<Body> {
     let plane = Plane::from_normal(origin, tangent)?;
     let path = centerline_to_point_path(pieces).ok()?;
     let sweep = |region| {
-        let body = kernel::sweep_point_path_with(&plane, &region, &path, &SweepControl::default()).ok()?;
+        let body = kernel::sweep_point_path_with(&plane, &region, &path, &SweepOptions::default()).ok()?;
         kernel::check_kept(&body).ok()?;
         Some(body)
     };
@@ -2253,7 +2253,7 @@ fn checked_sheath_sweep(pieces: &[CenterlinePiece], inner: f64, outer: f64) -> O
     let plane = Plane::from_normal(origin, tangent)?;
     let path = centerline_to_point_path(pieces).ok()?;
     let sweep = |region| {
-        let body = kernel::sweep_point_path_with(&plane, &region, &path, &SweepControl::default()).ok()?;
+        let body = kernel::sweep_point_path_with(&plane, &region, &path, &SweepOptions::default()).ok()?;
         kernel::check_kept(&body).ok()?;
         Some(body)
     };
@@ -2974,7 +2974,7 @@ mod tests {
             let (sp, st) = w.start_point_and_tangent().expect("wire start");
             let pl = Plane::from_normal(sp, st).expect("start plane");
             let pp = centerline_to_point_path(&w.pieces).expect("point path");
-            let body = kernel::sweep_point_path_with(&pl, &circle_region(w.od_mm * 0.5), &pp, &SweepControl::default())
+            let body = kernel::sweep_point_path_with(&pl, &circle_region(w.od_mm * 0.5), &pp, &SweepOptions::default())
                 .expect("sweep 14 AWG wire");
             wire_bodies.push((w.wire_id.clone(), body));
         }
@@ -3178,7 +3178,7 @@ mod tests {
                 FeatureKind::HarnessClip {
                     spec: Box::new(HarnessClipSpec {
                         tag: "CL_BR".into(),
-                        anchor: GeoRef::Face { at: Vec3::new(220.0, 0.0, 4.0), name: None },
+                        anchor: GeoRef::Face { at: Vec3::new(220.0, 0.0, 4.0), name: None, body: None },
                         body: Some("Deck".into()),
                         occurrence_path: Vec::new(),
                         axis: Some(Dir(Vec3::X)),
@@ -3306,7 +3306,7 @@ mod tests {
                 FeatureKind::HarnessClip {
                     spec: Box::new(HarnessClipSpec {
                         tag: "CL_CUFF".into(),
-                        anchor: GeoRef::Face { at: Vec3::new(53.0, 0.0, 4.0), name: None },
+                        anchor: GeoRef::Face { at: Vec3::new(53.0, 0.0, 4.0), name: None, body: None },
                         body: Some("Deck".into()),
                         occurrence_path: Vec::new(),
                         axis: Some(Dir(Vec3::X)),

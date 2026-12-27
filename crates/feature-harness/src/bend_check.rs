@@ -8,8 +8,8 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use cad_geom::interval::Ivl;
 use cad_values::Vec3;
-use solidcraft_math::interval::Ivl;
 use solidcraft_math::prelude::*;
 
 /// Maximum branch-and-bound subdivisions per cubic Bézier span (guards degenerate cusps).

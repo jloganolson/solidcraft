@@ -33,8 +33,11 @@ name in the URDF; with `place_meshes` the files are also written where it points
   coordinates, and the decal's image beside it. See [Decals](#decals).
 
 Every path is checked before anything is written, including against the folders an agent may
-use (`allow_paths`). The meshes are written first and the `.urdf` last. If a write fails part
-way, the error names the files already written and the one that failed.
+use (`allow_paths`). On Linux, a sandboxed save picker can give SolidCraft access to just the
+`.urdf` file. If the export needs to put meshes beside that file, it refuses before writing
+anything. Save in Documents or give SolidCraft access to the export folder. The meshes are
+written first and the `.urdf` last. If a write fails part way, the error names the files already
+written and the one that failed.
 
 ## Parameters
 
@@ -69,9 +72,14 @@ created:
 
 ## Joint dynamics
 
-`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?}` saves what a simulator
-reads for one joint value, in the design, in SI units: effort in N or N m, velocity in m/s or rad/s,
-damping in N s/m or N m s/rad, friction in N or N m. Editing a joint shows them under **Dynamics**.
+`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?, armature?, drive_stiffness?,
+drive_damping?, drive_target?}` saves what a simulator reads for one joint value, in the design, in
+SI units: effort in N or N m, velocity in m/s or rad/s, damping in N s/m or N m s/rad, friction in N
+or N m, armature (a motor's rotor inertia seen at the joint) in kg or kg m², and a position drive's
+stiffness (N/m or N m/rad), damping and target (m or rad), its output limited by the effort. URDF
+has no armature or drive: MJCF writes the armature, OpenUSD physics both. Edit Joint shows effort,
+velocity, damping and friction under **Dynamics**. Set the armature and the drive with
+`joint.dynamics`; Edit Joint keeps those values. `joint.list` reports all of them.
 The joint solver does not use them. `damping` and `friction` are written as `<dynamics>` only where
 set. In a chain, each step uses the values of the joint value it follows.
 
@@ -88,9 +96,10 @@ set. In a chain, each step uses the values of the joint value it follows.
   name you gave it. Mesh file names are compared without case, since Windows and macOS ignore
   it.
 - **Mass and inertia** use the measured volume, centroid and material density of each solid.
-  The inertia uses the standard inertia mesh, scaled to the measured mass. Bodies of the same
-  link combine with the parallel-axis theorem (kg, mm and kg m²). Changing `quality` or `chord`
-  only changes the exported meshes, not these physical properties.
+  For a solid with exact surfaces, the kernel integrates inertia about the centre of mass.
+  Mesh bodies and bodies whose kernel supplies no inertia integral use their welded mesh.
+  Bodies in the same link combine with the parallel-axis theorem (kg, mm and kg m²).
+  The `quality` and `chord` settings only change the exported meshes.
 - **Mass override:** `component.physical_override {component, mass?, com?, inertia?}` replaces the
   values of a component's own bodies, for a bought motor modelled as a solid block. With only `mass`,
   the centre of mass stays and the inertia is scaled. Nested components are links of their own and keep
@@ -175,8 +184,8 @@ the assembly.
 
 1. From `base_link` and the grounded occurrences, it follows the joints outwards.
 2. A group of parts joined to each other but to nothing grounded is fixed where it is by the
-   A side of its first joint, as the solver does when nothing is grounded. A warning says the
-   part is not grounded.
+   A side of its first joint, which is the hold the solver itself gives such a group. A warning
+   says the part is not grounded.
 3. A part no joint reaches is fixed where it is. A nested one hangs on its parent part, so it
    moves with it, as in SolidCraft. A top-level one hangs on `base_link`, with a warning.
 4. A joint that would close a loop is left out, with a warning, since a tree cannot hold it.
@@ -208,7 +217,7 @@ shape that gives it a volume. It still adds no mass.
 
 ## Linked sub-assemblies
 
-A component linked to another document (`component.link`) is one block by default. With
+A component linked to another document (`component.insert_design`) is one block by default. With
 `expand_linked: true` the export reads the child document through the same linked-document loader
 and folder scope as the rest of the app, and puts the child's links and joints in the tree. The
 child is joined to the placement link by a fixed joint, and every child element is named

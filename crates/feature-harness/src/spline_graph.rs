@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel_api::sweep::{PathSpan, PointPath, PointPiece, SpaceSpan};
+use solidcraft_kernel_api::sweep::{PathSpan, PointPath, PointPiece, SpaceBezier};
 use solidcraft_math::prelude::*;
 
 use crate::bend_check::{BendCertification, certify_spans_bend_radius, eval_cubic};
@@ -287,7 +287,18 @@ impl CenterlinePiece {
     pub fn to_path_span(&self) -> PathSpan {
         match self {
             Self::Line { a, b } => PathSpan::Line { a: Vec3::new(a[0], a[1], a[2]), b: Vec3::new(b[0], b[1], b[2]) },
-            Self::CubicBezier { ctrl } => PathSpan::Bezier(SpaceSpan { ctrl: ctrl.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect() }),
+            Self::CubicBezier { ctrl } => {
+                let pts = [
+                    Vec3::new(ctrl[0][0], ctrl[0][1], ctrl[0][2]),
+                    Vec3::new(ctrl[1][0], ctrl[1][1], ctrl[1][2]),
+                    Vec3::new(ctrl[2][0], ctrl[2][1], ctrl[2][2]),
+                    Vec3::new(ctrl[3][0], ctrl[3][1], ctrl[3][2]),
+                ];
+                match SpaceBezier::cubic(pts) {
+                    Some(b) => PathSpan::Bezier(b),
+                    None => PathSpan::Line { a: pts[0], b: pts[3] },
+                }
+            }
         }
     }
 }

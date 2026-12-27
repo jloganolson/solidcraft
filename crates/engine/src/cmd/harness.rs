@@ -257,7 +257,7 @@ fn parse_dir_val(cmd: &str, field: &str, v: &Value) -> Result<Dir> {
     Ok(Dir(dir))
 }
 
-fn parse_anchor(cmd: &str, v: &Value, body_override: Option<String>) -> Result<(GeoRef, Option<String>)> {
+fn parse_anchor(s: &Session, cmd: &str, v: &Value, body_override: Option<String>) -> Result<(GeoRef, Option<String>)> {
     // Allow shorthand `[x, y, z]` as a point anchor.
     if let Some(p) = vec3_val(v) {
         return Ok((GeoRef::Point { p }, body_override));
@@ -273,15 +273,32 @@ fn parse_anchor(cmd: &str, v: &Value, body_override: Option<String>) -> Result<(
     if let Some(fv) = obj.get("face") {
         let at = vec3_val(fv).ok_or_else(|| bad(cmd, "`anchor.face` must be [x, y, z]"))?;
         let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
-        return Ok((GeoRef::Face { at, name }, explicit_body));
+        return Ok((GeoRef::Face { at, name, body: explicit_body.clone().map(Into::into) }, explicit_body));
     }
     if let Some(ev) = obj.get("edge") {
         let at = vec3_val(ev).ok_or_else(|| bad(cmd, "`anchor.edge` must be [x, y, z]"))?;
         let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
         return Ok((GeoRef::Edge { at, name }, explicit_body));
     }
-    if let Some(cp) = obj.get("construct_point").and_then(Value::as_str) {
-        return Ok((GeoRef::ConstructPoint { name: cp.into() }, explicit_body));
+    if let Some(cp_val) = obj.get("construct_point") {
+        let fid = if let Some(id) = cp_val.as_u64() {
+            s.doc
+                .features
+                .iter()
+                .find(|f| f.id == id && matches!(f.kind, FeatureKind::ConstructionPoint { .. }))
+                .map(|f| f.id)
+                .ok_or_else(|| bad(cmd, format!("unknown construction point feature `{id}`")))?
+        } else if let Some(cp) = cp_val.as_str() {
+            s.doc
+                .features
+                .iter()
+                .find(|f| f.name == cp && matches!(f.kind, FeatureKind::ConstructionPoint { .. }))
+                .map(|f| f.id)
+                .ok_or_else(|| bad(cmd, format!("unknown construction point `{cp}`")))?
+        } else {
+            return Err(bad(cmd, "`anchor.construct_point` must be a construction point name or feature id"));
+        };
+        return Ok((GeoRef::ConstructPoint { feature: fid.into() }, explicit_body));
     }
     if obj.get("origin").and_then(Value::as_bool) == Some(true) {
         return Ok((GeoRef::Origin, explicit_body));
@@ -351,7 +368,7 @@ fn apply_meta_param(dst: &mut ConnectorMeta, src: &ConnectorMetaParam) {
     }
 }
 
-fn parse_route_point(cmd: &str, v: &Value) -> Result<RoutePoint> {
+fn parse_route_point(s: &Session, cmd: &str, v: &Value) -> Result<RoutePoint> {
     if let Some(p) = vec3_val(v) {
         return Ok(RoutePoint::Position { pos: Position(p) });
     }
@@ -362,7 +379,7 @@ fn parse_route_point(cmd: &str, v: &Value) -> Result<RoutePoint> {
             return Ok(RoutePoint::Position { pos: Position(p) });
         }
         if let Some(av) = obj.get("anchor") {
-            let (anchor, _) = parse_anchor(cmd, av, None)?;
+            let (anchor, _) = parse_anchor(s, cmd, av, None)?;
             let offset = obj.get("offset").and_then(vec3_val).map(Position);
             return Ok(RoutePoint::Geo { anchor, offset });
         }
@@ -393,7 +410,7 @@ fn parse_covering(cmd: &str, v: &Value) -> Result<Option<CoveringSpec>> {
     Ok(Some(CoveringSpec { kind, wall_mm, color, mpn }))
 }
 
-fn parse_route_nodes(cmd: &str, raw_nodes: &[Value]) -> Result<Vec<RouteNodeSpec>> {
+fn parse_route_nodes(s: &Session, cmd: &str, raw_nodes: &[Value]) -> Result<Vec<RouteNodeSpec>> {
     if raw_nodes.is_empty() || raw_nodes.len() > 256 {
         return Err(bad(cmd, "`nodes` must contain between 1 and 256 entries"));
     }
@@ -427,7 +444,7 @@ fn parse_route_nodes(cmd: &str, raw_nodes: &[Value]) -> Result<Vec<RouteNodeSpec
             }
             "branch" => {
                 let pv = obj.get("position").ok_or_else(|| bad(cmd, format!("branch node `{id}` requires `position`")))?;
-                let position = parse_route_point(cmd, pv)?;
+                let position = parse_route_point(s, cmd, pv)?;
                 let tangent = match obj.get("tangent") {
                     None | Some(Value::Null) => None,
                     Some(tv) => Some(parse_dir_val(cmd, "tangent", tv)?),
@@ -436,7 +453,7 @@ fn parse_route_nodes(cmd: &str, raw_nodes: &[Value]) -> Result<Vec<RouteNodeSpec
             }
             "waypoint" => {
                 let pv = obj.get("position").ok_or_else(|| bad(cmd, format!("waypoint node `{id}` requires `position`")))?;
-                let position = parse_route_point(cmd, pv)?;
+                let position = parse_route_point(s, cmd, pv)?;
                 RouteNodeKind::Waypoint { position }
             }
             _ => return Err(bad(cmd, format!("unknown node kind `{kind_str}` (expected port|clip|branch|waypoint)"))),
@@ -474,7 +491,7 @@ fn parse_lay_mode(cmd: &str, raw: &str) -> Result<WireLayMode> {
     }
 }
 
-fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmentSpec>> {
+fn parse_route_segments(s: &Session, cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmentSpec>> {
     if raw_segs.is_empty() || raw_segs.len() > 256 {
         return Err(bad(cmd, "`segments` must contain between 1 and 256 entries"));
     }
@@ -500,7 +517,7 @@ fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmen
         let mut waypoints = Vec::new();
         if let Some(wps) = obj.get("waypoints").and_then(Value::as_array) {
             for wp in wps {
-                waypoints.push(parse_route_point(cmd, wp)?);
+                waypoints.push(parse_route_point(s, cmd, wp)?);
             }
         }
         let covering = match obj.get("covering") {
@@ -554,13 +571,14 @@ fn parse_route_segments(cmd: &str, raw_segs: &[Value]) -> Result<Vec<RouteSegmen
 
 fn capture_anchor_face_name(s: &Session, anchor: GeoRef, body: Option<&str>) -> GeoRef {
     match anchor {
-        GeoRef::Face { at, name: None } => {
+        GeoRef::Face { at, name: None, body: face_body } => {
             let st = s.model.state();
             let captured = body
+                .or(face_body.as_ref().map(|b| b.0.as_str()))
                 .and_then(|b| st.body(b))
                 .and_then(|mb| solidcraft_doc::naming::face_name_at_body(mb, at))
                 .or_else(|| solidcraft_doc::naming::face_names_at(&st, &[at]).into_iter().next().filter(|n| !n.is_empty()));
-            GeoRef::Face { at, name: captured }
+            GeoRef::Face { at, name: captured, body: face_body.or_else(|| body.map(Into::into)) }
         }
         other => other,
     }
@@ -713,7 +731,7 @@ fn port_create(s: &mut Session, p: &Value) -> Result<Value> {
     if refdes.is_empty() {
         return Err(bad(cmd, "`refdes` must not be empty"));
     }
-    let (raw_anchor, body) = parse_anchor(cmd, &req.anchor, req.body)?;
+    let (raw_anchor, body) = parse_anchor(s, cmd, &req.anchor, req.body)?;
     let anchor = capture_anchor_face_name(s, raw_anchor, body.as_deref());
     let occurrence_path = parse_occurrence_path(s, cmd, &req.occurrence, &req.occurrence_path)?;
     let exit_dir = match &req.exit_dir {
@@ -856,7 +874,7 @@ fn port_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
     let new_anchor = match &req.anchor {
         Some(av) => {
-            let (raw, b) = parse_anchor(cmd, av, req.body.clone())?;
+            let (raw, b) = parse_anchor(s, cmd, av, req.body.clone())?;
             let eff_body = b.as_deref().or(req.body.as_deref());
             Some((capture_anchor_face_name(s, raw, eff_body), b))
         }
@@ -1054,7 +1072,7 @@ fn clip_create(s: &mut Session, p: &Value) -> Result<Value> {
     if tag.is_empty() {
         return Err(bad(cmd, "`tag` must not be empty"));
     }
-    let (raw_anchor, body) = parse_anchor(cmd, &req.anchor, req.body)?;
+    let (raw_anchor, body) = parse_anchor(s, cmd, &req.anchor, req.body)?;
     let anchor = capture_anchor_face_name(s, raw_anchor, body.as_deref());
     let occurrence_path = parse_occurrence_path(s, cmd, &req.occurrence, &req.occurrence_path)?;
     let axis = match &req.axis {
@@ -1148,7 +1166,7 @@ fn clip_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
     let new_anchor = match &req.anchor {
         Some(av) => {
-            let (raw, b) = parse_anchor(cmd, av, req.body.clone())?;
+            let (raw, b) = parse_anchor(s, cmd, av, req.body.clone())?;
             let eff_body = b.as_deref().or(req.body.as_deref());
             Some((capture_anchor_face_name(s, raw, eff_body), b))
         }
@@ -1266,8 +1284,8 @@ fn route_create(s: &mut Session, p: &Value) -> Result<Value> {
     if name.is_empty() {
         return Err(bad(cmd, "`name` must not be empty"));
     }
-    let nodes = parse_route_nodes(cmd, &req.nodes)?;
-    let segments = parse_route_segments(cmd, &req.segments)?;
+    let nodes = parse_route_nodes(s, cmd, &req.nodes)?;
+    let segments = parse_route_segments(s, cmd, &req.segments)?;
     let packing_factor = match &req.packing_factor {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_expr_val(cmd, "packing_factor", v)?),
@@ -1308,11 +1326,33 @@ fn route_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let fid = find_route_feature_id(s, cmd, &req.harness)?;
 
     let parsed_nodes = match &req.nodes {
-        Some(raw) => Some(parse_route_nodes(cmd, raw)?),
+        Some(raw) => Some(parse_route_nodes(s, cmd, raw)?),
         None => None,
     };
     let parsed_segs = match &req.segments {
-        Some(raw) => Some(parse_route_segments(cmd, raw)?),
+        Some(raw) => Some(parse_route_segments(s, cmd, raw)?),
+        None => None,
+    };
+
+    let parsed_move_node = match &req.move_node {
+        Some(mv) => {
+            let id = mv.get("id").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`move_node.id` is required"))?.to_string();
+            let pv = mv.get("position").ok_or_else(|| bad(cmd, "`move_node.position` is required"))?;
+            let rp = parse_route_point(s, cmd, pv)?;
+            Some((id, rp))
+        }
+        None => None,
+    };
+    let parsed_set_waypoints = match &req.set_waypoints {
+        Some(wpv) => {
+            let sid = wpv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_waypoints.segment` is required"))?.to_string();
+            let arr = wpv.get("waypoints").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`set_waypoints.waypoints` must be an array"))?;
+            let mut wps = Vec::with_capacity(arr.len());
+            for wp in arr {
+                wps.push(parse_route_point(s, cmd, wp)?);
+            }
+            Some((sid, wps))
+        }
         None => None,
     };
 
@@ -1330,10 +1370,7 @@ fn route_edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(nf) = req.netlist_filter {
             spec.netlist_filter = Some(nf);
         }
-        if let Some(ref mv) = req.move_node {
-            let id = mv.get("id").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`move_node.id` is required"))?;
-            let pv = mv.get("position").ok_or_else(|| bad(cmd, "`move_node.position` is required"))?;
-            let rp = parse_route_point(cmd, pv)?;
+        if let Some((id, rp)) = parsed_move_node {
             let node = spec.nodes.iter_mut().find(|n| n.id == id).ok_or_else(|| bad(cmd, format!("unknown node `{id}`")))?;
             match &mut node.kind {
                 RouteNodeKind::Branch { position, .. } | RouteNodeKind::Waypoint { position } => *position = rp,
@@ -1374,13 +1411,7 @@ fn route_edit(s: &mut Session, p: &Value) -> Result<Value> {
             let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
             seg.clips = clips;
         }
-        if let Some(ref wpv) = req.set_waypoints {
-            let sid = wpv.get("segment").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`set_waypoints.segment` is required"))?;
-            let arr = wpv.get("waypoints").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`set_waypoints.waypoints` must be an array"))?;
-            let mut wps = Vec::with_capacity(arr.len());
-            for wp in arr {
-                wps.push(parse_route_point(cmd, wp)?);
-            }
+        if let Some((sid, wps)) = parsed_set_waypoints {
             let seg = spec.segments.iter_mut().find(|x| x.id == sid).ok_or_else(|| bad(cmd, format!("unknown segment `{sid}`")))?;
             seg.waypoints = wps;
         }
@@ -6951,6 +6982,7 @@ mod clip_dfm_tests {
                     triangles: vec![0, 1, 2].into(),
                     color: None,
                     corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
                 }],
             },
             Some("Imported mesh"),
