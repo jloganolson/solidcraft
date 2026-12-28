@@ -1,6 +1,9 @@
 > **Experimental Community Fork (`feat/native-harness`, synced to SolidCraft `v0.75.0`):**
 > This independent fork of [`tangency-labs/solidcraft`](https://github.com/tangency-labs/solidcraft) (MIT OR Apache-2.0) experiments with a **Native 3D Wire & Cable Harness Engine** in pure safe Rust (`crates/feature-harness/`, 23 `harness.*` CLI & MCP commands): WireViz bi-directional sync, circle-packed multi-color conductors, peelable PET/loom sheaths, parametric B-Rep clips/clamps & ring lugs, deterministic B-Rep + electrical DRC, dynamic joint-sweep routing, 1:1 printable nailboards, and build guides.
 >
+> [![Native 3D Wire & Cable Harness Demo](docs/harness_demo.webp)](https://github.com/jloganolson/solidcraft/releases/download/harness-demo-v0.75.0/solidcraft_cadxcore_reel_19s_zknee_lead.mp4)
+> <sub>Click preview for full 1080p 30fps MP4 (`solidcraft-cli 0.75.0` native renders: Z-knee 5-loom fold, 15-cable netlist build, live parametric clamp re-routing & hardware swap, coaxial hinge dynamics).</sub>
+>
 > **Status & Caveats:**
 > - **Independent fork (not an upstream PR):** Upstream SolidCraft is building its own `feature-route` / `CableBody` and `craft-plugin` architecture, so this stays a standalone fork rather than competing with upstream's design.
 > - **CLI & MCP-first (WIP):** Full headless/CLI/MCP support, no desktop GUI dialogs yet; stricter clamp-envelope & grommet DRC rules are still being tuned across some legacy benchmark fixtures.
