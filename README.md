@@ -1,4 +1,12 @@
-> **Fork Notice (`feat/native-harness`):** This community fork of [`tangency-labs/solidcraft`](https://github.com/tangency-labs/solidcraft) (licensed under MIT OR Apache-2.0) adds a **Native 3D Wire & Cable Harness Engine** (`harness.*` CLI & MCP commands, **18-check** aerospace/robotics DRC with fast B-Rep clearance, foreign-sheath overlap, clip-crowding, wire-crossing & standoff checks, deterministic `harness.route.auto` + `harness.route.relax`, runtime custom connector catalogs, WireViz bi-directional sync, 1:1 nailboard & build-guide export) plus the bundled AI agent skill ([`skills/solidcraft-harness/SKILL.md`](skills/solidcraft-harness/SKILL.md)). See [`docs/harness.md`](docs/harness.md) and [`examples/harness/`](examples/harness/) to get started. Per [`LICENSE-BRAND`](LICENSE-BRAND), this fork is an independent derivative project and is not affiliated with or endorsed by Tangency Labs.
+> **Experimental Community Fork (`feat/native-harness`, synced to SolidCraft `v0.75.0`):**
+> This independent fork of [`tangency-labs/solidcraft`](https://github.com/tangency-labs/solidcraft) (MIT OR Apache-2.0) experiments with a **Native 3D Wire & Cable Harness Engine** in pure safe Rust (`crates/feature-harness/`, 23 `harness.*` CLI & MCP commands): WireViz bi-directional sync, circle-packed multi-color conductors, peelable PET/loom sheaths, parametric B-Rep clips/clamps & ring lugs, deterministic B-Rep + electrical DRC, dynamic joint-sweep routing, 1:1 printable nailboards, and build guides.
+>
+> **Status & Caveats:**
+> - **Independent fork (not an upstream PR):** Upstream SolidCraft is building its own `feature-route` / `CableBody` and `craft-plugin` architecture, so this stays a standalone fork rather than competing with upstream's design.
+> - **CLI & MCP-first (WIP):** Full headless/CLI/MCP support, no desktop GUI dialogs yet; stricter clamp-envelope & grommet DRC rules are still being tuned across some legacy benchmark fixtures.
+> - **Start here:** [`docs/harness.md`](docs/harness.md) · [`examples/harness/`](examples/harness/) · [`benchmarks/harness_bench_25/`](benchmarks/harness_bench_25/) · [`skills/solidcraft-harness/SKILL.md`](skills/solidcraft-harness/SKILL.md).
+>
+> Per [`LICENSE-BRAND`](LICENSE-BRAND), this fork is an independent derivative project and is not affiliated with or endorsed by Tangency Labs.
 
 <p align="center">
   <img src="assets/icons/app/linux/exports/hicolor/256x256/apps/io.tangencylabs.solidcraft.png" width="96" height="96" alt="SolidCraft" />

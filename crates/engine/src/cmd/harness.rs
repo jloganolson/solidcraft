@@ -2930,7 +2930,7 @@ impl HarnessClearanceCoverage {
     }
 }
 
-/// Universal All-Pairs 21/21 OCCT B-Rep Solid Interference Gate for `harness.check`:
+/// Universal All-Pairs 21/21 solidcore B-Rep Solid Interference Gate for `harness.check`:
 /// - **Pass 1:** ALL harness solids (`wire_*`, `sheath_*`, `clip_*`, `clip_*_strap/_cushion/_standoff`,
 ///   `port_*`/`_nut`/`_sleeve`, `boot_*`) × ALL non-harness chassis/component bodies (`vol >= 0.25 mm³`),
 ///   plus optional near-miss clearance `< clearance_mm` on wire/sheath bodies when `clearance_mm > 0`.
@@ -3401,7 +3401,7 @@ fn check_route_clearance(
     // PASS 1: ALL harness solids (`route.bodies`) × ALL non-harness `chassis_bodies`
     // =========================================================================
     if !other_bodies.is_empty() {
-        // Pre-exclude unconditionally exempt Pass 1 pairs (AABB-filtered) so OCCT skips them.
+        // Pre-exclude unconditionally exempt Pass 1 pairs (AABB-filtered) so solidcore skips them.
         let mut pass1_exclude: Vec<Value> = Vec::new();
         for hb in &all_harness_existing {
             let Some(hbb) = existing_non_mesh.get(hb.as_str()) else { continue };

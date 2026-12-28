@@ -1964,7 +1964,7 @@ pub(crate) fn eval_harness_route(
         }
     }
 
-    // Emit parametric procedural OCCT B-Rep restraint hardware for all 5 `ClipKind`s at every Clip station.
+    // Emit parametric procedural solidcore B-Rep restraint hardware for all 5 `ClipKind`s at every Clip station.
     let mut clip_mounts = BTreeMap::new();
     for (tag, (pos, axis, max_r, pass_len)) in clip_collar_specs {
         let eval_clip = st.harness_clips.values().find(|c| c.tag == tag);
@@ -2968,7 +2968,7 @@ mod tests {
         let (eval_wires, packings) = solve_individual_wire_paths(&evaluated, &nodes, &netlist, &routed, &BTreeMap::new());
         assert_eq!(eval_wires.len(), 3);
 
-        // Sweep all 3 wires into real OCCT B-Rep solids.
+        // Sweep all 3 wires into real solidcore B-Rep solids.
         let mut wire_bodies = Vec::new();
         for w in &eval_wires {
             let (sp, st) = w.start_point_and_tangent().expect("wire start");

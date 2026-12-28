@@ -1,4 +1,4 @@
-//! Parametric procedural OCCT B-Rep geometry builders for all 5 [`ClipKind`] harness restraints.
+//! Parametric procedural solidcore B-Rep geometry builders for all 5 [`ClipKind`] harness restraints.
 //!
 //! Every clip solid is generated directly from live parametric inputs (`clip_kind`, actual routed
 //! bundle radius, `pass_length_mm`, `normal_offset_mm`, `standoff_mm`, resolved anchor surface
@@ -478,7 +478,7 @@ fn surface_clip_frame(input: &ClipGeomInput, fallback_clearance_mm: f64) -> Opti
 // Public Entry Point
 // ---------------------------------------------------------------------------
 
-/// Build procedural OCCT B-Rep solid(s) for a harness clip station.
+/// Build procedural solidcore B-Rep solid(s) for a harness clip station.
 ///
 /// Returns `(suffix, Body)` pairs (e.g. `("", main_body)`, `("_cushion", rubber_liner)`),
 /// each already colored with realistic material RGB values and ready to insert into `ModelState`.

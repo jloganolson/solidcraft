@@ -1,6 +1,8 @@
 # HarnessBench-25
 
-**HarnessBench-25** is a public, deterministic, 25-case 3D electromechanical wire-harness engineering benchmark built on SolidCraft's native 3D harness engine and **24-check B-Rep & Physics Design Rule Check (DRC)** suite (encoding **NASA-STD-8739.4**, **IPC/WHMA-A-620**, and **AS50881** best practices).
+> **Status Note:** The archived `results_reference.json` baseline (`25/25`) below was recorded before the stricter clamp-envelope, sheath-inflation, and grommet-seating DRC checks were added. Under the current stricter engine, **14/25** legacy reference fixtures pass while **11** (grommets `07/20/25`, narrow dynamic brackets `17/18`, and tight generic clamp envelopes `08/09/12/13/14/22`) are pending fixture/sizing updates.
+
+**HarnessBench-25** is a public, deterministic, 25-case 3D electromechanical wire-harness engineering benchmark built on SolidCraft's native 3D harness engine and **B-Rep & Physics Design Rule Check (DRC)** suite (encoding **NASA-STD-8739.4**, **IPC/WHMA-A-620**, and **AS50881** best practices).
 
 Every fixture, enclosure, bulkhead, bracket, PCB assembly, dynamic joint, custom connector catalog, and WireViz netlist in HarnessBench-25 is **100% open, standalone, and self-contained**.
 
@@ -91,7 +93,7 @@ python3 benchmarks/harness_bench_25/evaluate.py --cases 16,17,18,21 --target ref
 
 ### Hard P0 Pass/Fail Gates
 A candidate solution passes a case **if and only if** every P0 gate is `0` violations:
-- **Exact Universal All-Pairs 21/21 OCCT B-Rep Clearance** (`all_pairs_brep_collisions == 0`, `clearance_hits == 0` at `clearance_mm: 0.0` across all `Wire` / `Sheath` / `ClipHardware` / `PortHardware` × `Chassis` and intra-harness pairs, including `wire_pierces_own_sheath == 0`)
+- **Exact Universal All-Pairs 21/21 solidcore B-Rep Clearance** (`all_pairs_brep_collisions == 0`, `clearance_hits == 0` at `clearance_mm: 0.0` across all `Wire` / `Sheath` / `ClipHardware` / `PortHardware` × `Chassis` and intra-harness pairs, including `wire_pierces_own_sheath == 0`)
 - **Interval-Certified Bend Radius** (`bend_violations == 0` on bundle and every individual conductor)
 - **Port Seating, Face-Normal Exits, Hardware Stub & Ring-Lug Wrench Access** (`port_exit_violations == 0`)
 - **Clip Anchoring, Edge Margin, Footprint Backing, Flush Axis Tilt, Standoff vs. Sheath OD & Crowding** (`clip_anchor_violations == 0`, `clip_fill_violations == 0`, `clip_crowding_violations == 0`, `sheath_inflation_violations == 0`)

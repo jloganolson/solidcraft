@@ -1,6 +1,6 @@
 # Native 3D Wire & Cable Harness Engine
 
-This fork adds a **native, deterministic 3D wire & cable harness engine** to SolidCraft (CLI, MCP server, and headless batch workflows), designed for robotics, industrial machinery, and aerospace-grade harnesses following **IPC/WHMA-A-620**, **NASA-STD-8739.4**, and **AS50881**.
+This fork adds a **native, deterministic 3D wire & cable harness engine** to SolidCraft (CLI, MCP server, and headless batch workflows — experimental fork, no desktop GUI dialogs yet), designed for robotics, industrial machinery, and aerospace-grade harnesses following **IPC/WHMA-A-620**, **NASA-STD-8739.4**, and **AS50881**.
 
 Unlike ad-hoc spline tubes, every harness in this engine combines:
 
@@ -47,7 +47,7 @@ Unlike ad-hoc spline tubes, every harness in this engine combines:
 8. **Universal Straight Hardware Exit Extent (`wire_exits_side_of_housing`)** — spline straight stubs are coupled to each port's 3D hardware length (ring-lug barrel + tapered sleeve, Molex/JST housing, barrel plug, grommet boot) and verified to stay within `<= 12°` of `exit_dir` across the hardware exit zone.
 9. **Ring-Lug Tangent Exit & Wrench Access (`ring_lug_non_tangent_exit`, `ring_lug_bolt_access_blocked`)** — enforces flat tangent exits on bolted studs and `>= 24 mm` unobstructed overhead socket-wrench clearance along `+pad_normal`.
 10. **Crimp Contact AWG & Jacket OD Cavity (`crimp_awg_mismatch`, `wire_od_exceeds_cavity`)** — checks every wire against its built-in or user-loaded connector family's approved crimp contact specs.
-11. **Fast Exact B-Rep Solid & Foreign-Sheath Clearance (`clearance_hits`)** — uses AABB-pruned exact OCCT interference (`clearance_mm: 0.0` default, or `inspect.clearance` when `clearance_mm > 0`) to prove `0.0 mm³` overlap across **all wires and all sheaths** vs. every non-harness chassis/PCB/mechanical solid, **and** verifies no individual wire pierces a braided/conduit sheath belonging to another segment.
+11. **Fast Exact B-Rep Solid & Foreign-Sheath Clearance (`clearance_hits`)** — uses AABB-pruned exact solidcore B-Rep interference (`clearance_mm: 0.0` default, or `inspect.clearance` when `clearance_mm > 0`) to prove `0.0 mm³` overlap across **all wires and all sheaths** vs. every non-harness chassis/PCB/mechanical solid, **and** verifies no individual wire pierces a braided/conduit sheath belonging to another segment.
 12. **Clip Structural Anchoring, Edge Margin & Standoff (`clip_anchor_violations`)** — catches floating clips, overhanging sheet-metal edges, unsupported mid-air breakouts, **and undersized clip standoffs (`standoff_too_small`) where `normal_offset < routed_outer_radius` (including braid wall)**, while reporting exact M4 mounting hole coordinates.
 13. **Unsupported Span & Mid-Span Floating Wires (`unsupported_span_violations`, `floating_wire_violations`)** — enforces `<= 150 mm` clamp spacing (`<= 120 mm` for `<= 10 AWG`) and catches static mid-spans floating `> 25 mm` off structure.
 14. **Keepout Zones, Chassis Envelope, Edge Protection & EMI (`keepout_violations`, `edge_protection_violations`, `emi_violations`)** — protects PCB/heatsink service volumes, keeps wires inside outer shell bounds, requires grommets/conduit at thin sheet-metal cutouts, and separates `<= 12 AWG` power from sensitive signal cables (`>= 10 mm`).
