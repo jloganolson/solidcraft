@@ -3454,10 +3454,13 @@ fn check_route_clearance(
         // When caller requests positive non-zero `clearance_mm`, also check near-misses `< clearance_mm`
         // for swept wire/sheath bodies against chassis bodies (without flagging flush-mounted clip seating).
         if clearance_mm > 1e-6 && !seg_bodies.is_empty() {
-            let reply = super::clearance::clearance(
+            let checked = super::clearance::clearance(
                 s,
                 &json!({ "bodies": seg_bodies, "against": other_bodies, "clearance": clearance_mm }),
+                "harness.check",
+                None,
             )?;
+            let reply = serde_json::to_value(&checked.reply).map_err(|e| bad("harness.check", e.to_string()))?;
             coverage.record(&route.name, pose_label, "near", &reply)?;
             for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(d) = n.get("distance_mm").and_then(Value::as_f64)
